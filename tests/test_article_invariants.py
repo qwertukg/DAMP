@@ -871,6 +871,7 @@ class PinwheelConfigurationTests(unittest.TestCase):
                 output_path=str(Path(directory) / "codes.png"),
                 component_output_path=str(Path(directory) / "angle.png"),
                 energy_output_path=str(Path(directory) / "energy.png"),
+                place_output_path=str(Path(directory) / "place.png"),
                 layout_path=str(path),
             )
             codes = experiment.encode_codes()
@@ -896,6 +897,68 @@ class PinwheelConfigurationTests(unittest.TestCase):
                 self.assertEqual(point["ones"], entry.code.count())
                 self.assertIsNotNone(point["x"])
                 self.assertIsNotNone(point["y"])
+            self.assertTrue((Path(directory) / "place.png").exists())
+
+    def test_hyperpinwheel_uses_matrix_of_places_with_exact_mnist_codes(self) -> None:
+        """Гиперпинвил: места — все пары (X, Y) оси HYPERPINWHEEL_AXIS (4 × 4), по 360 кодов MNIST на место."""
+        from damp.layout.pinwheel import PinwheelExperiment
+
+        axis = tuple(settings.HYPERPINWHEEL_AXIS)
+        self.assertEqual(len(axis), 4)
+        expected = {(float(x), float(y)) for x in axis for y in axis}
+        self.assertEqual(set(settings.HYPERPINWHEEL_POSITIONS), expected)
+        self.assertEqual(len(settings.HYPERPINWHEEL_POSITIONS), 16)
+        experiment = PinwheelExperiment(test="hyperpinwheel")
+        self.assertEqual(set(experiment.positions), expected)
+        self.assertTrue(all(path.startswith("data/hyperpinwheel_test") for path in experiment.images))
+        self.assertEqual(experiment.empty_ratio, settings.HYPERPINWHEEL_EMPTY_RATIO)
+        self.assertEqual(PinwheelExperiment().empty_ratio, settings.LAYOUT_EMPTY_RATIO)
+        reference = mnist_codes._build_encoder()
+        codes = experiment.encode_codes()
+        self.assertEqual(sum(len(bucket) for bucket in codes.values()), 360 * 16)
+        for angle in (0.0, 90.0, 271.0):
+            for (x, y), entry in zip(experiment.positions, codes[angle]):
+                self.assertEqual(entry.code, reference.encode(angle, x, y)[1], f"код ({angle}, {x}, {y}) отличается от MNIST")
+        with self.assertRaises(ValueError):
+            PinwheelExperiment(test="unknown")
+
+    def test_place_map_measures_retinotopy(self) -> None:
+        """Сдвиг места между соседями и куски мест считаются по ячейкам раскладки (вне статьи)."""
+        import numpy as np
+
+        from damp.layout.pinwheel import PinwheelEncoderFactory, PinwheelPlaceMap
+
+        encoder = PinwheelEncoderFactory.create()
+        stimuli = [(0.0, 5.0, 5.0), (90.0, 5.0, 5.0), (0.0, 5.0, 15.0), (90.0, 5.0, 15.0)]
+        codes = {
+            angle: [
+                LayoutEncodedCode(code=encoder.encode(a, x, y)[1], label=f"{a} {x} {y}")
+                for a, x, y in stimuli
+                if a == angle
+            ]
+            for angle in (0.0, 90.0)
+        }
+        layout = Layout(codes, use_gpu=False, precompute_similarity=False, parallel_workers=1)
+        place_of = {f"{a} {x} {y}": (x, y) for a, x, y in stimuli}
+        places = [place_of[label] for label in layout.labels()]
+
+        def arrange(cell_of: dict[tuple[float, float], list[tuple[int, int]]]) -> None:
+            free = {place: list(cells) for place, cells in cell_of.items()}
+            layout.place_cells(np.asarray([free[place].pop() for place in places], dtype=np.int64))
+
+        # Каждое место — одна полоса: сдвиг 10 клеток только на двух вертикальных парах из четырёх.
+        arrange({(5.0, 5.0): [(0, 0), (0, 1)], (5.0, 15.0): [(1, 0), (1, 1)]})
+        place_map = PinwheelPlaceMap(layout, places)
+        self.assertAlmostEqual(place_map.neighbour_shift(), 5.0)
+        self.assertEqual(place_map.fragments(), 1.0)
+        self.assertEqual(place_map.place_grid()[0, 0], place_map.place_grid()[0, 1])
+        self.assertEqual(place_map.image().shape, (layout.height, layout.width, 3))
+        # Шахматка: каждое место из двух кусков, сдвиг на всех парах.
+        arrange({(5.0, 5.0): [(0, 0), (1, 1)], (5.0, 15.0): [(0, 1), (1, 0)]})
+        place_map = PinwheelPlaceMap(layout, places)
+        self.assertAlmostEqual(place_map.neighbour_shift(), 10.0)
+        self.assertEqual(place_map.fragments(), 2.0)
+        self.assertEqual(len(place_map.place_colors()), 2)
 
 
 def _random_layout(seed: int = 3, *, points: int = 40, grid_size: int = 9, use_gpu: bool = False, **kwargs) -> Layout:

@@ -1,10 +1,17 @@
-"""Тест пинвила: по 360 кодов угла на позицию раскладываются в пинвилы (§4.6, §5.2–§5.6, §5.13.2)."""
+"""Тесты пинвила: по 360 кодов угла на место раскладываются в пинвилы (§4.6, §5.2–§5.6, §5.13.2).
+
+Два теста одного опыта: «pinwheel» — места PINWHEEL_POSITIONS (2 × 2), «hyperpinwheel» — матрица мест 4 × 4
+(HYPERPINWHEEL_AXIS по X и по Y). Гиперпинвил — ожидание по устройству V1 (гиперколонки), вне статьи: пинвилы мест
+сложены в карту по месту, угол непрерывен и через границы мест.
+"""
 
 from __future__ import annotations
 import math
+import os
 from dataclasses import dataclass
 from typing import Mapping, Sequence
 
+import numpy as np
 from PIL import Image
 
 from damp import settings
@@ -16,7 +23,7 @@ from damp.encoding.mnist_codes import _build_encoder
 from damp.layout.damp_layout import AdaptiveLayoutConfig, Layout, ShortLayoutOptimConfig
 from damp.layout.mnist_layout import LayoutParameterTuner, TunedLayoutParams, _sparse_layout_options
 from damp.layout.payload import LayoutEncodedCode, LayoutPayloadBuilder
-from damp.logging import LOGGER
+from damp.logging import LOGGER, RerunViewerBlueprint
 
 
 class PinwheelEncoderFactory:
@@ -33,6 +40,10 @@ class PinwheelQuality:
     sharp_transition_ratio: float
     singularities: int
     long_range_similarity_floor: float
+    # Ретинотопия (вне статьи): средний сдвиг места стимула между соседними ячейками, клеток сетки углопозиций,
+    # и среднее число связных кусков на место (1 — каждое место одной областью).
+    mean_neighbour_shift: float = 0.0
+    place_fragments: float = 0.0
 
     def as_mapping(self) -> Mapping[str, float | int]:
         return {
@@ -40,7 +51,91 @@ class PinwheelQuality:
             "sharp_transition_ratio": self.sharp_transition_ratio,
             "singularities": self.singularities,
             "long_range_similarity_floor": self.long_range_similarity_floor,
+            "mean_neighbour_shift": self.mean_neighbour_shift,
+            "place_fragments": self.place_fragments,
         }
+
+
+class PinwheelPlaceMap:
+    """Карта мест стимулов на раскладке (вне статьи): какое место у точки в каждой ячейке.
+
+    Место, как и угол, в раскладке не участвует — только для проверки ретинотопии: соседние ячейки
+    должны держать близкие места, а каждое место — лежать одной областью.
+    """
+
+    def __init__(self, layout: Layout, places: Sequence[tuple[float, float]]) -> None:
+        if len(places) != len(layout.labels()):
+            raise ValueError("places must match the number of layout points")
+        self._places = np.asarray(places, dtype=np.float64).reshape(-1, 2)
+        self._cells = layout.cells_array()
+        self._height, self._width = int(layout.height), int(layout.width)
+        distinct, self._place_ids = np.unique(self._places, axis=0, return_inverse=True)
+        self._distinct = distinct
+        self._place_ids = self._place_ids.reshape(-1)
+        # Номер точки в каждой ячейке, −1 — пустая.
+        self._grid = np.full((self._height, self._width), -1, dtype=np.int64)
+        self._grid[self._cells[:, 0], self._cells[:, 1]] = np.arange(len(self._places))
+
+    def neighbour_shift(self) -> float:
+        """Средний сдвиг места между соседними (справа и снизу) занятыми ячейками, клеток сетки углопозиций."""
+        shifts = []
+        for first, second in ((self._grid[:, :-1], self._grid[:, 1:]), (self._grid[:-1, :], self._grid[1:, :])):
+            both = (first >= 0) & (second >= 0)
+            delta = self._places[first[both]] - self._places[second[both]]
+            shifts.append(np.sqrt((delta ** 2).sum(axis=1)))
+        joined = np.concatenate(shifts)
+        return float(joined.mean()) if joined.size else 0.0
+
+    def fragments(self) -> float:
+        """Среднее число связных (по стороне ячейки) кусков на место."""
+        from scipy import ndimage
+
+        ids = self.place_grid()
+        counts = [int(ndimage.label(ids == place)[1]) for place in range(len(self._distinct))]
+        return float(np.mean(counts)) if counts else 0.0
+
+    def colors(self) -> np.ndarray:
+        """Цвет места каждой точки (uint8 N × 3)."""
+        return PinwheelPlaceMap._palette(self._places, self._distinct)
+
+    @staticmethod
+    def _palette(places: np.ndarray, distinct: np.ndarray) -> np.ndarray:
+        """Двумерная шкала мест по X и Y: углы матрицы — синий, красный, зелёный, жёлтый."""
+        low, high = distinct.min(axis=0), distinct.max(axis=0)
+        span = np.where(high > low, high - low, 1.0)
+        u, v = ((places - low) / span).T
+        corners = np.asarray(
+            [[40.0, 90.0, 255.0], [255.0, 60.0, 40.0], [40.0, 200.0, 80.0], [250.0, 220.0, 40.0]]
+        )
+        colors = (
+            ((1 - u) * (1 - v))[:, None] * corners[0]
+            + (u * (1 - v))[:, None] * corners[1]
+            + ((1 - u) * v)[:, None] * corners[2]
+            + (u * v)[:, None] * corners[3]
+        )
+        return np.rint(colors).astype(np.uint8)
+
+    @property
+    def places(self) -> np.ndarray:
+        """Различные места теста, (X, Y) по строкам."""
+        return self._distinct.copy()
+
+    def place_grid(self) -> np.ndarray:
+        """Номер места (строка `places`) в каждой ячейке, −1 — пустая ячейка."""
+        ids = np.full_like(self._grid, -1)
+        occupied = self._grid >= 0
+        ids[occupied] = self._place_ids[self._grid[occupied]]
+        return ids
+
+    def place_colors(self) -> np.ndarray:
+        """Цвет каждого места `places` (uint8 M × 3) — те же цвета, что у точек на `image`."""
+        return PinwheelPlaceMap._palette(self._distinct, self._distinct)
+
+    def image(self) -> np.ndarray:
+        """Раскладка в цветах мест: пиксель — ячейка, чёрное — пустая."""
+        image = np.zeros((self._height, self._width, 3), dtype=np.uint8)
+        image[self._cells[:, 0], self._cells[:, 1]] = self.colors()
+        return image
 
 
 class PinwheelQualityEvaluator:
@@ -48,6 +143,7 @@ class PinwheelQualityEvaluator:
 
     Угол не участвует в раскладке: он нужен только для проверки, что соседние
     ячейки получили близкие углы; также измеряется число сингулярностей.
+    С местами точек — ещё ретинотопия (`PinwheelPlaceMap`, вне статьи).
     """
 
     def __init__(self, *, period: float, smooth_delta: float) -> None:
@@ -60,7 +156,10 @@ class PinwheelQualityEvaluator:
         half = self._period / 2.0
         return (second - first + half) % self._period - half
 
-    def evaluate(self, layout: Layout, codes: Sequence) -> PinwheelQuality:
+    def evaluate(
+        self, layout: Layout, codes: Sequence, places: Sequence[tuple[float, float]] | None = None
+    ) -> PinwheelQuality:
+        """Качество карты по углу; places — место (X, Y) каждой точки в порядке точек раскладки."""
         hues = layout.hues()
         deltas: list[float] = []
         singularities = 0
@@ -97,6 +196,7 @@ class PinwheelQualityEvaluator:
             / math.sqrt(codes[k].count() * codes[(k + half_turn) % len(codes)].count())
             for k in range(len(codes))
         ) / len(codes)
+        place_map = None if places is None else PinwheelPlaceMap(layout, places)
         quality = PinwheelQuality(
             mean_neighbour_delta=sum(deltas) / len(deltas) if deltas else 0.0,
             sharp_transition_ratio=(
@@ -104,6 +204,8 @@ class PinwheelQualityEvaluator:
             ),
             singularities=singularities,
             long_range_similarity_floor=floor,
+            mean_neighbour_shift=0.0 if place_map is None else place_map.neighbour_shift(),
+            place_fragments=0.0 if place_map is None else place_map.fragments(),
         )
         LOGGER.event(
             "pinwheel.quality",
@@ -123,26 +225,64 @@ class PinwheelQualityEvaluator:
 
 
 class PinwheelExperiment:
-    """Кодирует по 360 стимулов (угол, X, Y) для каждой позиции (§4.6, §5.2–§5.6)."""
+    """Кодирует по 360 стимулов (угол, X, Y) для каждого места теста и раскладывает их вместе (§4.6, §5.2–§5.6).
+
+    test — «pinwheel» (места PINWHEEL_POSITIONS) или «hyperpinwheel» (матрица мест HYPERPINWHEEL_POSITIONS);
+    от него же — пути картинок и раскладки по умолчанию (ключи PINWHEEL_* и HYPERPINWHEEL_*).
+    """
+
+    TESTS = ("pinwheel", "hyperpinwheel")
+
+    @staticmethod
+    def _defaults(test: str) -> dict[str, object]:
+        """Места и пути теста из настроек — в момент вызова."""
+        if test == "hyperpinwheel":
+            return {
+                "positions": settings.HYPERPINWHEEL_POSITIONS,
+                "empty_ratio": settings.HYPERPINWHEEL_EMPTY_RATIO,
+                "output_path": settings.HYPERPINWHEEL_OUTPUT_PATH,
+                "component_output_path": settings.HYPERPINWHEEL_COMPONENT_OUTPUT_PATH,
+                "energy_output_path": settings.HYPERPINWHEEL_ENERGY_OUTPUT_PATH,
+                "place_output_path": settings.HYPERPINWHEEL_PLACE_OUTPUT_PATH,
+                "layout_path": settings.HYPERPINWHEEL_LAYOUT_PATH,
+            }
+        return {
+            "positions": settings.PINWHEEL_POSITIONS,
+            "empty_ratio": settings.LAYOUT_EMPTY_RATIO,
+            "output_path": settings.PINWHEEL_OUTPUT_PATH,
+            "component_output_path": settings.PINWHEEL_COMPONENT_OUTPUT_PATH,
+            "energy_output_path": settings.PINWHEEL_ENERGY_OUTPUT_PATH,
+            "place_output_path": settings.PINWHEEL_PLACE_OUTPUT_PATH,
+            "layout_path": settings.PINWHEEL_LAYOUT_PATH,
+        }
 
     def __init__(
         self,
         *,
+        test: str = "pinwheel",
         encoder: Encoder | None = None,
         output_path: str | None = None,
         component_output_path: str | None = None,
         energy_output_path: str | None = None,
+        place_output_path: str | None = None,
         layout_path: str | None = None,
     ) -> None:
+        if test not in self.TESTS:
+            raise ValueError(f"unknown pinwheel test {test!r}: expected one of {self.TESTS}")
+        defaults = self._defaults(test)
+        self._test = test
         self._encoder = encoder or PinwheelEncoderFactory.create()
-        self._positions = settings.PINWHEEL_POSITIONS
+        self._positions = tuple((float(x), float(y)) for x, y in defaults["positions"])
+        self._empty_ratio = float(defaults["empty_ratio"])
         self._payload: LayoutPayloadBuilder | None = None
+        self._places: dict[str, tuple[float, float]] = {}
         self._layout_tuner = LayoutParameterTuner()
         # None — путь из настроек в момент создания.
-        self._output_path = settings.PINWHEEL_OUTPUT_PATH if output_path is None else output_path
-        self._component_output_path = settings.PINWHEEL_COMPONENT_OUTPUT_PATH if component_output_path is None else component_output_path
-        self._energy_output_path = settings.PINWHEEL_ENERGY_OUTPUT_PATH if energy_output_path is None else energy_output_path
-        self._layout_path = settings.PINWHEEL_LAYOUT_PATH if layout_path is None else layout_path
+        self._output_path = defaults["output_path"] if output_path is None else output_path
+        self._component_output_path = defaults["component_output_path"] if component_output_path is None else component_output_path
+        self._energy_output_path = defaults["energy_output_path"] if energy_output_path is None else energy_output_path
+        self._place_output_path = defaults["place_output_path"] if place_output_path is None else place_output_path
+        self._layout_path = defaults["layout_path"] if layout_path is None else layout_path
         self._quality = PinwheelQualityEvaluator(
             period=settings.MNIST_ANGLE_MAX - settings.MNIST_ANGLE_MIN,
             smooth_delta=settings.PINWHEEL_SMOOTH_DELTA,
@@ -152,6 +292,28 @@ class PinwheelExperiment:
     def encoder(self) -> Encoder:
         return self._encoder
 
+    @property
+    def test(self) -> str:
+        return self._test
+
+    @property
+    def positions(self) -> tuple[tuple[float, float], ...]:
+        return self._positions
+
+    @property
+    def empty_ratio(self) -> float:
+        """Доля пустых ячеек раскладки теста (§7.1.6; у гиперпинвила — своя, HYPERPINWHEEL_EMPTY_RATIO)."""
+        return self._empty_ratio
+
+    @property
+    def images(self) -> tuple[str, str, str, str]:
+        """Пути картинок: псевдоцвета кода, угол, энергия, место."""
+        return (self._output_path, self._component_output_path, self._energy_output_path, self._place_output_path)
+
+    def places(self, layout: Layout) -> list[tuple[float, float]]:
+        """Место (X, Y) каждой точки раскладки, в порядке её точек (по подписи кода)."""
+        return [self._places[label] for label in layout.labels()]
+
     def encode_codes(self) -> dict[float, list[LayoutEncodedCode]]:
         segments = {dim.title: self._encoder.segment(dim.title) for dim in self._encoder.dimensions}
         self._payload = LayoutPayloadBuilder(
@@ -160,6 +322,7 @@ class PinwheelExperiment:
             eta=settings.LAYOUT_ETA,
             metadata={
                 settings.ENCODER_SIGNATURE_KEY: self._encoder.signature,
+                "test": self._test,
                 "stimulus_positions": [{"x": x, "y": y} for x, y in self._positions],
                 "angles_per_position": settings.PINWHEEL_ANGLE_COUNT,
                 "code_segments": segments,
@@ -169,6 +332,7 @@ class PinwheelExperiment:
             "pinwheel.stimulus",
             section=MULTI_DIM_CODES,
             data={
+                "test": self._test,
                 "positions": self._positions,
                 "segments": segments,
                 "angles_per_position": settings.PINWHEEL_ANGLE_COUNT,
@@ -176,15 +340,19 @@ class PinwheelExperiment:
             },
         )
         period = settings.MNIST_ANGLE_MAX - settings.MNIST_ANGLE_MIN
+        self._places = {}
         for index in range(settings.PINWHEEL_ANGLE_COUNT):
             angle = settings.MNIST_ANGLE_MIN + period * index / settings.PINWHEEL_ANGLE_COUNT
             for x, y in self._positions:
                 _, code = self._encoder.encode(angle, x, y)
-                self._payload.add_code(label=f"angle={angle:.3f}, x={x:g}, y={y:g}", hue=angle, code=code)
+                label = f"angle={angle:.3f}, x={x:g}, y={y:g}"
+                self._places[label] = (x, y)
+                self._payload.add_code(label=label, hue=angle, code=code)
         LOGGER.event(
             "pinwheel.codes",
             section=MULTI_DIM_CODES,
             data={
+                "test": self._test,
                 "angles": settings.PINWHEEL_ANGLE_COUNT,
                 "positions": len(self._positions),
                 "stimuli": len(self._payload.records),
@@ -200,7 +368,7 @@ class PinwheelExperiment:
         run_params = params or self._layout_tuner.tune(sum(len(bucket) for bucket in codes.values()))
         return Layout(
             codes,
-            empty_ratio=settings.LAYOUT_EMPTY_RATIO,
+            empty_ratio=self._empty_ratio,
             similarity=settings.LAYOUT_SIMILARITY,
             lambda_threshold=settings.LAYOUT_LAMBDA_THRESHOLD,
             eta=settings.LAYOUT_ETA,
@@ -299,16 +467,31 @@ class PinwheelExperiment:
             log_visuals=settings.LAYOUT_LOG_VISUALS,
         )
         flat_codes = [entry.code for angle in sorted(codes) for entry in codes[angle]]
-        quality = self._quality.evaluate(layout, flat_codes)
+        quality = self._quality.evaluate(layout, flat_codes, self.places(layout))
+        LOGGER.event(
+            "pinwheel.result",
+            section=MAPPING_CONTINUITY,
+            data={
+                "test": self._test,
+                "positions": len(self._positions),
+                "points": len(flat_codes),
+                "grid": [int(layout.width), int(layout.height)],
+                "empty_ratio": self._empty_ratio,
+                "smooth_mode": bool(settings.LAYOUT_SMOOTH_PINWHEELS),
+                **quality.as_mapping(),
+            },
+        )
         if save:
             self._save(layout)
         return layout, quality
 
     def _save(self, layout: Layout) -> None:
-        from PIL import Image
-
         if self._payload is None:
             raise RuntimeError("encode_codes must be called before saving the pinwheel layout")
+        for path in self.images + (self._layout_path,):
+            directory = os.path.dirname(path)
+            if directory:
+                os.makedirs(directory, exist_ok=True)
         Image.fromarray(layout.render_image()).save(self._output_path)
         Image.fromarray(
             layout.render_component_image(period=settings.MNIST_ANGLE_MAX - settings.MNIST_ANGLE_MIN)
@@ -316,15 +499,20 @@ class PinwheelExperiment:
         Image.fromarray(
             layout.render_energy_image(layout.point_energies(settings.ACTIVATION_POINT_ENERGY_RADIUS))
         ).save(self._energy_output_path)
+        place_image = PinwheelPlaceMap(layout, self.places(layout)).image()
+        Image.fromarray(place_image).save(self._place_output_path)
         self._payload.save_base(self._layout_path)
         layout.save_json(self._layout_path)
         LOGGER.event(
             "pinwheel.image.save",
             section=OUTSIDE_ARTICLE,
             data={
+                "test": self._test,
                 "image": self._output_path,
                 "component_image": self._component_output_path,
                 "energy_image": self._energy_output_path,
+                "place_image": self._place_output_path,
                 "layout": self._layout_path,
             },
+            visuals=[LOGGER.visual_image(RerunViewerBlueprint.PLACE_MAP, place_image, static=True)],
         )

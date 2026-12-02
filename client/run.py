@@ -86,7 +86,9 @@ class Commands:
 
         figures = commands.add_parser("figures", help="все рисунки README в docs/")
         figures.add_argument("--rerun", action="store_true", help="только скриншоты вкладок цикла в Rerun (окна ненадолго откроются)")
-        commands.add_parser("pinwheel", help="тест пинвила: 360 кодов угла на позицию в одной раскладке")
+        figures.add_argument("--pinwheels", action="store_true", help="только рисунки тестов пинвила и гиперпинвила")
+        commands.add_parser("pinwheel", help="тест пинвила: 360 кодов угла на каждое из 2 × 2 мест в одной раскладке")
+        commands.add_parser("hyperpinwheel", help="тест гиперпинвила: 360 кодов угла на каждое из 4 × 4 мест в одной раскладке")
 
         detectors = commands.add_parser("detectors", help="картинка первичных детекторов кодера команды layout")
         detectors.add_argument("--angle", type=float, default=s["DETECTORS_VIEW_STIMULUS"][0])
@@ -221,8 +223,8 @@ class Commands:
         print(f"dataset={result.split} samples={result.samples} accuracy={result.accuracy:.4f}")
 
     def _figures(self, args: argparse.Namespace) -> None:
-        if args.rerun:
-            for path in self.damp.figures.rerun():
+        if args.rerun or args.pinwheels:
+            for path in self.damp.figures.rerun() if args.rerun else self.damp.figures.pinwheels():
                 print(f"figures: {path}")
             return
         print(f"figures: {self.damp.figures.readme()}")
@@ -240,10 +242,18 @@ class Commands:
         print(f"figures: {server.snapshot(str(Path(s['README_FIGURES_DIR']) / 'dashboard.png'))}")
 
     def _pinwheel(self, args: argparse.Namespace) -> None:
-        report = self.damp.layout.pinwheel()
+        self._print_pinwheel("pinwheel", self.damp.layout.pinwheel())
+
+    def _hyperpinwheel(self, args: argparse.Namespace) -> None:
+        self._print_pinwheel("hyperpinwheel", self.damp.layout.hyperpinwheel())
+
+    @staticmethod
+    def _print_pinwheel(name: str, report) -> None:  # noqa: ANN001
         print(
-            f"pinwheel: mean_neighbour_delta={report.mean_neighbour_delta:.2f} sharp={report.sharp_transition_ratio:.3f} "
-            f"singularities={report.singularities} images={', '.join(report.images)}"
+            f"{name}: positions={report.positions} points={report.points} grid={report.width}x{report.height} "
+            f"mean_neighbour_delta={report.mean_neighbour_delta:.2f} sharp={report.sharp_transition_ratio:.3f} "
+            f"singularities={report.singularities} mean_neighbour_shift={report.mean_neighbour_shift:.2f} "
+            f"place_fragments={report.place_fragments:.2f} images={', '.join(report.images)}"
         )
 
     def _detectors(self, args: argparse.Namespace) -> None:

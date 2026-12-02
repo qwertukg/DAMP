@@ -143,10 +143,11 @@ class System:
 
         return MnistLayoutRunner(**options)
 
-    def pinwheel(self):  # noqa: ANN201
+    def pinwheel(self, test: str = "pinwheel"):  # noqa: ANN201
+        """Тест пинвила (места 2 × 2) или гиперпинвила (test="hyperpinwheel", матрица мест 4 × 4), §5.13.2."""
         from damp.layout.pinwheel import PinwheelExperiment
 
-        return PinwheelExperiment()
+        return PinwheelExperiment(test=test)
 
     # ------------------------------------------------------------------ этап 6: цикл
     def cycle_step(self, groups, *, map_points: int | None):  # noqa: ANN001, ANN201

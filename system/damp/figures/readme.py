@@ -1,4 +1,4 @@
-"""Все рисунки README одним запуском: прогон цикла с наблюдателем, тест пинвила, картинки детекторов."""
+"""Все рисунки README одним запуском: прогон цикла с наблюдателем, тесты пинвила и гиперпинвила, картинки детекторов."""
 
 from __future__ import annotations
 import os
@@ -92,7 +92,7 @@ class ReadmeFigures:
             # Уровень 0 (LADDER_LEVEL0): первичная раскладка штрихов — место штриха от центра цифры.
             figures.layout_crop(glyphs[0], self.doc("stage3-layout-level0.png"), columns=20, rows=8, number=0)
         figures.layout_crop(glyphs[1], self.doc("stage3-layout.png"), columns=26, rows=12)
-        self.pinwheel(self.doc("stage3-pinwheel.png"))
+        self.pinwheels()
         figures.hierarchy(self.doc("stage4-detectors.png"))
         figures.activation(self.doc("stage4-activation.png"))
         figures.embedding(self.doc("stage5-embedding.png"))
@@ -131,6 +131,7 @@ class ReadmeFigures:
             output_path=files[0],
             component_output_path=files[1],
             energy_output_path=files[2],
+            place_output_path=os.path.join(self.work, "pinwheel.place.png"),
             layout_path=os.path.join(self.work, "pinwheel.json"),
         ).run()
         panels = [Image.open(name).convert("RGB") for name in files]
@@ -152,6 +153,98 @@ class ReadmeFigures:
             columns=3,
         )
         sheet.save(path, bottom, note="тест пинвила", data=dict(quality.as_mapping()))
+
+    def pinwheels(self) -> list[str]:
+        """Только рисунки тестов пинвила и гиперпинвила (без прогона цикла)."""
+        paths = [self.doc("stage3-pinwheel.png"), self.doc("stage3-hyperpinwheel.png")]
+        self.pinwheel(paths[0])
+        self.hyperpinwheel(paths[1])
+        return paths
+
+    def hyperpinwheel(self, path: str) -> None:
+        """Тест гиперпинвила: матрица мест 4 × 4, по 360 углов на место (§5.13.2; ожидание — гиперколонки V1)."""
+        from damp.layout.pinwheel import PinwheelExperiment, PinwheelPlaceMap
+
+        names = ["hyperpinwheel.png", "hyperpinwheel.angle.png", "hyperpinwheel.energy.png", "hyperpinwheel.place.png"]
+        files = [os.path.join(self.work, name) for name in names]
+        experiment = PinwheelExperiment(
+            test="hyperpinwheel",
+            output_path=files[0],
+            component_output_path=files[1],
+            energy_output_path=files[2],
+            place_output_path=files[3],
+            layout_path=os.path.join(self.work, "hyperpinwheel.json"),
+        )
+        layout, quality = experiment.run()
+        place_map = PinwheelPlaceMap(layout, experiment.places(layout))
+        # Псевдоцвета кода здесь почти однотонны (у всех кодов много общих бит) — на листе их нет, файл — в рабочей папке.
+        angle, place = [Image.open(files[k]).convert("RGB") for k in (1, 3)]
+        side = angle.width
+        scale = max(1, 480 // side)
+        big = [panel.resize((panel.width * scale, panel.height * scale), Image.NEAREST) for panel in (angle, place)]
+        borders = self._place_borders(big[0].copy(), place_map.place_grid(), scale)
+        legend = self._place_legend(place_map.places, place_map.place_colors(), cell=48, width=big[0].width)
+        positions = len(experiment.positions)
+        axis = sorted({x for x, _ in experiment.positions})
+        mode = "сглаживание" if settings.LAYOUT_SMOOTH_PINWHEELS else "режим статьи"
+        sheet = Sheet(
+            self.style,
+            2 * big[0].width + 3 * 20,
+            f"Тест гиперпинвила: {len(axis)} × {len(axis)} мест × {settings.PINWHEEL_ANGLE_COUNT} углов в одной раскладке",
+        )
+        bottom = sheet.grid(
+            [
+                ("Угол стимула (рис. 16)", f"сетка {side}×{side}, пиксель — ячейка; {mode}; средняя разница углов соседей "
+                 f"{quality.mean_neighbour_delta:.1f}°, сингулярностей {quality.singularities}", big[0]),
+                ("Место стимула", f"{positions} мест; средний сдвиг места между соседями {quality.mean_neighbour_shift:.2f} клетки, "
+                 f"кусков на место {quality.place_fragments:.1f}", big[1]),
+                ("Угол и границы мест", f"белая линия — соседние ячейки с разными местами; резких переходов угла "
+                 f"{quality.sharp_transition_ratio:.0%}", borders),
+                ("Цвета мест", f"X {axis[0]:g}…{axis[-1]:g} — вправо, Y — вниз, как на картинке цифры (клетки сетки "
+                 f"углопозиций)", legend),
+            ],
+            columns=2,
+        )
+        sheet.save(path, bottom, note="тест гиперпинвила", data={**quality.as_mapping(), "positions": positions, "grid": side})
+
+    @staticmethod
+    def _place_borders(image: Image.Image, place_grid, scale: int) -> Image.Image:  # noqa: ANN001
+        """Белые линии по сторонам ячеек, где соседние занятые ячейки держат разные места."""
+        from PIL import ImageDraw
+
+        draw = ImageDraw.Draw(image)
+        height, width = place_grid.shape
+        for y in range(height):
+            for x in range(width):
+                here = place_grid[y, x]
+                if here < 0:
+                    continue
+                if x + 1 < width and place_grid[y, x + 1] >= 0 and place_grid[y, x + 1] != here:
+                    edge = (x + 1) * scale
+                    draw.line([(edge, y * scale), (edge, (y + 1) * scale - 1)], fill=(255, 255, 255), width=1)
+                if y + 1 < height and place_grid[y + 1, x] >= 0 and place_grid[y + 1, x] != here:
+                    edge = (y + 1) * scale
+                    draw.line([(x * scale, edge), ((x + 1) * scale - 1, edge)], fill=(255, 255, 255), width=1)
+        return image
+
+    def _place_legend(self, places, colors, *, cell: int, width: int = 0) -> Image.Image:  # noqa: ANN001
+        """Матрица мест в их цветах: X вправо, Y вниз; подписи — координаты. width — ширина панели (подпись над ней)."""
+        from PIL import ImageDraw
+
+        xs = sorted({float(x) for x, _ in places})
+        ys = sorted({float(y) for _, y in places})
+        pad = 34
+        image = Image.new("RGB", (max(width, pad + len(xs) * cell), pad + len(ys) * cell), self.style.background)
+        draw = ImageDraw.Draw(image)
+        font = self.style.font(14)
+        for (x, y), colour in zip(places, colors):
+            left, top = pad + xs.index(float(x)) * cell, pad + ys.index(float(y)) * cell
+            draw.rectangle([left + 1, top + 1, left + cell - 2, top + cell - 2], fill=tuple(int(c) for c in colour))
+        for column, x in enumerate(xs):
+            draw.text((pad + column * cell + cell // 2 - 8, 8), f"{x:g}", fill=self.style.second, font=font)
+        for row, y in enumerate(ys):
+            draw.text((4, pad + row * cell + cell // 2 - 9), f"{y:g}", fill=self.style.second, font=font)
+        return image
 
     def layout_command_detectors(self, path: str) -> None:
         """Детекторы кодера команды layout: угол, X и Y картинки, общий код (как detectors_visual.py)."""
