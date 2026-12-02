@@ -154,6 +154,10 @@ class PinwheelReport:
         mean_neighbour_shift: средний сдвиг места стимула между соседними клетками карты, клеток сетки углопозиций
             (вне статьи: ретинотопия; чем меньше, тем плавнее).
         place_fragments: среднее число связных кусков на место; 1 — каждое место лежит одной областью.
+        angle_overlap: перекрытие детекторов угла у кодера теста (`MNIST_ANGLE_OVERLAP`).
+        angle_share: доля единиц кода, которые ставят детекторы угла (вне статьи: вес угла в коде).
+        place_angle_ratio: изменение кода от сдвига места через всю матрицу мест, делённое на изменение от поворота угла
+            на полкруга (1 − косинус); меньше 1 — угол весит больше места.
     """
 
     mean_neighbour_delta: float
@@ -166,6 +170,55 @@ class PinwheelReport:
     height: int = 0
     mean_neighbour_shift: float = 0.0
     place_fragments: float = 0.0
+    angle_overlap: float = 0.0
+    angle_share: float = 0.0
+    place_angle_ratio: float = 0.0
+
+
+@dataclass(frozen=True)
+class MnistPinwheelReport:
+    """Полный эталонный тест гиперпинвила, часть MNIST: карта уровня 0 цикла дашборда при одном перекрытии детекторов
+    угла (вне статьи). Место точки — то, что записывает код штриха: смещение от центра цифры в долях радиуса окна.
+
+    Attributes:
+        angle_overlap: перекрытие детекторов угла (`MNIST_ANGLE_OVERLAP`).
+        points: число точек карты уровня 0.
+        width: ширина сетки карты, клеток.
+        height: высота сетки карты, клеток.
+        places: число различных мест в коде штриха.
+        place_fragments: среднее число связных кусков на место; 1 — каждое место лежит одной областью.
+        singularities: число особых точек угла (центров вертушек).
+        mean_neighbour_delta: средняя разность угла между соседними клетками, градусы (круг угла 180°).
+        angle_share: доля единиц кода штриха от угла (код угла под маской места, П.5).
+        place_angle_ratio: изменение кода от сдвига места через всё окно, делённое на изменение от поворота угла на
+            полкруга (1 − косинус); больше 1 — место весит больше угла.
+    """
+
+    angle_overlap: float
+    points: int
+    width: int
+    height: int
+    places: int
+    place_fragments: float
+    singularities: int
+    mean_neighbour_delta: float
+    angle_share: float
+    place_angle_ratio: float
+
+
+@dataclass(frozen=True)
+class HyperpinwheelFullReport:
+    """Полный эталонный тест гиперпинвила: тест 4 × 4 и карта уровня 0 MNIST при тех же перекрытиях детекторов угла.
+
+    Attributes:
+        test: по `PinwheelReport` теста 4 × 4 на перекрытие, по возрастанию.
+        mnist: по `MnistPinwheelReport` на те же перекрытия.
+        sheet: путь к листу теста (`HYPERPINWHEEL_FULL_SHEET_PATH`).
+    """
+
+    test: tuple[PinwheelReport, ...]
+    mnist: tuple[MnistPinwheelReport, ...]
+    sheet: str
 
 
 @dataclass(frozen=True)

@@ -239,7 +239,7 @@ class PinwheelExperiment:
         if test == "hyperpinwheel":
             return {
                 "positions": settings.HYPERPINWHEEL_POSITIONS,
-                "empty_ratio": settings.HYPERPINWHEEL_EMPTY_RATIO,
+                "empty_ratio": settings.LAYOUT_EMPTY_RATIO,
                 "output_path": settings.HYPERPINWHEEL_OUTPUT_PATH,
                 "component_output_path": settings.HYPERPINWHEEL_COMPONENT_OUTPUT_PATH,
                 "energy_output_path": settings.HYPERPINWHEEL_ENERGY_OUTPUT_PATH,
@@ -266,11 +266,18 @@ class PinwheelExperiment:
         energy_output_path: str | None = None,
         place_output_path: str | None = None,
         layout_path: str | None = None,
+        angle_overlap: float | None = None,
     ) -> None:
+        """angle_overlap — своё перекрытие детекторов угла (MNIST_ANGLE_OVERLAP) для кодера теста; None — как в настройках.
+        С ним к именам файлов добавляется «-ov<значение>» (эталонный тест гиперпинвила, HyperpinwheelReference)."""
         if test not in self.TESTS:
             raise ValueError(f"unknown pinwheel test {test!r}: expected one of {self.TESTS}")
         defaults = self._defaults(test)
         self._test = test
+        self._angle_overlap = None if angle_overlap is None else float(angle_overlap)
+        if encoder is None and self._angle_overlap is not None:
+            with settings.overridden({"MNIST_ANGLE_OVERLAP": self._angle_overlap}):
+                encoder = PinwheelEncoderFactory.create()
         self._encoder = encoder or PinwheelEncoderFactory.create()
         self._positions = tuple((float(x), float(y)) for x, y in defaults["positions"])
         self._empty_ratio = float(defaults["empty_ratio"])
@@ -283,6 +290,12 @@ class PinwheelExperiment:
         self._energy_output_path = defaults["energy_output_path"] if energy_output_path is None else energy_output_path
         self._place_output_path = defaults["place_output_path"] if place_output_path is None else place_output_path
         self._layout_path = defaults["layout_path"] if layout_path is None else layout_path
+        if self._angle_overlap is not None:
+            tag = f"-ov{self._angle_overlap:g}"
+            self._output_path, self._component_output_path, self._energy_output_path, self._place_output_path, self._layout_path = (
+                self._tagged(path, tag) for path in (self._output_path, self._component_output_path, self._energy_output_path,
+                                                     self._place_output_path, self._layout_path)
+            )
         self._quality = PinwheelQualityEvaluator(
             period=settings.MNIST_ANGLE_MAX - settings.MNIST_ANGLE_MIN,
             smooth_delta=settings.PINWHEEL_SMOOTH_DELTA,
@@ -301,8 +314,53 @@ class PinwheelExperiment:
         return self._positions
 
     @property
+    def angle_overlap(self) -> float:
+        """Перекрытие детекторов угла у кодера теста."""
+        return float(settings.MNIST_ANGLE_OVERLAP) if self._angle_overlap is None else self._angle_overlap
+
+    @staticmethod
+    def _tagged(path: str, tag: str) -> str:
+        """«data/hyperpinwheel_test.angle.png» + «-ov0.8» → «data/hyperpinwheel_test-ov0.8.angle.png»."""
+        folder, name = os.path.split(path)
+        stem, dot, rest = name.partition(".")
+        return os.path.join(folder, f"{stem}{tag}{dot}{rest}").replace("\\", "/")
+
+    def code_balance(self) -> dict[str, float]:
+        """Вес угла и места в коде стимула (вне статьи; эталонный тест гиперпинвила показывает его переход).
+
+        angle_share — доля единиц кода, которые ставят детекторы угла (среднее по 8 углам в каждом месте теста);
+        place_angle_ratio — насколько меняется код от сдвига места через всю матрицу мест, делённое на то, насколько он
+        меняется от поворота угла на полкруга (1 − косинус); меньше 1 — угол весит больше места."""
+        period = float(settings.MNIST_ANGLE_MAX - settings.MNIST_ANGLE_MIN)
+        angles = [settings.MNIST_ANGLE_MIN + period * k / 8 for k in range(8)]
+
+        def cosine(first, second) -> float:  # noqa: ANN001
+            return first.common(second) / math.sqrt(first.count() * second.count())
+
+        shares, place_changes, angle_changes = [], [], []
+        (x0, y0), (x1, _) = min(self._positions), max(self._positions)
+        for x, y in self._positions:
+            for angle in angles:
+                _, code = self._encoder.encode(angle, x, y)
+                shares.append(len(self._encoder.dimension_bits("Angle", angle)) / max(1, code.count()))
+        for angle in angles:
+            _, here = self._encoder.encode(angle, x0, y0)
+            _, moved = self._encoder.encode(angle, x1, y0)
+            _, turned = self._encoder.encode((angle - settings.MNIST_ANGLE_MIN + period / 2) % period + settings.MNIST_ANGLE_MIN, x0, y0)
+            place_changes.append(1.0 - cosine(here, moved))
+            angle_changes.append(1.0 - cosine(here, turned))
+        balance = {
+            "angle_overlap": self.angle_overlap,
+            "angle_share": float(np.mean(shares)),
+            "place_angle_ratio": float(np.mean(place_changes) / np.mean(angle_changes)),
+            "ones": float(np.mean([self._encoder.encode(a, x0, y0)[1].count() for a in angles])),
+        }
+        LOGGER.event("pinwheel.code_balance", section=OUTSIDE_ARTICLE, data={"test": self._test, **balance})
+        return balance
+
+    @property
     def empty_ratio(self) -> float:
-        """Доля пустых ячеек раскладки теста (§7.1.6; у гиперпинвила — своя, HYPERPINWHEEL_EMPTY_RATIO)."""
+        """Доля пустых ячеек раскладки теста — LAYOUT_EMPTY_RATIO, как у всех раскладок (§7.1.6)."""
         return self._empty_ratio
 
     @property
@@ -477,6 +535,7 @@ class PinwheelExperiment:
                 "points": len(flat_codes),
                 "grid": [int(layout.width), int(layout.height)],
                 "empty_ratio": self._empty_ratio,
+                "angle_overlap": self.angle_overlap,
                 "smooth_mode": bool(settings.LAYOUT_SMOOTH_PINWHEELS),
                 **quality.as_mapping(),
             },
@@ -516,3 +575,61 @@ class PinwheelExperiment:
             },
             visuals=[LOGGER.visual_image(RerunViewerBlueprint.PLACE_MAP, place_image, static=True)],
         )
+
+
+@dataclass
+class HyperpinwheelRun:
+    """Одна раскладка эталонного теста: перекрытие детекторов угла, опыт, его карта, качество и вес угла и места в коде."""
+
+    angle_overlap: float
+    experiment: PinwheelExperiment
+    layout: Layout
+    quality: PinwheelQuality
+    balance: Mapping[str, float]
+
+
+class HyperpinwheelReference:
+    """Эталонный тест гиперпинвила (вне статьи; слово автора 2026-12-02: «это будет эталонный тест — так и должно
+    раскладываться пространство; этим тестом мы показываем переход влияния битов в коде от позиции к углу»).
+
+    Матрица мест 4 × 4 по 360 углов (тест «hyperpinwheel») раскладывается при каждом перекрытии детекторов угла из
+    HYPERPINWHEEL_ANGLE_OVERLAPS (0.8, 0.85, 0.9). Чем шире детекторы угла, тем больше бит угла в общем коде:
+    при 0.8 места лежат решёткой и в каждом своя вертушка (гиперпинвил), при 0.85 угол перевешивает место — одна
+    вертушка угла, места кольцами, при 0.9 — один пинвил на всю карту. Раскладка — как у пинвила (§5.13.2).
+    """
+
+    def __init__(self, overlaps: Sequence[float] | None = None, **paths: str | None) -> None:
+        # None — перекрытия из настроек в момент создания; paths — пути PinwheelExperiment (к ним добавится «-ov…»).
+        self._overlaps = tuple(float(v) for v in (settings.HYPERPINWHEEL_ANGLE_OVERLAPS if overlaps is None else overlaps))
+        if not self._overlaps:
+            raise ValueError("HYPERPINWHEEL_ANGLE_OVERLAPS must not be empty")
+        self._paths = paths
+
+    @property
+    def overlaps(self) -> tuple[float, ...]:
+        return self._overlaps
+
+    def experiments(self) -> list[PinwheelExperiment]:
+        return [PinwheelExperiment(test="hyperpinwheel", angle_overlap=v, **self._paths) for v in self._overlaps]
+
+    def run(self, *, save: bool = True) -> list[HyperpinwheelRun]:
+        runs = []
+        for experiment in self.experiments():
+            balance = experiment.code_balance()
+            layout, quality = experiment.run(save=save)
+            layout.release_device()  # видеопамять — следующей раскладке; клетки и подписи карта держит в памяти
+            runs.append(HyperpinwheelRun(experiment.angle_overlap, experiment, layout, quality, balance))
+        LOGGER.event(
+            "pinwheel.reference",
+            section=MAPPING_CONTINUITY,
+            data={
+                "overlaps": list(self._overlaps),
+                "angle_share": [run.balance["angle_share"] for run in runs],
+                "place_angle_ratio": [run.balance["place_angle_ratio"] for run in runs],
+                "singularities": [run.quality.singularities for run in runs],
+                "place_fragments": [run.quality.place_fragments for run in runs],
+                "mean_neighbour_shift": [run.quality.mean_neighbour_shift for run in runs],
+                "note": "эталонный тест гиперпинвила: переход влияния бит в коде от места к углу",
+            },
+        )
+        return runs

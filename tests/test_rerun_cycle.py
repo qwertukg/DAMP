@@ -95,11 +95,15 @@ class CycleRerunViewTest(unittest.TestCase):
         self.assertEqual(Counter(first.records), Counter(repeated.records))
         # Части уровня — по ходу счёта и по порядку этапов: окна (6) → коды (2) → карта (3) → детекторы и срабатывания (4)
         # → детали (5) → узнавание (7); перед каждой частью идёт её этап.
+        # Лестница могла начать уровень выше верхнего и оборваться на нём (на малом наборе уровень с одним окном на
+        # картинку вырождается): тогда показ возвращается к этапу 7 верхнего уровня — у него узнавание идёт дважды.
+        stopped_early = any(kind == "stage" and level > levels[-1] for kind, level, _ in view.order)
         for number in levels:
             parts = [name for kind, level, name in view.order if kind == "part" and level == number]
             self.assertEqual(parts, list(LEVEL_PARTS), number)
             stages = [stage for kind, level, stage in view.order if kind == "stage" and level == number and stage]
-            self.assertEqual(stages, [6, 2, 3, 4, 5, 7], number)
+            expected = [6, 2, 3, 4, 5, 7] + ([7] if stopped_early and number == levels[-1] else [])
+            self.assertEqual(stages, expected, number)
         self.assertEqual(view.order[0], ("stage", 0, 1))
         self.assertEqual(view.order[-1], ("stage", levels[-1], 0))
 

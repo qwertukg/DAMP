@@ -280,6 +280,11 @@ class MnistLadderRunner:
             raise RuntimeError("лестница не построила ни одного уровня")
         self.top_details = elements
         if settings.LADDER_CLASS_MAP:
+            # Карта классов — часть этапа 7 верхнего уровня. Если лестница оборвалась на недостроенном уровне (окон мало,
+            # уровень выродился), наблюдатель стоит на этапе того уровня, и ход раскладки карты классов не попал бы во
+            # вкладку «Распознавание» — показ возвращается к этапу 7 верхнего уровня (вне статьи: только показ).
+            if getattr(self, "_attempted", reached.number) != reached.number:
+                self._observer.stage(reached.number, LEVEL_PARTS["recognition"])
             self._class_map(elements, groups.labels, reached)
         self._log_summary()
         self._observer.finish(self.reports, self.top_accuracy)
@@ -493,10 +498,12 @@ class MnistLadderRunner:
         for number in range(1, int(settings.LADDER_CLUSTER_LEVELS) + 1):
             # Пятна (П.3): детали, стоящие ближе доли своего поля и похожие кодом, повторяют друг друга — на
             # следующий уровень идёт самая сильная из них.
+            produced = elements  # детали верхнего построенного уровня, как он их выдал: уровень оборвётся — наверх идут они
             elements = step.thin(elements, number)
             LOGGER.set_cycle(number)
             self._cycle_mark("begin", number, "↻ начало цикла: элементы уровня идут на этап 2 — окна и их коды")
             self._observer.begin(number)
+            self._attempted = number  # последний начатый уровень: оборвётся — показ вернётся к верхнему (run)
             self._observer.stage(number, LEVEL_PARTS["keyholes"])
             self._values: dict[str, object] = {}
             started = time.perf_counter()
@@ -504,6 +511,7 @@ class MnistLadderRunner:
             self._keyholes_seconds = time.perf_counter() - started
             if keyholes.taught < settings.LADDER_MAP_MIN_POINTS:
                 self._stopped(number, f"уровень {number}: окон на обучающих картинках — {keyholes.taught}")
+                elements = produced
                 break
             self._part(number, "keyholes", self._keyholes_part(keyholes, elements))
             self._observer.stage(number, LEVEL_PARTS["codes"])
@@ -511,6 +519,7 @@ class MnistLadderRunner:
                 level = step.run(elements, keyholes, watch=self._watch(number))
             except LadderLevelDegenerate as stop:
                 self._stopped(number, str(stop))
+                elements = produced
                 break
             elements = self._measure(level, elements, responses, recognition)
             del level  # память видеокарты под детекторами уровня больше не нужна

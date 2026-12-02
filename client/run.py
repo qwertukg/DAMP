@@ -87,8 +87,14 @@ class Commands:
         figures = commands.add_parser("figures", help="все рисунки README в docs/")
         figures.add_argument("--rerun", action="store_true", help="только скриншоты вкладок цикла в Rerun (окна ненадолго откроются)")
         figures.add_argument("--pinwheels", action="store_true", help="только рисунки тестов пинвила и гиперпинвила")
+        figures.add_argument("--full", action="store_true", help="с --pinwheels: ещё лист полного эталонного теста (4 × 4 и MNIST)")
         commands.add_parser("pinwheel", help="тест пинвила: 360 кодов угла на каждое из 2 × 2 мест в одной раскладке")
-        commands.add_parser("hyperpinwheel", help="тест гиперпинвила: 360 кодов угла на каждое из 4 × 4 мест в одной раскладке")
+        hyper = commands.add_parser("hyperpinwheel", help="эталонный тест гиперпинвила: 4 × 4 мест × 360 углов при перекрытиях "
+                                    "детекторов угла 0.7…0.9 (стандартный)")
+        tier = hyper.add_mutually_exclusive_group()
+        tier.add_argument("--quick", action="store_true", help="быстрый: только гиперпинвил при HYPERPINWHEEL_QUICK_OVERLAP (0.8)")
+        tier.add_argument("--full", action="store_true", help="полный: ещё карта уровня 0 MNIST при тех же перекрытиях и лист "
+                          "HYPERPINWHEEL_FULL_SHEET_PATH")
 
         detectors = commands.add_parser("detectors", help="картинка первичных детекторов кодера команды layout")
         detectors.add_argument("--angle", type=float, default=s["DETECTORS_VIEW_STIMULUS"][0])
@@ -224,7 +230,7 @@ class Commands:
 
     def _figures(self, args: argparse.Namespace) -> None:
         if args.rerun or args.pinwheels:
-            for path in self.damp.figures.rerun() if args.rerun else self.damp.figures.pinwheels():
+            for path in self.damp.figures.rerun() if args.rerun else self.damp.figures.pinwheels(full=args.full):
                 print(f"figures: {path}")
             return
         print(f"figures: {self.damp.figures.readme()}")
@@ -245,7 +251,21 @@ class Commands:
         self._print_pinwheel("pinwheel", self.damp.layout.pinwheel())
 
     def _hyperpinwheel(self, args: argparse.Namespace) -> None:
-        self._print_pinwheel("hyperpinwheel", self.damp.layout.hyperpinwheel())
+        if args.full:
+            full = self.damp.layout.hyperpinwheel_full()
+            for report in full.test:
+                self._print_pinwheel(f"hyperpinwheel ov{report.angle_overlap:g}", report)
+            for report in full.mnist:
+                print(
+                    f"hyperpinwheel mnist ov{report.angle_overlap:g}: points={report.points} grid={report.width}x{report.height} "
+                    f"places={report.places} place_fragments={report.place_fragments:.2f} singularities={report.singularities} "
+                    f"mean_neighbour_delta={report.mean_neighbour_delta:.2f} angle_share={report.angle_share:.3f} "
+                    f"place_angle_ratio={report.place_angle_ratio:.2f}"
+                )
+            print(f"hyperpinwheel full: {full.sheet}")
+            return
+        for report in self.damp.layout.hyperpinwheel(quick=args.quick):
+            self._print_pinwheel(f"hyperpinwheel ov{report.angle_overlap:g}", report)
 
     @staticmethod
     def _print_pinwheel(name: str, report) -> None:  # noqa: ANN001
@@ -253,7 +273,8 @@ class Commands:
             f"{name}: positions={report.positions} points={report.points} grid={report.width}x{report.height} "
             f"mean_neighbour_delta={report.mean_neighbour_delta:.2f} sharp={report.sharp_transition_ratio:.3f} "
             f"singularities={report.singularities} mean_neighbour_shift={report.mean_neighbour_shift:.2f} "
-            f"place_fragments={report.place_fragments:.2f} images={', '.join(report.images)}"
+            f"place_fragments={report.place_fragments:.2f} angle_overlap={report.angle_overlap:g} "
+            f"angle_share={report.angle_share:.3f} place_angle_ratio={report.place_angle_ratio:.2f} images={', '.join(report.images)}"
         )
 
     def _detectors(self, args: argparse.Namespace) -> None:

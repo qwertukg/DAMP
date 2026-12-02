@@ -149,6 +149,20 @@ class System:
 
         return PinwheelExperiment(test=test)
 
+    def hyperpinwheel_reference(self, overlaps=None):  # noqa: ANN001, ANN201
+        """Эталонный тест гиперпинвила: матрица мест 4 × 4 при перекрытиях детекторов угла overlaps (None —
+        HYPERPINWHEEL_ANGLE_OVERLAPS)."""
+        from damp.layout.pinwheel import HyperpinwheelReference
+
+        return HyperpinwheelReference(overlaps)
+
+    def hyperpinwheel_mnist(self, overlaps=None):  # noqa: ANN001, ANN201
+        """Полный эталонный тест, часть MNIST: карта уровня 0 цикла дашборда при перекрытиях детекторов угла overlaps
+        (None — HYPERPINWHEEL_ANGLE_OVERLAPS)."""
+        from damp.cycle.hyperpinwheel_mnist import MnistLevel0Reference
+
+        return MnistLevel0Reference(overlaps)
+
     # ------------------------------------------------------------------ этап 6: цикл
     def cycle_step(self, groups, *, map_points: int | None):  # noqa: ANN001, ANN201
         """Проход уровня по тем же правилам, что у команды ladder (§6.6): окна внимания (П.2, П.3), их коды (П.4–П.7),

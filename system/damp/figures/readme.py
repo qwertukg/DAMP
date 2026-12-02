@@ -154,58 +154,142 @@ class ReadmeFigures:
         )
         sheet.save(path, bottom, note="тест пинвила", data=dict(quality.as_mapping()))
 
-    def pinwheels(self) -> list[str]:
-        """Только рисунки тестов пинвила и гиперпинвила (без прогона цикла)."""
+    def pinwheels(self, *, full: bool = False) -> list[str]:
+        """Только рисунки тестов пинвила и гиперпинвила (без прогона цикла): пинвил и стандартный эталонный тест;
+        full — ещё лист полного теста (4 × 4 и карта уровня 0 MNIST; учит цикл дашборда на каждое перекрытие)."""
         paths = [self.doc("stage3-pinwheel.png"), self.doc("stage3-hyperpinwheel.png")]
         self.pinwheel(paths[0])
         self.hyperpinwheel(paths[1])
+        if full:
+            paths.append(self.doc("stage3-hyperpinwheel-full.png"))
+            self.hyperpinwheel_full(paths[2])
         return paths
 
-    def hyperpinwheel(self, path: str) -> None:
-        """Тест гиперпинвила: матрица мест 4 × 4, по 360 углов на место (§5.13.2; ожидание — гиперколонки V1)."""
-        from damp.layout.pinwheel import PinwheelExperiment, PinwheelPlaceMap
+    def _hyperpinwheel_runs(self, overlaps=None) -> list:  # noqa: ANN001
+        """Раскладки эталонного теста 4 × 4 (рабочие файлы — в рабочей папке рисунков; раскладки — из кеша шагов)."""
+        from damp.layout.pinwheel import HyperpinwheelReference
 
-        names = ["hyperpinwheel.png", "hyperpinwheel.angle.png", "hyperpinwheel.energy.png", "hyperpinwheel.place.png"]
-        files = [os.path.join(self.work, name) for name in names]
-        experiment = PinwheelExperiment(
-            test="hyperpinwheel",
-            output_path=files[0],
-            component_output_path=files[1],
-            energy_output_path=files[2],
-            place_output_path=files[3],
+        return HyperpinwheelReference(
+            overlaps,
+            output_path=os.path.join(self.work, "hyperpinwheel.png"),
+            component_output_path=os.path.join(self.work, "hyperpinwheel.angle.png"),
+            energy_output_path=os.path.join(self.work, "hyperpinwheel.energy.png"),
+            place_output_path=os.path.join(self.work, "hyperpinwheel.place.png"),
             layout_path=os.path.join(self.work, "hyperpinwheel.json"),
-        )
-        layout, quality = experiment.run()
-        place_map = PinwheelPlaceMap(layout, experiment.places(layout))
-        # Псевдоцвета кода здесь почти однотонны (у всех кодов много общих бит) — на листе их нет, файл — в рабочей папке.
-        angle, place = [Image.open(files[k]).convert("RGB") for k in (1, 3)]
-        side = angle.width
-        scale = max(1, 480 // side)
-        big = [panel.resize((panel.width * scale, panel.height * scale), Image.NEAREST) for panel in (angle, place)]
-        borders = self._place_borders(big[0].copy(), place_map.place_grid(), scale)
-        legend = self._place_legend(place_map.places, place_map.place_colors(), cell=48, width=big[0].width)
-        positions = len(experiment.positions)
-        axis = sorted({x for x, _ in experiment.positions})
-        mode = "сглаживание" if settings.LAYOUT_SMOOTH_PINWHEELS else "режим статьи"
-        sheet = Sheet(
-            self.style,
-            2 * big[0].width + 3 * 20,
-            f"Тест гиперпинвила: {len(axis)} × {len(axis)} мест × {settings.PINWHEEL_ANGLE_COUNT} углов в одной раскладке",
-        )
-        bottom = sheet.grid(
-            [
-                ("Угол стимула (рис. 16)", f"сетка {side}×{side}, пиксель — ячейка; {mode}; средняя разница углов соседей "
-                 f"{quality.mean_neighbour_delta:.1f}°, сингулярностей {quality.singularities}", big[0]),
-                ("Место стимула", f"{positions} мест; средний сдвиг места между соседями {quality.mean_neighbour_shift:.2f} клетки, "
-                 f"кусков на место {quality.place_fragments:.1f}", big[1]),
-                ("Угол и границы мест", f"белая линия — соседние ячейки с разными местами; резких переходов угла "
-                 f"{quality.sharp_transition_ratio:.0%}", borders),
-                ("Цвета мест", f"X {axis[0]:g}…{axis[-1]:g} — вправо, Y — вниз, как на картинке цифры (клетки сетки "
-                 f"углопозиций)", legend),
-            ],
-            columns=2,
-        )
-        sheet.save(path, bottom, note="тест гиперпинвила", data={**quality.as_mapping(), "positions": positions, "grid": side})
+        ).run()
+
+    def hyperpinwheel(self, path: str) -> None:
+        """Стандартный эталонный тест гиперпинвила: матрица мест 4 × 4 по 360 углов при перекрытиях детекторов угла
+        HYPERPINWHEEL_ANGLE_OVERLAPS (0.7…0.9) — переход влияния бит в коде от места к углу (§5.13.2; вне статьи, слово
+        автора 2026-12-02)."""
+        self.hyperpinwheel_sheet(path, self._hyperpinwheel_runs())
+
+    def hyperpinwheel_full(self, path: str) -> None:
+        """Полный эталонный тест гиперпинвила: стандартный тест 4 × 4 и карта уровня 0 MNIST (цикл дашборда на
+        HYPERPINWHEEL_MNIST_TRAIN обучающих) при тех же перекрытиях детекторов угла (вне статьи, слово автора 2026-12-02)."""
+        from damp.cycle.hyperpinwheel_mnist import MnistLevel0Reference
+
+        runs = self._hyperpinwheel_runs()
+        self.hyperpinwheel_sheet(path, runs, MnistLevel0Reference([run.angle_overlap for run in runs]).run())
+
+    def hyperpinwheel_sheet(self, path: str, runs, mnist=None) -> str:  # noqa: ANN001
+        """Лист эталонного теста (вид, принятый автором 2026-12-02): вверху таблица «перекрытие | угол | позиция» — доля
+        единиц кода от детекторов угла и от детекторов места (у теста 4 × 4 и, если есть, у карты уровня 0 MNIST); на
+        перекрытие — строка карт, сгруппированных по типу: угол, место, угол с белыми границами мест (тест, затем MNIST).
+        Текст — только перекрытие и проценты. mnist — MnistLevel0Run по тем же перекрытиям либо None (стандартный тест)."""
+        from damp.layout.pinwheel import PinwheelPlaceMap
+
+        mnist = list(mnist or [])
+        if mnist and [run.angle_overlap for run in mnist] != [run.angle_overlap for run in runs]:
+            raise ValueError("перекрытия теста 4 × 4 и MNIST не совпадают")
+        panel = 432
+        side = max(run.layout.width for run in runs)
+        scale = max(1, panel // side)
+        mside = max((max(run.height, run.width) for run in mnist), default=0)
+        mscale = max(1, round(panel / mside)) if mnist else 0
+        kinds = 2 if mnist else 1
+        width = 3 * side * scale + 3 * mside * mscale + (3 * kinds + 1) * 20 + 30
+        first = runs[0].experiment
+        axis = sorted({x for x, _ in first.positions})
+        head = "Эталонный тест гиперпинвила — " + ("полный: тест 4 × 4 и карта уровня 0 MNIST" if mnist else "тест 4 × 4")
+        sheet = Sheet(self.style, width, head + " — по перекрытию детекторов угла")
+        about = ("Процент угла и процент позиции — доля единиц кода, которые ставят детекторы угла и детекторы места. "
+                 f"Тест 4 × 4: код Angle‖X‖Y, место — матрица {len(axis)} × {len(axis)}, по {settings.PINWHEEL_ANGLE_COUNT} углов на место.")
+        if mnist:
+            about += (f" MNIST: карта уровня 0 цикла дашборда ({settings.HYPERPINWHEEL_MNIST_TRAIN} обучающих), код штриха — "
+                      "биты места ‖ код угла под маской места (П.5); место — то, что записывает код: смещение штриха от центра "
+                      f"цифры в долях радиуса окна ({mnist[0].distinct_places} мест). Цвета мест — та же шкала по углам, что у теста.")
+        top = sheet.text(sheet.margin, sheet.top, about, width - 2 * sheet.margin)
+        top = self._balance_table(sheet, top, runs, mnist)
+        place_map, data = None, {}
+        for number, run in enumerate(runs):
+            experiment, layout, quality, balance = run.experiment, run.layout, run.quality, run.balance
+            place_map = PinwheelPlaceMap(layout, experiment.places(layout))
+            angle = Image.open(experiment.images[1]).convert("RGB")
+            place = Image.open(experiment.images[3]).convert("RGB")
+            big = [picture.resize((picture.width * scale, picture.height * scale), Image.NEAREST) for picture in (angle, place)]
+            borders = self._place_borders(big[0].copy(), place_map.place_grid(), scale)
+            current = " — как в конвейере" if abs(run.angle_overlap - float(settings.MNIST_ANGLE_OVERLAP)) < 1e-9 else ""
+            line = f"Перекрытие детекторов угла {run.angle_overlap:g}{current}   |   угол: 4x4 {balance['angle_share']:.0%}"
+            if mnist:
+                other = mnist[number]
+                own = other.balance["angle_share"]
+                line += f", MNIST {own:.0%}   |   позиция: 4x4 {1 - balance['angle_share']:.0%}, MNIST {1 - own:.0%}"
+                omap = other.place_map()
+                obig = [Image.fromarray(array).resize((other.width * mscale, other.height * mscale), Image.NEAREST)
+                        for array in (other.angle_image(), omap.image())]
+                oborders = self._place_borders(obig[0].copy(), omap.place_grid(), mscale)
+                panels = [("Тест: угол", "", big[0]), ("MNIST: угол штриха", "", obig[0]),
+                          ("Тест: место", "", big[1]), ("MNIST: место штриха (в коде)", "", obig[1]),
+                          ("Тест: угол и границы мест", "", borders), ("MNIST: угол и границы мест", "", oborders)]
+                data[f"mnist_ov{run.angle_overlap:g}"] = {
+                    "points": other.points, "places": other.distinct_places, "place_fragments": other.place_fragments,
+                    "singularities": other.singularities, **dict(other.balance)}
+            else:
+                line += f"   |   позиция: 4x4 {1 - balance['angle_share']:.0%}"
+                panels = [("Тест: угол", "", big[0]), ("Тест: место", "", big[1]), ("Тест: угол и границы мест", "", borders)]
+            top = sheet.text(sheet.margin, top + 14, line, width - 2 * sheet.margin, size=22, colour=self.style.ink)
+            top = sheet.grid(panels, columns=len(panels), top=top)
+            data[f"ov{run.angle_overlap:g}"] = {**quality.as_mapping(), **balance}
+        legend = self._place_legend(place_map.places, place_map.place_colors(), cell=40, width=side * scale)
+        note = f"X {axis[0]:g}…{axis[-1]:g} — вправо, Y — вниз, как на картинке цифры (клетки сетки углопозиций)"
+        if mnist:
+            note += "; у MNIST — та же шкала по смещению от центра цифры (−1…1 радиуса окна)"
+        bottom = sheet.grid([("Цвета мест", note, legend)], columns=1, top=top)
+        return sheet.save(path, bottom, note="эталонный тест гиперпинвила" + (" — полный" if mnist else ""),
+                          data={"positions": len(first.positions), "grid": side, **data})
+
+    def _balance_table(self, sheet: Sheet, top: int, runs, mnist) -> int:  # noqa: ANN001
+        """Таблица «перекрытие детекторов угла | угол | позиция»: под «угол» и «позиция» — колонки 4x4 и MNIST (если есть)."""
+        font, bold = self.style.font(20), self.style.font(20, bold=True)
+        ink, line = self.style.ink, self.style.second
+        left = sheet.margin
+        sub = ["4x4", "MNIST"] if mnist else ["4x4"]
+        step = 120
+        angle_left = left + 330
+        place_left = angle_left + step * len(sub) + 40
+        right = place_left + step * len(sub)
+        bottom = top + 12 + 62 + 30 * len(runs)
+        top += 12
+        sheet.draw.text((left, top + 15), "перекрытие детекторов угла", fill=ink, font=bold)
+        sheet.draw.text((angle_left, top), "угол", fill=ink, font=bold)
+        sheet.draw.text((place_left, top), "позиция", fill=ink, font=bold)
+        for x in (angle_left, place_left):
+            sheet.draw.line([(x - 12, top - 4), (x - 12, bottom)], fill=line, width=1)
+        sheet.draw.line([(angle_left - 12, top + 28), (right, top + 28)], fill=line, width=1)
+        top += 32
+        for k, name in enumerate(sub):
+            sheet.draw.text((angle_left + k * step, top), name, fill=ink, font=bold)
+            sheet.draw.text((place_left + k * step, top), name, fill=ink, font=bold)
+        sheet.draw.line([(left, top + 28), (right, top + 28)], fill=line, width=1)
+        for number, run in enumerate(runs):
+            top += 30
+            shares = [run.balance["angle_share"]] + ([mnist[number].balance["angle_share"]] if mnist else [])
+            sheet.draw.text((left, top + 4), f"{run.angle_overlap:g}", fill=line, font=font)
+            for k, share in enumerate(shares):
+                sheet.draw.text((angle_left + k * step, top + 4), f"{share:.0%}", fill=line, font=font)
+                sheet.draw.text((place_left + k * step, top + 4), f"{1 - share:.0%}", fill=line, font=font)
+        return top + 50
 
     @staticmethod
     def _place_borders(image: Image.Image, place_grid, scale: int) -> Image.Image:  # noqa: ANN001

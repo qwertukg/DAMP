@@ -38,7 +38,9 @@ from .reports import (
     CycleReport,
     Evaluation,
     LayoutSummary,
+    HyperpinwheelFullReport,
     LevelFailed,
+    MnistPinwheelReport,
     PinwheelReport,
     Prediction,
     Stage,
@@ -380,38 +382,109 @@ class Layout(_Stage):
         """
         return self._pinwheel("pinwheel")
 
-    def hyperpinwheel(self) -> PinwheelReport:
-        """Прогон. Тест гиперпинвила: матрица мест 4 × 4 (`HYPERPINWHEEL_AXIS` по X и по Y), по 360 кодов угла на место, в одной раскладке.
+    def hyperpinwheel(self, *, quick: bool = False) -> tuple[PinwheelReport, ...]:
+        """Прогон. Эталонный тест гиперпинвила: матрица мест 4 × 4 (`HYPERPINWHEEL_AXIS` по X и по Y), по 360 кодов угла на место,
+        раскладывается при каждом перекрытии детекторов угла (`MNIST_ANGLE_OVERLAP` — доля ширины детектора угла, общая с
+        соседним).
 
-        Раскладка — как у пинвила (§5.13.2). Ожидание в режиме сглаживания — вне статьи, по гиперколонкам V1: пинвилы мест
-        сложены в карту по месту, угол непрерывен и через границы мест.
+        Стандартный тест — перекрытия `HYPERPINWHEEL_ANGLE_OVERLAPS` (0.7, 0.75, 0.8, 0.85, 0.9); быстрый (`quick`) — только
+        `HYPERPINWHEEL_QUICK_OVERLAP` (0.8); полный — `hyperpinwheel_full()`. Раскладка — как у пинвила (§5.13.2). Тест
+        показывает переход влияния бит в коде от места к углу (вне статьи, слово автора 2026-12-02): при 0.7–0.8 места
+        лежат решёткой и в каждом своя вертушка (гиперпинвил), при 0.85 угол перевешивает место — одна вертушка угла,
+        места кольцами, при 0.9 — один пинвил на всю карту.
+
+        Args:
+            quick: быстрый тест — только гиперпинвил при `HYPERPINWHEEL_QUICK_OVERLAP`.
 
         Returns:
-            `PinwheelReport`: качество карты по углу и месту, пути к картинкам (`data/hyperpinwheel_test.*`).
+            По `PinwheelReport` на перекрытие, по возрастанию: качество карты по углу и месту, вес угла в коде
+            (`angle_share`, `place_angle_ratio`), пути к картинкам (`data/hyperpinwheel_test-ov<перекрытие>.*`).
 
         Example:
-            >>> report = Damp().layout.hyperpinwheel()
-            >>> report.positions
-            16
+            >>> reports = Damp().layout.hyperpinwheel()
+            >>> [report.angle_overlap for report in reports]
+            [0.7, 0.75, 0.8, 0.85, 0.9]
         """
-        return self._pinwheel("hyperpinwheel")
+        with self._session.active():
+            overlaps = (float(system.settings.HYPERPINWHEEL_QUICK_OVERLAP),) if quick else None
+            return tuple(
+                self._report(run.experiment, run.layout, run.quality, run.balance)
+                for run in system.hyperpinwheel_reference(overlaps).run()
+            )
+
+    def hyperpinwheel_mnist(self) -> tuple[MnistPinwheelReport, ...]:
+        """Прогон. Часть MNIST полного эталонного теста: карта уровня 0 цикла дашборда (`HYPERPINWHEEL_MNIST_TRAIN`
+        обучающих; шаги — из кеша) при каждом перекрытии детекторов угла из `HYPERPINWHEEL_ANGLE_OVERLAPS` (вне статьи).
+
+        Место точки — то, что записывает код штриха уровня 0: смещение от центра цифры в долях радиуса окна. Без кеша цикл
+        учится около 10 минут на перекрытие.
+
+        Returns:
+            По `MnistPinwheelReport` на перекрытие, по возрастанию: точки и места карты, куски на место, особые точки угла,
+            вес угла в коде штриха.
+
+        Example:
+            >>> [report.places for report in Damp().layout.hyperpinwheel_mnist()]
+            [233, 233, 233, 233, 233]
+        """
+        with self._session.active():
+            return tuple(self._mnist_report(run) for run in system.hyperpinwheel_mnist().run())
+
+    def hyperpinwheel_full(self, path: str | None = None) -> HyperpinwheelFullReport:
+        """Прогон. Полный эталонный тест гиперпинвила: стандартный тест 4 × 4 и карта уровня 0 MNIST при тех же перекрытиях
+        детекторов угла (`HYPERPINWHEEL_ANGLE_OVERLAPS`) и лист: таблица «перекрытие | угол | позиция» (4x4, MNIST) и карты
+        по типу — угол, место, угол с границами мест (вне статьи, слово автора 2026-12-02).
+
+        Args:
+            path: куда сохранить лист; `None` — `HYPERPINWHEEL_FULL_SHEET_PATH`.
+
+        Returns:
+            `HyperpinwheelFullReport`: отчёты теста 4 × 4 и MNIST по перекрытиям и путь к листу.
+        """
+        with self._session.active():
+            figures = system.readme_figures()
+            runs = figures._hyperpinwheel_runs()
+            mnist = system.hyperpinwheel_mnist([run.angle_overlap for run in runs]).run()
+            sheet = figures.hyperpinwheel_sheet(str(system.settings.HYPERPINWHEEL_FULL_SHEET_PATH if path is None else path), runs, mnist)
+            return HyperpinwheelFullReport(
+                test=tuple(self._report(run.experiment, run.layout, run.quality, run.balance) for run in runs),
+                mnist=tuple(self._mnist_report(run) for run in mnist),
+                sheet=str(sheet),
+            )
+
+    @staticmethod
+    def _mnist_report(run) -> MnistPinwheelReport:  # noqa: ANN001
+        return MnistPinwheelReport(
+            angle_overlap=float(run.angle_overlap), points=int(run.points), width=int(run.width), height=int(run.height),
+            places=int(run.distinct_places), place_fragments=float(run.place_fragments), singularities=int(run.singularities),
+            mean_neighbour_delta=float(run.mean_neighbour_delta), angle_share=float(run.balance["angle_share"]),
+            place_angle_ratio=float(run.balance["place_angle_ratio"]),
+        )
 
     def _pinwheel(self, test: str) -> PinwheelReport:
         with self._session.active():
             experiment = system.pinwheel(test)
+            balance = experiment.code_balance()
             layout, quality = experiment.run()
-            return PinwheelReport(
-                mean_neighbour_delta=float(quality.mean_neighbour_delta),
-                sharp_transition_ratio=float(quality.sharp_transition_ratio),
-                singularities=int(quality.singularities),
-                images=tuple(str(path) for path in experiment.images),
-                positions=len(experiment.positions),
-                points=len(layout.labels()),
-                width=int(layout.width),
-                height=int(layout.height),
-                mean_neighbour_shift=float(quality.mean_neighbour_shift),
-                place_fragments=float(quality.place_fragments),
-            )
+            return self._report(experiment, layout, quality, balance)
+
+    @staticmethod
+    def _report(experiment, layout, quality, balance) -> PinwheelReport:  # noqa: ANN001
+        return PinwheelReport(
+            mean_neighbour_delta=float(quality.mean_neighbour_delta),
+            sharp_transition_ratio=float(quality.sharp_transition_ratio),
+            singularities=int(quality.singularities),
+            images=tuple(str(path) for path in experiment.images),
+            positions=len(experiment.positions),
+            points=len(layout.labels()),
+            width=int(layout.width),
+            height=int(layout.height),
+            mean_neighbour_shift=float(quality.mean_neighbour_shift),
+            place_fragments=float(quality.place_fragments),
+            angle_overlap=float(balance["angle_overlap"]),
+            angle_share=float(balance["angle_share"]),
+            place_angle_ratio=float(balance["place_angle_ratio"]),
+        )
 
 
 class Detectors(_Stage):
@@ -1023,14 +1096,19 @@ class Figures:
         with self._session.active():
             return system.readme_figures().structure()
 
-    def pinwheels(self) -> list[str]:
-        """Только рисунки тестов пинвила и гиперпинвила (`docs/stage3-pinwheel.png`, `docs/stage3-hyperpinwheel.png`), без прогона цикла.
+    def pinwheels(self, *, full: bool = False) -> list[str]:
+        """Только рисунки тестов пинвила и гиперпинвила (`docs/stage3-pinwheel.png`, `docs/stage3-hyperpinwheel.png` —
+        стандартный эталонный тест), без прогона цикла.
+
+        Args:
+            full: ещё лист полного эталонного теста (`docs/stage3-hyperpinwheel-full.png`: 4 × 4 и карта уровня 0 MNIST;
+                учит цикл дашборда на каждое перекрытие, шаги — из кеша).
 
         Returns:
-            Пути к двум рисункам.
+            Пути к рисункам.
         """
         with self._session.active():
-            return system.readme_figures().pinwheels()
+            return system.readme_figures().pinwheels(full=full)
 
     def rerun(self) -> list[str]:
         """Скриншоты вкладок цикла в Rerun для README: Обзор и этапы 1–7 на прогоне README.
