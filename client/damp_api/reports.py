@@ -8,7 +8,7 @@
 | `Stage` | этап пайплайна | `Damp.stages`, поле `about` каждого этапа |
 | `Stimulus`, `Picture` | углопозиция и картинка прогона | `Stimuli.of_image`, `Digits.picture` |
 | `Code` | разреженный код | `Coding.encode` |
-| `LayoutSummary`, `PinwheelReport` | итог раскладки, тест пинвила | `Layout.build`, `Layout.pinwheel` |
+| `LayoutSummary`, `PinwheelReport` | итог раскладки, тесты пинвила и гиперпинвила | `Layout.build`, `Layout.pinwheel`, `Layout.hyperpinwheel` |
 | `CycleLevel`, `CycleReport` | уровень цикла и итог цикла | `Cycle.run` |
 | `Sight`, `SightLevel` | путь новой картинки через обученный цикл | `TrainedLadder.see` |
 | `LevelMap`, `TrainingSticks` | карты уровней обученного цикла и углопозиции обучающих картинок | `TrainedLadder.maps`, `TrainedLadder.sticks` |
@@ -140,19 +140,32 @@ class LayoutSummary:
 
 @dataclass(frozen=True)
 class PinwheelReport:
-    """Тест пинвила (§5.13.2): качество карты по углу и файлы картинок.
+    """Тест пинвила или гиперпинвила (§5.13.2): качество карты по углу и месту, файлы картинок.
 
     Attributes:
         mean_neighbour_delta: средняя разность угла между соседними клетками, градусы; чем меньше, тем плавнее.
         sharp_transition_ratio: доля резких переходов угла между соседними клетками.
         singularities: число особых точек (центров вертушек).
-        images: пути к картинкам теста: угол, его компоненты, энергия.
+        images: пути к картинкам теста: псевдоцвета кода, угол, энергия, место стимула.
+        positions: число мест стимулов (4 у пинвила, 16 у гиперпинвила).
+        points: число точек раскладки (места × углы).
+        width: ширина сетки карты, клеток.
+        height: высота сетки карты, клеток.
+        mean_neighbour_shift: средний сдвиг места стимула между соседними клетками карты, клеток сетки углопозиций
+            (вне статьи: ретинотопия; чем меньше, тем плавнее).
+        place_fragments: среднее число связных кусков на место; 1 — каждое место лежит одной областью.
     """
 
     mean_neighbour_delta: float
     sharp_transition_ratio: float
     singularities: int
     images: tuple[str, ...]
+    positions: int = 0
+    points: int = 0
+    width: int = 0
+    height: int = 0
+    mean_neighbour_shift: float = 0.0
+    place_fragments: float = 0.0
 
 
 @dataclass(frozen=True)

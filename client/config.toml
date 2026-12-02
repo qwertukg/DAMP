@@ -868,7 +868,8 @@ DECODER_CALIBRATION_TEMPERATURES = [0.25, 0.35, 0.5, 0.75, 1.0]  # [РАСШИР
 # 9. Рисунки: стиль, рисунки README, картинки детекторов, тест пинвила
 # ==============================================================================================================
 [figures]
-# --- Тест MNIST-кодера: по 360 углов при двух позициях в сетке участков.
+# --- Тесты MNIST-кодера: по 360 углов на каждое место, все места в одной раскладке (§5.13.2).
+# Пинвил — места PINWHEEL_POSITIONS (2 × 2); гиперпинвил — матрица мест 4 × 4 (HYPERPINWHEEL_AXIS по X и по Y).
 # Код Angle || X || Y и параметры раскладки общие с MNIST (§2.2.3, §4.6, §5).
 #
 # --- Визуализация первичных детекторов угла и позиции (detectors_visual.py): слои, рецептивные поля,
@@ -913,7 +914,23 @@ PINWHEEL_SMOOTH_DELTA = 15.0  # [РАСШИРЕНИЕ]
 PINWHEEL_OUTPUT_PATH = "data/pinwheel_test.png"  # [РАСШИРЕНИЕ]
 PINWHEEL_COMPONENT_OUTPUT_PATH = "data/pinwheel_test.angle.png"  # [РАСШИРЕНИЕ]
 PINWHEEL_ENERGY_OUTPUT_PATH = "data/pinwheel_test.energy.png"  # [РАСШИРЕНИЕ]
+PINWHEEL_PLACE_OUTPUT_PATH = "data/pinwheel_test.place.png"  # [РАСШИРЕНИЕ]
 PINWHEEL_LAYOUT_PATH = "data/pinwheel_test.json"  # [РАСШИРЕНИЕ]
+# Гиперпинвил (вне статьи, ожидание по гиперколонкам V1): места — все пары (X, Y) из HYPERPINWHEEL_AXIS,
+# 4 × 4 = 16 мест × 360 углов = 5 760 кодов. Шаг 5 клеток сетки углопозиций; места пинвила (10, 20) входят.
+# Ожидание в режиме сглаживания: пинвилы мест сложены в карту по месту, угол непрерывен и через границы мест. Складывается
+# при MNIST_ANGLE_OVERLAP 0.7–0.8; при 0.85 угол перевешивает место — одна вертушка угла, места кольцами (README, этап 3).
+HYPERPINWHEEL_AXIS = [5.0, 10.0, 15.0, 20.0]  # [РАСШИРЕНИЕ]
+# Доля пустых ячеек раскладки гиперпинвила (у пинвила и MNIST — LAYOUT_EMPTY_RATIO, §7.1.6). По слову автора
+# «точки зажало», «границы ещё мешают»: при 0.15 (сетка 82×82) и 0.5 (93×93) карта касается краёв сетки; при 1.0
+# (108×108) висит свободно, решётка мест ровнее всего; при 1.5 отдельные точки разбегаются по пустому полю. Подобрано
+# при MNIST_ANGLE_OVERLAP = 0.7.
+HYPERPINWHEEL_EMPTY_RATIO = 1.0  # [НЕ КАНОН] §7.1.6 — около 15 %; только для теста гиперпинвила
+HYPERPINWHEEL_OUTPUT_PATH = "data/hyperpinwheel_test.png"  # [РАСШИРЕНИЕ]
+HYPERPINWHEEL_COMPONENT_OUTPUT_PATH = "data/hyperpinwheel_test.angle.png"  # [РАСШИРЕНИЕ]
+HYPERPINWHEEL_ENERGY_OUTPUT_PATH = "data/hyperpinwheel_test.energy.png"  # [РАСШИРЕНИЕ]
+HYPERPINWHEEL_PLACE_OUTPUT_PATH = "data/hyperpinwheel_test.place.png"  # [РАСШИРЕНИЕ]
+HYPERPINWHEEL_LAYOUT_PATH = "data/hyperpinwheel_test.json"  # [РАСШИРЕНИЕ]
 DETECTORS_VIEW_OUTPUT_PATH = "data/detectors_view.png"  # [РАСШИРЕНИЕ]
 DETECTORS_VIEW_STIMULUS = [45.0, 14.0, 14.0]  # [РАСШИРЕНИЕ]
 DETECTORS_VIEW_INACTIVE_ALPHA = 0.3  # [РАСШИРЕНИЕ]

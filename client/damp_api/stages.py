@@ -14,7 +14,7 @@
 |---|---|---|---|---|
 | 1 | `Stimuli` | `stimuli` | `digits` | `of_image`, `sketch`, `contour_table` |
 | 2 | `Coding` | `coding` | `sticks`, `keyholes` | `encode`, `detectors_picture` |
-| 3 | `Layout` | `layout` | `memory` | `build`, `pinwheel` |
+| 3 | `Layout` | `layout` | `memory` | `build`, `pinwheel`, `hyperpinwheel` |
 | 4 | `Detectors` | `detectors` | `build`, `fire` | — |
 | 5 | `Embeddings` | `embeddings` | `details` | `build` |
 | 6 | `Cycle` | `cycle` | `keyholes`, `step`, `covers`, `trained` | `run` |
@@ -368,19 +368,49 @@ class Layout(_Stage):
             return LayoutSummary(points=len(layout.cells_array()), width=int(layout.width), height=int(layout.height))
 
     def pinwheel(self) -> PinwheelReport:
-        """Прогон. Тест пинвила (§5.13.2): 360 кодов угла на каждую позицию в одной раскладке.
+        """Прогон. Тест пинвила (§5.13.2): 360 кодов угла на каждое из мест `PINWHEEL_POSITIONS` (2 × 2) в одной раскладке.
 
         Returns:
-            `PinwheelReport`: качество карты по углу и пути к картинкам.
+            `PinwheelReport`: качество карты по углу и месту, пути к картинкам (`data/pinwheel_test.*`).
+
+        Example:
+            >>> report = Damp().layout.pinwheel()
+            >>> report.images[1]
+            'data/pinwheel_test.angle.png'
         """
+        return self._pinwheel("pinwheel")
+
+    def hyperpinwheel(self) -> PinwheelReport:
+        """Прогон. Тест гиперпинвила: матрица мест 4 × 4 (`HYPERPINWHEEL_AXIS` по X и по Y), по 360 кодов угла на место, в одной раскладке.
+
+        Раскладка — как у пинвила (§5.13.2). Ожидание в режиме сглаживания — вне статьи, по гиперколонкам V1: пинвилы мест
+        сложены в карту по месту, угол непрерывен и через границы мест.
+
+        Returns:
+            `PinwheelReport`: качество карты по углу и месту, пути к картинкам (`data/hyperpinwheel_test.*`).
+
+        Example:
+            >>> report = Damp().layout.hyperpinwheel()
+            >>> report.positions
+            16
+        """
+        return self._pinwheel("hyperpinwheel")
+
+    def _pinwheel(self, test: str) -> PinwheelReport:
         with self._session.active():
-            _, quality = system.pinwheel().run()
-            s = system.settings
+            experiment = system.pinwheel(test)
+            layout, quality = experiment.run()
             return PinwheelReport(
                 mean_neighbour_delta=float(quality.mean_neighbour_delta),
                 sharp_transition_ratio=float(quality.sharp_transition_ratio),
                 singularities=int(quality.singularities),
-                images=(s.PINWHEEL_OUTPUT_PATH, s.PINWHEEL_COMPONENT_OUTPUT_PATH, s.PINWHEEL_ENERGY_OUTPUT_PATH),
+                images=tuple(str(path) for path in experiment.images),
+                positions=len(experiment.positions),
+                points=len(layout.labels()),
+                width=int(layout.width),
+                height=int(layout.height),
+                mean_neighbour_shift=float(quality.mean_neighbour_shift),
+                place_fragments=float(quality.place_fragments),
             )
 
 
@@ -992,6 +1022,15 @@ class Figures:
         """
         with self._session.active():
             return system.readme_figures().structure()
+
+    def pinwheels(self) -> list[str]:
+        """Только рисунки тестов пинвила и гиперпинвила (`docs/stage3-pinwheel.png`, `docs/stage3-hyperpinwheel.png`), без прогона цикла.
+
+        Returns:
+            Пути к двум рисункам.
+        """
+        with self._session.active():
+            return system.readme_figures().pinwheels()
 
     def rerun(self) -> list[str]:
         """Скриншоты вкладок цикла в Rerun для README: Обзор и этапы 1–7 на прогоне README.
