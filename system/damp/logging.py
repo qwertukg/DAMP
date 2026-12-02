@@ -178,6 +178,8 @@ class RerunViewerBlueprint:
     LAYOUT_CODE_MAP = "/layout/image"
     SWAP_RATIO = "/layout/swap_ratio"
     AVERAGE_ENERGY = "/layout/energy/long"
+    # Итог тестов пинвила и гиперпинвила в цветах места стимула (вне статьи: проверка ретинотопии).
+    PLACE_MAP = "layout/final/place_image"
     TEXT_LOG = f"/{LOG_PATH}"
 
     @classmethod
@@ -197,6 +199,7 @@ class RerunViewerBlueprint:
             rrb.Spatial2DView(
                 name="Итог: энергия (рис. 18)", contents=["/layout/final/energy_image", "/layout/final/energy_points"]
             ),
+            rrb.Spatial2DView(name="Итог: по месту стимула (пинвил, гиперпинвил)", contents=[f"/{cls.PLACE_MAP}"]),
             rrb.Spatial2DView(name="Активация", origin="/activation/map"),
             rrb.Spatial2DView(name="Энергия точек", origin="/activation/energy"),
             rrb.Spatial2DView(name="Детекторы кодера", origin="/encoder/detectors"),

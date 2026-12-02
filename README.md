@@ -1,6 +1,6 @@
 # DAMP: разреженные коды, раскладка и цикл уровней на MNIST
 
-**Версия 0.13.0** · [журнал версий](CHANGELOG.md) · [таблица прогонов](docs/RUNS.md) · [сверка со статьёй](docs/ARTICLE_COMPLIANCE.md)
+**Версия 0.13.1** · [журнал версий](CHANGELOG.md) · [таблица прогонов](docs/RUNS.md) · [сверка со статьёй](docs/ARTICLE_COMPLIANCE.md)
 
 Реализация DAMP по статье [DAMP](docs/DAMP.pdf) и её [продолжению](docs/DAMP_continuation.md). Проверка — на MNIST.
 
@@ -102,7 +102,7 @@ client/
 │   ├── reports.py          #   простые результаты: Code, CycleReport, Prediction, …
 │   ├── cache.py            #   кеш шагов: сводка и очистка
 │   └── _system.py          #   единственный мост в system/damp
-├── run.py                  # команды: ladder, bench, dashboard, layout, evaluate, predict, figures, pinwheel, detectors, sketch, contour, cache, docs
+├── run.py                  # команды: ladder, bench, dashboard, layout, evaluate, predict, figures, pinwheel, hyperpinwheel, detectors, sketch, contour, cache, docs
 ├── dashboard/              # живой дашборд: server.py (только через damp_api) и static/ (страница)
 ├── apidocs.py              # HTML-справка по damp_api из docstring'ов (pdoc); --links — ссылки README на код
 └── examples/digit.png      # картинка для predict
@@ -110,7 +110,7 @@ system/damp/
 ├── stimuli/                # этап 1: штрихи — середина линии (stroke_midline.py), детекторы штрихов (stroke_detectors.py),
 │                           #   разбор картинки (MnistSobelAngleMap.py), цифры прогона (digits.py)
 ├── encoding/               # этап 2: кодер Encoder, элементы уровня (elements.py), код окна — замочной скважины (keyhole_code.py)
-├── layout/                 # этап 3: Layout (§5), память уровня (level_memory.py), энергии на видеокарте, тест пинвила
+├── layout/                 # этап 3: Layout (§5), память уровня (level_memory.py), энергии на видеокарте, тесты пинвила и гиперпинвила
 ├── activation/             # этапы 4–5: детекторы уровня (level_detectors.py), детали (details.py); проход без цикла (first_level.py)
 ├── cycle/                  # этап 6: уровень 0 (primary.py), окна внимания (keyholes.py), проход уровня (step.py),
 │                           #   лестница (ladder.py), пятна (lateral_inhibition.py), обученный цикл (trained.py — дашборд)
@@ -249,6 +249,27 @@ data/, logs/                # создают прогоны (в .gitignore)
 ![Тест пинвила](docs/stage3-pinwheel.png)
 
 *Одна раскладка в трёх раскрасках: псевдоцвета битов кода (§5.14), угол стимула, яркость по энергии точки (рис. 18 статьи).*
+
+**Тест гиперпинвила** (`python client/run.py hyperpinwheel`) — те же 360 углов на каждое место матрицы 4 × 4: `HYPERPINWHEEL_AXIS` = 5, 10, 15, 20 клеток сетки углопозиций по X и по Y, места пинвила входят. 16 мест, 5 760 кодов в одной раскладке. Ожидание взято из устройства V1 (гиперколонки), а не из статьи: пинвилы мест складываются в карту по месту, угол непрерывен и через границы мест. В режиме сглаживания так и выходит. Пустых ячеек у гиперпинвила 100 % от числа точек (`HYPERPINWHEEL_EMPTY_RATIO` = 1.0, сетка 108×108), чтобы края сетки не мешали:
+
+| Пустых ячеек | Сетка | Края сетки | Особые точки угла | Разница угла соседей | Сдвиг места соседей | Кусков на место |
+|---|---|---|---|---|---|---|
+| 15 % (как у пинвила и MNIST, §7.1.6) | 82×82 | карта упирается в края | 16 | 8.4° | 0.30 | 1.6 |
+| 50 % | 93×93 | касается краёв | 17 | 8.1° | 0.29 | 1.5 |
+| **100 %** | **108×108** | **висит свободно; на зёрнах раскладки 0–2 шва нет** | **17** | **7.9°** | **0.27** | **1.4** |
+| 150 % | 120×120 | точки отрываются и остаются в пустом поле; на зерне 0 — шов угла через столбец мест (на зёрнах 1 и 2 нет) | 21 | 8.9° | 0.27 | 1.8 |
+
+| Мерка | Пинвил, 2 × 2 | Гиперпинвил, 4 × 4 | Что значит |
+|---|---|---|---|
+| Особые точки угла | 4 | 17 | вертушки внутри мест: у 13 мест по одной, у двух по две, одно место без своей |
+| Средняя разница угла соседних ячеек | 8.1° | 7.9° | угол плавный |
+| Резкие переходы угла (> 15°) | 11.5 % | 11.7 % | |
+| Средний сдвиг места между соседними ячейками | 0.32 клетки | 0.27 клетки | места лежат областями, соседние области — соседние места |
+| Связных кусков на место | 1.0 | 1.4 | каждое место — одна область; у гиперпинвила ещё несколько отбившихся ячеек |
+
+![Тест гиперпинвила](docs/stage3-hyperpinwheel.png)
+
+*Одна раскладка: угол стимула, место стимула, угол с белыми границами мест, цвета мест. Решётка мест на карте повёрнута: раскладка не знает, где верх, но соседство мест сохраняет. Картинки — в `data/hyperpinwheel_test.*` (ещё псевдоцвета кода и энергия), итог по месту — во вкладке Rerun «Итог: по месту стимула».*
 
 [↑ к содержанию](#содержание)
 
@@ -742,10 +763,11 @@ python client/run.py bench --methods damp pixels --augment none               # 
 | `python client/run.py ladder` | цикл уровней 0…3 и распознавание по нему (этапы 1–7); готовые шаги — из [кеша](#кеш) | `--count` (обучающих), `--limit` (проверочных; 0 — без проверки), `--split`, `--verify-cache` |
 | `python client/run.py bench` | честное сравнение DAMP, kNN и CNN («[Честная мерка](#честная-мерка-damp-против-knn-и-cnn)») | `--count`, `--sets`, `--validation`, `--test`, `--map-points`, `--methods`, `--augment` |
 | `python client/run.py dashboard` | [живой дашборд](#живой-дашборд), http://127.0.0.1:8765/ | `--count` (обучающих, `DASHBOARD_TRAIN` = 500), `--map-points`, `--port`, `--no-browser`, `--snapshot ФАЙЛ` |
-| `python client/run.py figures` | все рисунки README в `docs/` и снимок дашборда (нужен playwright); `--rerun` — скриншоты вкладок Rerun | `--rerun` |
+| `python client/run.py figures` | все рисунки README в `docs/` и снимок дашборда (нужен playwright); `--rerun` — скриншоты вкладок Rerun | `--rerun`, `--pinwheels` (только рисунки тестов пинвила и гиперпинвила) |
 | `python client/run.py layout` | один проход без цикла: раскладка, детекторы, база эмбеддингов | `--count`, `--label`, `--activation-samples`, `--rebuild`, `--layout-only` |
 | `python client/run.py evaluate`, `predict` | точность и ответ по эмбеддингам первого уровня | `--count`, `--limit`, `--split`, `--image`, `--dataset`, `--temperature`, `--calibrate`, `--layout-path` |
-| `python client/run.py pinwheel` | тест пинвила: картинки и раскладка в `data/pinwheel_test.*` | — |
+| `python client/run.py pinwheel` | тест пинвила, места 2 × 2: картинки и раскладка в `data/pinwheel_test.*` | — |
+| `python client/run.py hyperpinwheel` | тест гиперпинвила, места 4 × 4: картинки и раскладка в `data/hyperpinwheel_test.*` | — |
 | `python client/run.py detectors` | картинка детекторов кодера команды `layout` | `--angle`, `--x`, `--y`, `--no-stimulus`, `--output` |
 | `python client/run.py sketch 7`, `contour` | цифра из линий её штрихов (Rerun, таблица 0…9) | `--seed`, `--split`, `--upscale` |
 | `python client/run.py cache` | кеш шагов: записи и место по шагам | `--clear [ШАГ]` |
@@ -823,46 +845,47 @@ damp.recognition.vote(elements)                      # этап 7: голосо�
 |---|---|---|---|
 | 🧩 | [`memory(codes, map_points=None)`](client/damp_api/stages.py#L334) | карта памяти уровня из кодов окон обучающих картинок (§5) | `Memory` |
 | ▶️ | [`build(count)`](client/damp_api/stages.py#L355) | проход без цикла: раскладка всех штрихов `count` цифр | `LayoutSummary` |
-| ▶️ | [`pinwheel()`](client/damp_api/stages.py#L370) | тест пинвила: 360 кодов угла на позицию | `PinwheelReport` |
+| ▶️ | [`pinwheel()`](client/damp_api/stages.py#L370) | тест пинвила: 360 кодов угла на каждое из 2 × 2 мест | `PinwheelReport` |
+| ▶️ | [`hyperpinwheel()`](client/damp_api/stages.py#L383) | тест гиперпинвила: 360 кодов угла на каждое из 4 × 4 мест | `PinwheelReport` |
 
 **Этап 4. Детекторы и активации** — `damp.detectors`
 
 | | Функция | Что делает | Возвращает |
 |---|---|---|---|
-| 🧩 | [`build(memory)`](client/damp_api/stages.py#L396) | детекторы над картой по слоям порогов (§6.4) | `MapDetectors` |
+| 🧩 | [`build(memory)`](client/damp_api/stages.py#L426) | детекторы над картой по слоям порогов (§6.4) | `MapDetectors` |
 | 🧩 | [`detectors.fire(codes)`](client/damp_api/parts.py#L388) | какие детекторы сработали на каждом окне (§6.5) | `Firing` |
 
 **Этап 5. Эмбеддинги** — `damp.embeddings`
 
 | | Функция | Что делает | Возвращает |
 |---|---|---|---|
-| 🧩 | [`details(firing)`](client/damp_api/stages.py#L439) | код детали каждого окна по сработавшим детекторам; детали — элементы следующего уровня | `Elements` |
-| ▶️ | [`build(count)`](client/damp_api/stages.py#L458) | проход без цикла: раскладка, детекторы и база эмбеддингов | `LayoutSummary` |
+| 🧩 | [`details(firing)`](client/damp_api/stages.py#L469) | код детали каждого окна по сработавшим детекторам; детали — элементы следующего уровня | `Elements` |
+| ▶️ | [`build(count)`](client/damp_api/stages.py#L488) | проход без цикла: раскладка, детекторы и база эмбеддингов | `LayoutSummary` |
 
 **Этап 6. Цикл ↺** — `damp.cycle`
 
 | | Функция | Что делает | Возвращает |
 |---|---|---|---|
-| 🧩 | [`level0(elements, map_points=None)`](client/damp_api/stages.py#L501) | уровень 0 — первичная раскладка штрихов: окно на штрихе, память, детекторы; штрихи с выученными кодами (`LADDER_LEVEL0`) | `Elements` |
-| 🧩 | [`keyholes(elements)`](client/damp_api/stages.py#L537) | окна внимания следующего уровня: окно на каждом элементе, растёт от уровня к уровню (П.2, П.3) | `Keyholes` |
-| 🧩 | [`step(elements)`](client/damp_api/stages.py#L566) | весь проход уровня разом: окна → коды → память → детекторы → срабатывания → детали | `Level` |
-| 🧩 | [`covers(level)`](client/damp_api/stages.py#L591) | окно уровня уже видит цифру целиком — цикл окончен | `True` / `False` |
-| 🧩 | [`trained(train=None, map_points=None, decay=None)`](client/damp_api/stages.py#L603) | обученный цикл и линейный читатель: по ним идёт любая новая картинка — путь тот же, что у картинки прогона, цифра в цифру ([дашборд](#живой-дашборд)) | `TrainedLadder` |
-| ▶️ | [`run(train, test)`](client/damp_api/stages.py#L633) | весь цикл с мерками уровней (команда `ladder`) | `CycleReport` |
+| 🧩 | [`level0(elements, map_points=None)`](client/damp_api/stages.py#L531) | уровень 0 — первичная раскладка штрихов: окно на штрихе, память, детекторы; штрихи с выученными кодами (`LADDER_LEVEL0`) | `Elements` |
+| 🧩 | [`keyholes(elements)`](client/damp_api/stages.py#L567) | окна внимания следующего уровня: окно на каждом элементе, растёт от уровня к уровню (П.2, П.3) | `Keyholes` |
+| 🧩 | [`step(elements)`](client/damp_api/stages.py#L596) | весь проход уровня разом: окна → коды → память → детекторы → срабатывания → детали | `Level` |
+| 🧩 | [`covers(level)`](client/damp_api/stages.py#L621) | окно уровня уже видит цифру целиком — цикл окончен | `True` / `False` |
+| 🧩 | [`trained(train=None, map_points=None, decay=None)`](client/damp_api/stages.py#L633) | обученный цикл и линейный читатель: по ним идёт любая новая картинка — путь тот же, что у картинки прогона, цифра в цифру ([дашборд](#живой-дашборд)) | `TrainedLadder` |
+| ▶️ | [`run(train, test)`](client/damp_api/stages.py#L663) | весь цикл с мерками уровней (команда `ladder`) | `CycleReport` |
 
 **Этап 7. Распознавание** — `damp.recognition`
 
 | | Функция | Что делает | Возвращает |
 |---|---|---|---|
-| 🧩 | [`by_response(firing)`](client/damp_api/stages.py#L743) | ответ по отклику уровня: какие детекторы сработали на окнах картинки | доля верных `{k: …}` |
-| 🧩 | [`vote(details)`](client/damp_api/stages.py#L770) | ответ голосованием деталей: каждая голосует классами похожих обучающих | доля верных `{k: …}` |
-| 🧩 | [`linear(firings, decays=None)`](client/damp_api/stages.py#L691) | линейный читатель (§9.3): один слой softmax над самыми сильными уровнями активации детекторов уровней 1…k | доля верных `{λ: …}` |
-| ▶️ | [`evaluate(count)`](client/damp_api/stages.py#L888) | проход без цикла: точность на проверочных | `Evaluation` |
-| ▶️ | [`predict(файл, count)`](client/damp_api/stages.py#L909) | проход без цикла: цифра на картинке | `Prediction` |
-| ▶️ | [`predict_dataset(count)`](client/damp_api/stages.py#L928), [`calibrate(count)`](client/damp_api/stages.py#L949) | точность с журналом ответов; подбор температуры softmax | `Evaluation`; (температура, точность) |
-| ▶️ | [`bench(train, sets, validation, test, map_points, methods, augment)`](client/damp_api/stages.py#L792) | честное сравнение DAMP, kNN и CNN: select/report/test, интервалы по наборам (команда `bench`) | `BenchReport` |
+| 🧩 | [`by_response(firing)`](client/damp_api/stages.py#L773) | ответ по отклику уровня: какие детекторы сработали на окнах картинки | доля верных `{k: …}` |
+| 🧩 | [`vote(details)`](client/damp_api/stages.py#L800) | ответ голосованием деталей: каждая голосует классами похожих обучающих | доля верных `{k: …}` |
+| 🧩 | [`linear(firings, decays=None)`](client/damp_api/stages.py#L721) | линейный читатель (§9.3): один слой softmax над самыми сильными уровнями активации детекторов уровней 1…k | доля верных `{λ: …}` |
+| ▶️ | [`evaluate(count)`](client/damp_api/stages.py#L918) | проход без цикла: точность на проверочных | `Evaluation` |
+| ▶️ | [`predict(файл, count)`](client/damp_api/stages.py#L939) | проход без цикла: цифра на картинке | `Prediction` |
+| ▶️ | [`predict_dataset(count)`](client/damp_api/stages.py#L958), [`calibrate(count)`](client/damp_api/stages.py#L979) | точность с журналом ответов; подбор температуры softmax | `Evaluation`; (температура, точность) |
+| ▶️ | [`bench(train, sets, validation, test, map_points, methods, augment)`](client/damp_api/stages.py#L822) | честное сравнение DAMP, kNN и CNN: select/report/test, интервалы по наборам (команда `bench`) | `BenchReport` |
 
-**Рисунки** — `damp.figures`: [`readme()`](client/damp_api/stages.py#L977) — все рисунки README, [`structure()`](client/damp_api/stages.py#L987) — только схема устройства проекта.
+**Рисунки** — `damp.figures`: [`readme()`](client/damp_api/stages.py#L1007) — все рисунки README, [`structure()`](client/damp_api/stages.py#L1017) — только схема устройства проекта, `pinwheels()` — только рисунки тестов пинвила и гиперпинвила.
 
 **Кеш шагов** — `damp.cache`: `summary()` — записи и место по шагам, `clear(шаг)` — очистить шаг или весь кеш, `size()` — байт на диске.
 
@@ -949,7 +972,7 @@ python client/run.py figures          # рисунки этапов, схемы,
 python client/run.py figures --rerun  # скриншоты вкладок Rerun (окна ненадолго откроются)
 ```
 
-Она делает прогон цикла на 100 обучающих и 500 проверочных цифрах (`README_FIGURES_*`, карта до 5 000 точек) с наблюдателем (`system/damp/cycle/ladder_trace.py`, `system/damp/figures/`), тест пинвила и картинки детекторов — около 3 минут из кеша. Наблюдатель только запоминает итоги каждого прохода, уровня 0 тоже; то, что рисунок показывает о счёте (зажжённые точки с энергией активации, сработавшие детекторы, голоса), пересчитывается по правилам статьи и сверяется с прогоном (поле `same` события `figures.keyhole`). Стиль — `FIGURE_*` в `client/config.toml`. Снимок дашборда делается на `DASHBOARD_TRAIN` = 500 цифрах (`dashboard --snapshot docs/dashboard.png`). Карты всего MNIST (`docs/layout-60000-*.angle.png`) — командой `python client/run.py layout --count 60000 --layout-only --rebuild` в двух режимах.
+Она делает прогон цикла на 100 обучающих и 500 проверочных цифрах (`README_FIGURES_*`, карта до 5 000 точек) с наблюдателем (`system/damp/cycle/ladder_trace.py`, `system/damp/figures/`), тесты пинвила и гиперпинвила и картинки детекторов (только тесты пинвила — `python client/run.py figures --pinwheels`) — около 3 минут из кеша. Наблюдатель только запоминает итоги каждого прохода, уровня 0 тоже; то, что рисунок показывает о счёте (зажжённые точки с энергией активации, сработавшие детекторы, голоса), пересчитывается по правилам статьи и сверяется с прогоном (поле `same` события `figures.keyhole`). Стиль — `FIGURE_*` в `client/config.toml`. Снимок дашборда делается на `DASHBOARD_TRAIN` = 500 цифрах (`dashboard --snapshot docs/dashboard.png`). Карты всего MNIST (`docs/layout-60000-*.angle.png`) — командой `python client/run.py layout --count 60000 --layout-only --rebuild` в двух режимах.
 
 | Рисунок | Что на нём | Этап |
 |---|---|---|
@@ -957,13 +980,13 @@ python client/run.py figures --rerun  # скриншоты вкладок Rerun 
 | `structure.png` | клиентский и системный слои по настоящим папкам | структура |
 | `stage1-sticks.png`, `stage1-digits.png` | картинка, точки середины линии, штрихи; цифры 0…9 из штрихов | 1 |
 | `stage2-detectors.png`, `layout-command-detectors.png` | детекторы угла и места, код окна уровня 0; кодер команды `layout` | 2 |
-| `stage3-layout-level0.png`, `stage3-layout.png`, `stage3-pinwheel.png`, `layout-60000-*.angle.png` | карта штрихов уровня 0, карта уровня 1, тест пинвила, карты 60 000 цифр | 3 |
+| `stage3-layout-level0.png`, `stage3-layout.png`, `stage3-pinwheel.png`, `stage3-hyperpinwheel.png`, `layout-60000-*.angle.png` | карта штрихов уровня 0, карта уровня 1, тесты пинвила и гиперпинвила, карты 60 000 цифр | 3 |
 | `stage4-detectors.png`, `stage4-activation.png` | слои детекторов, активация окна | 4 |
 | `stage5-embedding.png` | деталь окна | 5 |
 | `stage6-keyholes.png`, `stage6-step-level0…3.png`, `stage6-level-maps.png` | окна уровней, шаг каждого уровня, карты уровней | 6 |
 | `stage7-accuracy.png`, `stage7-fives.png`, `stage7-class-clusters.png`, `stage7-top-map.png` | узнавание по уровням, голоса пятёрок, пятна цифр, карта верхних деталей | 7 |
 | `rerun-*.png`, `dashboard.png` | вкладки Rerun, живой дашборд | журнал, дашборд |
-| **Итого** | 35 картинок | |
+| **Итого** | 36 картинок | |
 
 [↑ к содержанию](#содержание)
 
@@ -1026,7 +1049,8 @@ python client/run.py ladder --verify-cache        # пересчитать ша�
 | `bench.start`, `bench.set`, `bench.cnn.trained`, `bench.table`, `bench.result` | стенд: протокол, наборы, CNN, таблица, итог | вне статьи |
 | `dashboard.ladder`, `dashboard.see` | дашборд: обученный цикл готов; итог рисунка по окончании штриха | §6.6, §6.5 |
 | `figures.keyhole` | рисунок окна-примера уровня и сверка пересчёта с прогоном (`same`) | §6.5 |
-| **Итого** | 18 событий в таблице: у одиннадцати — параграфы статьи, семь вне статьи | |
+| `pinwheel.result` | итог теста пинвила или гиперпинвила (`test`): мест, точек, сетка, доля пустых, режим, мерки угла и места (`mean_neighbour_shift`, `place_fragments`) | §5.13.2 |
+| **Итого** | 19 событий в таблице: у двенадцати — параграфы статьи, семь вне статьи | |
 
 ```powershell
 rg '"event": "ladder.level"' logs/damp.jsonl                 # все уровни цикла
@@ -1053,7 +1077,7 @@ jq 'select(.cycle == 0)' logs/damp.jsonl                     # стимулы и
 | 7. Распознавание | точность — сразу после уровня; карта верхних деталей, ошибки 10×10, голоса у каждой цифры | точность по отклику, склейке, голосованию |
 | **Итого** | 8 вкладок: все рисунки цикла из README и все числа `ladder.level`, путь одной пятёрки | |
 
-**По ходу счёта.** Часть прохода уровня рисуется, как только готова: окна (этап 6) → коды (2) → карта (3) → детекторы и срабатывания (4) → детали (5) → точность (7). Карта складывается кадрами раз в `RERUN_LIVE_INTERVAL` = 0.5 с, слои детекторов заполняются один за другим; вкладка идущего этапа открывается сама (`RERUN_FOLLOW_STAGE`). При повторе из кеша части приходят те же, только быстрее, без хода раскладки и слоёв.
+**По ходу счёта.** Часть прохода уровня рисуется, как только готова: окна (этап 6) → коды (2) → карта (3) → детекторы и срабатывания (4) → детали (5) → точность (7). Карта складывается кадрами раз в `RERUN_LIVE_INTERVAL` = 0.5 с, слои детекторов заполняются один за другим; вкладка идущего этапа открывается сама (`RERUN_FOLLOW_STAGE`). При повторе из кеша части приходят те же, только быстрее, без хода раскладки и слоёв. Вне цикла у тестов пинвила и гиперпинвила есть ещё вкладка «Итог: по месту стимула» (`layout/final/place_image`).
 
 ![Rerun: обзор прогона](docs/rerun-0-overview.png)
 
@@ -1110,7 +1134,7 @@ python -m unittest discover -s tests -t .
 | `tests/test_detail_spots.py`, `tests/test_keyhole_whole_picture.py` | пятна; окно на всю картинку |
 | `tests/test_hierarchy_detection.py` | срабатывание детекторов пакетами против прямого счёта |
 | `tests/test_merge_purity.py`, `tests/test_memory_votes.py`, `tests/test_fuzzy_search.py` | чистота слияния; класс из памяти; нечёткий поиск (§2.2.5) |
-| `tests/test_article_invariants.py` | кодер, раскладка, детекторы и активация по статье, тест пинвила |
+| `tests/test_article_invariants.py` | кодер, раскладка, детекторы и активация по статье, тесты пинвила и гиперпинвила (места, коды, мерки места) |
 | `tests/test_layout_*.py`, `tests/test_fused_energy.py` | раскладка: ускоренные пути, большие наборы, кеш |
 | `tests/test_figures.py`, `tests/test_rerun_cycle.py` | рисунки и наблюдатель; вкладки Rerun заполнены, из кеша — теми же записями |
 | `tests/test_trained_ladder.py` | обученный цикл: цифра MNIST, поданная как рисунок, проходит уровни цифра в цифру как в прогоне |
