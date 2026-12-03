@@ -145,6 +145,14 @@ class MnistLadderRunner:
         limit = settings.LADDER_MAP_MAX_POINTS if map_max_points is _FROM_SETTINGS else map_max_points
         self._map_max_points = None if limit is None else int(limit)
         self._shifts = tuple((int(dy), int(dx)) for dy, dx in (settings.LADDER_SHIFTS if shifts is None else shifts))
+        if self._shifts and settings.LADDER_LEVEL0 and settings.LADDER_LEVEL0_ENCODER == "circles":
+            # Сдвиг на клетки (мерка устойчивости, вне статьи) двигает места атомов, а картинку — нет; код кругов
+            # считается по самой картинке, поэтому такие сдвиги с кодером кругов не делаются.
+            LOGGER.event("ladder.shifts.skipped.warning", section=OUTSIDE_ARTICLE,
+                         data={"shifts": [list(shift) for shift in self._shifts],
+                               "note": "кодер кругов (LADDER_LEVEL0_ENCODER = circles) считает код по картинке — сдвиги "
+                               "проверочных на клетки пропущены"})
+            self._shifts = ()
         # Наблюдатели получают итоги каждого прохода цикла (рисунки README, окно Rerun); на счёт они не влияют.
         # С включённым Rerun (RERUN=on) цикл показывается вкладками этапов 1–7 (figures/rerun_cycle.py).
         watchers = [] if observer is None else [observer]
@@ -495,7 +503,10 @@ class MnistLadderRunner:
         # Рисунок: окна всех уровней вокруг одного места — углопозиции, ближайшей к середине цифры.
         first_stick, last_stick = groups.sticks(figure)
         middle = (float(atoms.y[first_stick:last_stick].mean()), float(atoms.x[first_stick:last_stick].mean()))
-        for number in range(1, int(settings.LADDER_CLUSTER_LEVELS) + 1):
+        # Окна-круги кодера (LADDER_KEYHOLE_CIRCLES_FROM): уровней цикла — от стартового уровня кругов до уровня 0.
+        from damp.cycle.circle_keyholes import CircleKeyholePlan
+
+        for number in range(1, int(CircleKeyholePlan.levels() or settings.LADDER_CLUSTER_LEVELS) + 1):
             # Пятна (П.3): детали, стоящие ближе доли своего поля и похожие кодом, повторяют друг друга — на
             # следующий уровень идёт самая сильная из них.
             produced = elements  # детали верхнего построенного уровня, как он их выдал: уровень оборвётся — наверх идут они
@@ -511,6 +522,13 @@ class MnistLadderRunner:
             self._keyholes_seconds = time.perf_counter() - started
             if keyholes.taught < settings.LADDER_MAP_MIN_POINTS:
                 self._stopped(number, f"уровень {number}: окон на обучающих картинках — {keyholes.taught}")
+                elements = produced
+                break
+            if CircleKeyholePlan.start() is not None and keyholes.taught < groups.taught_pictures(number):
+                # Окна по кругам кодера (замысел автора 2026-12-03): на последнем уровне точек не меньше, чем подано
+                # картинок, — уровень с окнами меньше числа обучающих картинок не строится.
+                self._stopped(number, f"уровень {number}: окон {keyholes.taught} меньше обучающих картинок "
+                                      f"{groups.taught_pictures(number)}")
                 elements = produced
                 break
             self._part(number, "keyholes", self._keyholes_part(keyholes, elements))

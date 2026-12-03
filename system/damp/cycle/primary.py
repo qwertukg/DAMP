@@ -326,10 +326,12 @@ class StrokeLevel:
         point_y: "np.ndarray",
         point_x: "np.ndarray",
         place: str = "digit",
+        encoder: str = "keyhole",
     ) -> None:
         self.memory = memory
         self.detectors = detectors
         self.place = str(place)  # что лежит в окне уровня 0 (LADDER_LEVEL0_PLACE на момент обучения)
+        self.encoder = str(encoder)  # чем кодируется атом уровня 0 (LADDER_LEVEL0_ENCODER на момент обучения)
         self.unit = float(unit)
         self.content_length = int(content_length)
         self.detail_length = int(detail_length)
@@ -345,6 +347,15 @@ class StrokeLevel:
     def axial() -> bool:
         """Направление без стрелки: штрихи по середине линии (как у StickCoder)."""
         return PrimaryLevel.axial()
+
+    @staticmethod
+    def encoder_kind() -> str:
+        """Чем кодируется атом уровня 0 (LADDER_LEVEL0_ENCODER): "keyhole" — код окна (KeyholeCoder), "circles" — код
+        кругов (CircleLevelCodes, замысел автора 2026-12-03)."""
+        kind = str(settings.LADDER_LEVEL0_ENCODER)
+        if kind not in ("keyhole", "circles"):
+            raise ValueError(f"LADDER_LEVEL0_ENCODER: keyhole либо circles, а не {kind!r}")
+        return kind
 
     @staticmethod
     def _digit_frame(sticks: LadderElements) -> "tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]":
@@ -484,7 +495,15 @@ class StrokeLevel:
         keyholes = LevelKeyholes(field=field, pieces=pieces, extent=np.asarray(sticks.reach(), dtype=np.float64), seen=0.0, sight=0.0,
                                  step=1.0, taught=taught)
         lap("keyholes", lambda: (keyholes, elements))
-        codes = step.coder.encode(elements, pieces, number=cls.NUMBER, unit=unit, taught=taught)
+        encoder = cls.encoder_kind()
+        if encoder == "circles":
+            # Кодер кругов (замысел автора 2026-12-03): код атома — биты кругов его цепочки и их соседей по той же
+            # картинке, а не код окна (KeyholeCoder); память, детекторы и детали — те же.
+            from damp.encoding.circle_code import CircleLevelCodes
+
+            codes = CircleLevelCodes.of_images(groups.atoms.images, sticks.picture, sticks.y, sticks.x)
+        else:
+            codes = step.coder.encode(elements, pieces, number=cls.NUMBER, unit=unit, taught=taught)
         lap("codes", lambda: codes)
         # Первичные коды соседних штрихов похожи сильнее кодов окон: порог слияния — свой, как у первичной карты.
         memory = step.remember(codes, keyholes, merge_similarity=float(settings.LADDER_PRIMARY_MERGE_SIMILARITY))
@@ -508,7 +527,7 @@ class StrokeLevel:
             memory, detectors, unit=unit, content_length=int(codes.content_length), detail_length=int(length), scale=firing.scale,
             point_picture=np.where(sample >= 0, np.asarray(pieces.picture)[stick], -1),
             point_angle=np.asarray(atoms.angle)[stick], point_y=np.asarray(sticks.y)[stick], point_x=np.asarray(sticks.x)[stick],
-            place=place,
+            place=place, encoder=encoder,
         )
         level.seconds = seconds
         learned = cls.learned(sticks, details, length)
@@ -555,6 +574,14 @@ class StrokeLevel:
         """Первая половина embed: коды окон штрихов новой картинки; None — окон нет. Срабатывания делает вызывающий:
         на одну картинку (embed) либо одним вызовом на пачку картинок (TrainedLadder.see_many) — строка срабатываний
         зависит только от своего кода (HierarchyDetection.ROWS), поэтому результат тот же."""
+        if self.encoder == "circles":
+            if int(sticks.count) == 0:
+                return None
+            if pixels is None:
+                raise ValueError("уровню 0 с кодером кругов нужна сама картинка (pixels)")
+            from damp.encoding.circle_code import CircleLevelCodes
+
+            return CircleLevelCodes.of_pixels(pixels, sticks.y, sticks.x)
         elements, pieces, _ = self.inputs(sticks, self.place, pixels=pixels)
         if pieces.count == 0:
             return None

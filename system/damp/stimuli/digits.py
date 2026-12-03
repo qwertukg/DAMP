@@ -125,7 +125,8 @@ class PictureSticks:
 
     MODULES = (
         "damp.stimuli.digits", "damp.stimuli.MnistSobelAngleMap", "damp.stimuli.stroke_detectors",
-        "damp.stimuli.stroke_midline", "damp.stimuli.mnist",
+        "damp.stimuli.stroke_midline", "damp.stimuli.mnist", "damp.stimuli.circle_atoms", "damp.stimuli.raw_midline",
+        "damp.encoding.circle_code",
     )
     COLUMNS = 5  # угол, x, y, сила штриха, полудлина поля штриха
 
@@ -179,6 +180,11 @@ class MnistDigits:
     """Цифры MNIST с углопозициями: первые count картинок набора, у которых углопозиции есть."""
 
     def __init__(self, extractor: MnistSobelAngleMap | None = None, *, root: str = "./data") -> None:
+        if extractor is None and settings.LADDER_LEVEL0_ENCODER == "circles":
+            # Кодер кругов (замысел автора 2026-12-03): атомы — круги последнего слоя над серединой линии голой картинки.
+            from damp.stimuli.circle_atoms import CircleAtomExtractor
+
+            extractor = CircleAtomExtractor()
         self.extractor = extractor if extractor is not None else _build_extractor()
         self._root = str(root)
 

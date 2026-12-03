@@ -9,6 +9,7 @@ import numpy as np
 
 from damp import settings
 from damp.article_refs import CONTINUATION_SPATIAL_CODES
+from damp.cycle.circle_keyholes import CircleKeyholePlan
 from damp.cycle.plane_fields import NeighbourScale, PlaneFieldBuilder
 from damp.encoding.keyhole import KeyholePieces
 from damp.encoding.elements import LadderElements
@@ -108,7 +109,9 @@ class KeyholeBuilder:
         LADDER_PLACE_SHEAR_LIMIT; 0.0 — выключена), соседей окна и нижний предел радиуса (списки по уровням). Построитель
         окон (fields) берёт значения отсюда, и ровно они идут в ключ кеша окон уровня (С3): правка «с уровня k» не
         сбрасывает окна уровней ниже k."""
-        one = 0 < int(settings.LADDER_KEYHOLE_ONE_FROM) <= int(number)
+        # С окнами по кругам кодера (LADDER_KEYHOLE_CIRCLES_FROM) «одно окно на картинку» не ставится: окна растут до
+        # круга на всю картинку сами (замысел автора 2026-12-03).
+        one = 0 < int(settings.LADDER_KEYHOLE_ONE_FROM) <= int(number) and CircleKeyholePlan.start() is None
         shear = float(settings.LADDER_PLACE_SHEAR_LIMIT) if 0 < int(settings.LADDER_PLACE_SHEAR_FROM) <= int(number) else 0.0
         # План v8.1: шкала места по размаху цифры с уровня LADDER_PLACE_SCALE_FROM (0 — нет), множитель LADDER_PLACE_SCALE_K.
         scale = float(settings.LADDER_PLACE_SCALE_K) if 0 < int(settings.LADDER_PLACE_SCALE_FROM) <= int(number) else 0.0
@@ -124,6 +127,8 @@ class KeyholeBuilder:
             "LADDER_PLACE_SHEAR_LIMIT": shear,
             "LADDER_CLUSTER_MIN_POINTS": cls.min_points(number),
             "LADDER_KEYHOLE_RADIUS_SHARE": cls.radius_share(number),
+            # Окна-круги кодера (LADDER_KEYHOLE_CIRCLES_FROM): уровень кругов этого уровня цикла; None — окна по кластеру.
+            "LADDER_KEYHOLE_CIRCLES_FROM": CircleKeyholePlan.circle_level(number),
         }
 
     @staticmethod
@@ -205,6 +210,9 @@ class KeyholeBuilder:
             # План v8.4: место ещё в кадрах наклона s ± δ (OR); 1 — как было.
             shear_frames=int(plan["LADDER_PLACE_SHEAR_FRAMES"]),
             shear_delta=float(plan["LADDER_PLACE_SHEAR_DELTA"]),
+            # Размер окон уровня — круг кодера кругов (LADDER_KEYHOLE_CIRCLES_FROM, замысел автора 2026-12-03): окна те же,
+            # меняется только радиус; None — радиус по кластеру.
+            fixed_radius=CircleKeyholePlan.radius(number),
         )
 
     @staticmethod
