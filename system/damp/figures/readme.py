@@ -154,19 +154,15 @@ class ReadmeFigures:
         )
         sheet.save(path, bottom, note="тест пинвила", data=dict(quality.as_mapping()))
 
-    def pinwheels(self, *, full: bool = False) -> list[str]:
-        """Только рисунки тестов пинвила и гиперпинвила (без прогона цикла): пинвил и стандартный эталонный тест;
-        full — ещё лист полного теста (4 × 4 и карта уровня 0 MNIST; учит цикл дашборда на каждое перекрытие)."""
+    def pinwheels(self) -> list[str]:
+        """Только рисунки тестов пинвила и гиперпинвила (без прогона цикла): пинвил и стандартный эталонный тест."""
         paths = [self.doc("stage3-pinwheel.png"), self.doc("stage3-hyperpinwheel.png")]
         self.pinwheel(paths[0])
         self.hyperpinwheel(paths[1])
-        if full:
-            paths.append(self.doc("stage3-hyperpinwheel-full.png"))
-            self.hyperpinwheel_full(paths[2])
         return paths
 
     def _hyperpinwheel_runs(self, overlaps=None) -> list:  # noqa: ANN001
-        """Раскладки эталонного теста 4 × 4 (рабочие файлы — в рабочей папке рисунков; раскладки — из кеша шагов)."""
+        """Раскладки эталонного теста 4 × 4 (рабочие файлы — в рабочей папке рисунков)."""
         from damp.layout.pinwheel import HyperpinwheelReference
 
         return HyperpinwheelReference(
@@ -180,47 +176,40 @@ class ReadmeFigures:
 
     def hyperpinwheel(self, path: str) -> None:
         """Стандартный эталонный тест гиперпинвила: матрица мест 4 × 4 по 360 углов при перекрытиях детекторов угла
-        HYPERPINWHEEL_ANGLE_OVERLAPS (0.7…0.9) — переход влияния бит в коде от места к углу (§5.13.2; вне статьи, слово
-        автора 2026-12-02)."""
+        HYPERPINWHEEL_ANGLE_OVERLAPS — переход влияния бит в коде от места к углу (§5.13.2; вне статьи, слово автора
+        2026-12-02). MNIST в тесте не участвует (слово автора 2026-12-03)."""
         self.hyperpinwheel_sheet(path, self._hyperpinwheel_runs())
 
-    def hyperpinwheel_full(self, path: str) -> None:
-        """Полный эталонный тест гиперпинвила: стандартный тест 4 × 4 и карта уровня 0 MNIST (цикл дашборда на
-        HYPERPINWHEEL_MNIST_TRAIN обучающих) при тех же перекрытиях детекторов угла (вне статьи, слово автора 2026-12-02)."""
-        from damp.cycle.hyperpinwheel_mnist import MnistLevel0Reference
-
-        runs = self._hyperpinwheel_runs()
-        self.hyperpinwheel_sheet(path, runs, MnistLevel0Reference([run.angle_overlap for run in runs]).run())
-
-    def hyperpinwheel_sheet(self, path: str, runs, mnist=None) -> str:  # noqa: ANN001
-        """Лист эталонного теста (вид, принятый автором 2026-12-02): вверху таблица «перекрытие | угол | позиция» — доля
-        единиц кода от детекторов угла и от детекторов места (у теста 4 × 4 и, если есть, у карты уровня 0 MNIST); на
-        перекрытие — строка карт, сгруппированных по типу: угол, место, угол с белыми границами мест (тест, затем MNIST).
-        Текст — только перекрытие и проценты. mnist — MnistLevel0Run по тем же перекрытиям либо None (стандартный тест)."""
+    def hyperpinwheel_sheet(self, path: str, runs, *, digits: int | None = None) -> str:  # noqa: ANN001
+        """Лист эталонного теста 4 × 4 (вид, принятый автором 2026-12-02): вверху таблица «перекрытие | угол | позиция» —
+        доля единиц кода от детекторов угла и от детекторов места; на перекрытие — строка карт: угол, место, угол с белыми
+        границами мест. Текст — только перекрытие и проценты. digits — знаков после запятой у процентов; None — сколько
+        нужно (0…2), чтобы разные доли не слились (у 0.83711 и 0.83712 — 49.97 и 50.03 %). Самый балансный вариант (слово
+        автора 2026-12-03: «на картинке и в таблице выделяй самый балансный вариант») — доля угла ближе всего к 50 %, при
+        равенстве — «место / угол» ближе к 1; он выделен цветом и точкой в таблице и рамкой со строкой карт (звёздочки в
+        шрифте листа нет)."""
         from damp.layout.pinwheel import PinwheelPlaceMap
 
-        mnist = list(mnist or [])
-        if mnist and [run.angle_overlap for run in mnist] != [run.angle_overlap for run in runs]:
-            raise ValueError("перекрытия теста 4 × 4 и MNIST не совпадают")
+        shares = [run.balance["angle_share"] for run in runs]
+        if digits is None:
+            distinct = len({round(float(share), 9) for share in shares})
+            digits = next((d for d in (0, 1) if len({f"{share:.{d}%}" for share in shares}) == distinct), 2)
+        pct = f".{int(digits)}%"
+        balanced = self.most_balanced(runs)
+        accent = (255, 210, 40)
         panel = 432
         side = max(run.layout.width for run in runs)
         scale = max(1, panel // side)
-        mside = max((max(run.height, run.width) for run in mnist), default=0)
-        mscale = max(1, round(panel / mside)) if mnist else 0
-        kinds = 2 if mnist else 1
-        width = 3 * side * scale + 3 * mside * mscale + (3 * kinds + 1) * 20 + 30
+        width = 3 * side * scale + 4 * 20 + 30
         first = runs[0].experiment
         axis = sorted({x for x, _ in first.positions})
-        head = "Эталонный тест гиперпинвила — " + ("полный: тест 4 × 4 и карта уровня 0 MNIST" if mnist else "тест 4 × 4")
-        sheet = Sheet(self.style, width, head + " — по перекрытию детекторов угла")
+        # Высота холста — по числу строк (строка карт с подписями — до ~700 пикселей); лист обрезается по нижнему краю.
+        sheet = Sheet(self.style, width, "Эталонный тест гиперпинвила — тест 4 × 4 — по перекрытию детекторов угла",
+                      height=max(6000, 1000 + 800 * len(runs)))
         about = ("Процент угла и процент позиции — доля единиц кода, которые ставят детекторы угла и детекторы места. "
                  f"Тест 4 × 4: код Angle‖X‖Y, место — матрица {len(axis)} × {len(axis)}, по {settings.PINWHEEL_ANGLE_COUNT} углов на место.")
-        if mnist:
-            about += (f" MNIST: карта уровня 0 цикла дашборда ({settings.HYPERPINWHEEL_MNIST_TRAIN} обучающих), код штриха — "
-                      "биты места ‖ код угла под маской места (П.5); место — то, что записывает код: смещение штриха от центра "
-                      f"цифры в долях радиуса окна ({mnist[0].distinct_places} мест). Цвета мест — та же шкала по углам, что у теста.")
         top = sheet.text(sheet.margin, sheet.top, about, width - 2 * sheet.margin)
-        top = self._balance_table(sheet, top, runs, mnist)
+        top = self._balance_table(sheet, top, runs, pct=pct, balanced=balanced, accent=accent)
         place_map, data = None, {}
         for number, run in enumerate(runs):
             experiment, layout, quality, balance = run.experiment, run.layout, run.quality, run.balance
@@ -230,65 +219,66 @@ class ReadmeFigures:
             big = [picture.resize((picture.width * scale, picture.height * scale), Image.NEAREST) for picture in (angle, place)]
             borders = self._place_borders(big[0].copy(), place_map.place_grid(), scale)
             current = " — как в конвейере" if abs(run.angle_overlap - float(settings.MNIST_ANGLE_OVERLAP)) < 1e-9 else ""
-            line = f"Перекрытие детекторов угла {run.angle_overlap:g}{current}   |   угол: 4x4 {balance['angle_share']:.0%}"
-            if mnist:
-                other = mnist[number]
-                own = other.balance["angle_share"]
-                line += f", MNIST {own:.0%}   |   позиция: 4x4 {1 - balance['angle_share']:.0%}, MNIST {1 - own:.0%}"
-                omap = other.place_map()
-                obig = [Image.fromarray(array).resize((other.width * mscale, other.height * mscale), Image.NEAREST)
-                        for array in (other.angle_image(), omap.image())]
-                oborders = self._place_borders(obig[0].copy(), omap.place_grid(), mscale)
-                panels = [("Тест: угол", "", big[0]), ("MNIST: угол штриха", "", obig[0]),
-                          ("Тест: место", "", big[1]), ("MNIST: место штриха (в коде)", "", obig[1]),
-                          ("Тест: угол и границы мест", "", borders), ("MNIST: угол и границы мест", "", oborders)]
-                data[f"mnist_ov{run.angle_overlap:g}"] = {
-                    "points": other.points, "places": other.distinct_places, "place_fragments": other.place_fragments,
-                    "singularities": other.singularities, **dict(other.balance)}
-            else:
-                line += f"   |   позиция: 4x4 {1 - balance['angle_share']:.0%}"
-                panels = [("Тест: угол", "", big[0]), ("Тест: место", "", big[1]), ("Тест: угол и границы мест", "", borders)]
-            top = sheet.text(sheet.margin, top + 14, line, width - 2 * sheet.margin, size=22, colour=self.style.ink)
-            top = sheet.grid(panels, columns=len(panels), top=top)
+            line = (f"Перекрытие детекторов угла {run.angle_overlap:g}{current}   |   угол {balance['angle_share']:{pct}}   |   "
+                    f"позиция {1 - balance['angle_share']:{pct}}")
+            chosen = number == balanced
+            if chosen:
+                line = "• самый балансный (угол ≈ позиция)   |   " + line
+            row_top = top + 6
+            top = sheet.text(sheet.margin, top + 14, line, width - 2 * sheet.margin, size=22, colour=accent if chosen else self.style.ink)
+            top = sheet.grid([("Угол", "", big[0]), ("Место", "", big[1]), ("Угол и границы мест", "", borders)], columns=3, top=top)
+            if chosen:
+                sheet.draw.rectangle([sheet.margin - 10, row_top, width - sheet.margin + 6, top - 12], outline=accent, width=4)
             data[f"ov{run.angle_overlap:g}"] = {**quality.as_mapping(), **balance}
         legend = self._place_legend(place_map.places, place_map.place_colors(), cell=40, width=side * scale)
         note = f"X {axis[0]:g}…{axis[-1]:g} — вправо, Y — вниз, как на картинке цифры (клетки сетки углопозиций)"
-        if mnist:
-            note += "; у MNIST — та же шкала по смещению от центра цифры (−1…1 радиуса окна)"
         bottom = sheet.grid([("Цвета мест", note, legend)], columns=1, top=top)
-        return sheet.save(path, bottom, note="эталонный тест гиперпинвила" + (" — полный" if mnist else ""),
-                          data={"positions": len(first.positions), "grid": side, **data})
+        return sheet.save(path, bottom, note="эталонный тест гиперпинвила",
+                          data={"positions": len(first.positions), "grid": side, "balanced": runs[balanced].angle_overlap, **data})
 
-    def _balance_table(self, sheet: Sheet, top: int, runs, mnist) -> int:  # noqa: ANN001
-        """Таблица «перекрытие детекторов угла | угол | позиция»: под «угол» и «позиция» — колонки 4x4 и MNIST (если есть)."""
+    @staticmethod
+    def most_balanced(runs) -> int:  # noqa: ANN001
+        """Номер самого балансного варианта: доля угла в коде теста ближе всего к 50 % (угол ≈ позиция), при равенстве —
+        «место / угол» ближе к 1."""
+        import math
+
+        def key(number: int) -> tuple[float, float]:
+            balance = runs[number].balance
+            return round(abs(float(balance["angle_share"]) - 0.5), 9), abs(math.log(max(float(balance["place_angle_ratio"]), 1e-9)))
+
+        return min(range(len(runs)), key=key)
+
+    def _balance_table(self, sheet: Sheet, top: int, runs, *, pct: str = ".0%", balanced: int = -1,
+                       accent=(255, 210, 40)) -> int:  # noqa: ANN001
+        """Таблица «перекрытие детекторов угла | угол | позиция»; строка balanced (самый балансный вариант) — цветом accent,
+        жирным, с точкой и в рамке."""
         font, bold = self.style.font(20), self.style.font(20, bold=True)
         ink, line = self.style.ink, self.style.second
         left = sheet.margin
-        sub = ["4x4", "MNIST"] if mnist else ["4x4"]
-        step = 120
         angle_left = left + 330
-        place_left = angle_left + step * len(sub) + 40
-        right = place_left + step * len(sub)
-        bottom = top + 12 + 62 + 30 * len(runs)
+        place_left = angle_left + 150
+        right = place_left + 130
+        bottom = top + 12 + 32 + 30 * len(runs)
         top += 12
-        sheet.draw.text((left, top + 15), "перекрытие детекторов угла", fill=ink, font=bold)
+        sheet.draw.text((left, top), "перекрытие детекторов угла", fill=ink, font=bold)
         sheet.draw.text((angle_left, top), "угол", fill=ink, font=bold)
         sheet.draw.text((place_left, top), "позиция", fill=ink, font=bold)
         for x in (angle_left, place_left):
             sheet.draw.line([(x - 12, top - 4), (x - 12, bottom)], fill=line, width=1)
-        sheet.draw.line([(angle_left - 12, top + 28), (right, top + 28)], fill=line, width=1)
-        top += 32
-        for k, name in enumerate(sub):
-            sheet.draw.text((angle_left + k * step, top), name, fill=ink, font=bold)
-            sheet.draw.text((place_left + k * step, top), name, fill=ink, font=bold)
         sheet.draw.line([(left, top + 28), (right, top + 28)], fill=line, width=1)
         for number, run in enumerate(runs):
             top += 30
-            shares = [run.balance["angle_share"]] + ([mnist[number].balance["angle_share"]] if mnist else [])
-            sheet.draw.text((left, top + 4), f"{run.angle_overlap:g}", fill=line, font=font)
-            for k, share in enumerate(shares):
-                sheet.draw.text((angle_left + k * step, top + 4), f"{share:.0%}", fill=line, font=font)
-                sheet.draw.text((place_left + k * step, top + 4), f"{1 - share:.0%}", fill=line, font=font)
+            share = run.balance["angle_share"]
+            chosen = number == balanced
+            colour, face = (accent, bold) if chosen else (line, font)
+            if chosen:
+                label = int(sheet.draw.textlength("самый балансный", font=bold))
+                sheet.draw.rectangle([left - 6, top + 1, right + 22 + label, top + 29], outline=accent, width=2)
+            sheet.draw.text((left, top + 4), f"{run.angle_overlap:g}" + ("  •" if chosen else ""), fill=colour, font=face)
+            sheet.draw.text((angle_left, top + 4), f"{share:{pct}}", fill=colour, font=face)
+            sheet.draw.text((place_left, top + 4), f"{1 - share:{pct}}", fill=colour, font=face)
+            if chosen:
+                sheet.draw.text((right + 10, top + 4), "самый балансный", fill=colour, font=face)
         return top + 50
 
     @staticmethod

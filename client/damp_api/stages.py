@@ -38,9 +38,7 @@ from .reports import (
     CycleReport,
     Evaluation,
     LayoutSummary,
-    HyperpinwheelFullReport,
     LevelFailed,
-    MnistPinwheelReport,
     PinwheelReport,
     Prediction,
     Stage,
@@ -387,10 +385,11 @@ class Layout(_Stage):
         раскладывается при каждом перекрытии детекторов угла (`MNIST_ANGLE_OVERLAP` — доля ширины детектора угла, общая с
         соседним).
 
-        Стандартный тест — перекрытия `HYPERPINWHEEL_ANGLE_OVERLAPS` (0.7, 0.75, 0.8, 0.85, 0.9); быстрый (`quick`) — только
-        `HYPERPINWHEEL_QUICK_OVERLAP` (0.8); полный — `hyperpinwheel_full()`. Раскладка — как у пинвила (§5.13.2). Тест
+        Стандартный тест — перекрытия `HYPERPINWHEEL_ANGLE_OVERLAPS` (0.7, 0.75, 0.785, 0.8, 0.83711, 0.83712, 0.85, 0.9;
+        0.83711 и 0.83712 — по обе стороны от 50 / 50); быстрый (`quick`) — только `HYPERPINWHEEL_QUICK_OVERLAP` (0.785,
+        как в конвейере: самый гладкий гиперпинвил). MNIST в тесте не участвует (слово автора 2026-12-03). Раскладка — как у пинвила (§5.13.2). Тест
         показывает переход влияния бит в коде от места к углу (вне статьи, слово автора 2026-12-02): при 0.7–0.8 места
-        лежат решёткой и в каждом своя вертушка (гиперпинвил), при 0.85 угол перевешивает место — одна вертушка угла,
+        лежат решёткой и в каждом свой пинвил (гиперпинвил), при 0.85 угол перевешивает место — один пинвил угла,
         места кольцами, при 0.9 — один пинвил на всю карту.
 
         Args:
@@ -403,7 +402,7 @@ class Layout(_Stage):
         Example:
             >>> reports = Damp().layout.hyperpinwheel()
             >>> [report.angle_overlap for report in reports]
-            [0.7, 0.75, 0.8, 0.85, 0.9]
+            [0.7, 0.75, 0.785, 0.8, 0.83711, 0.83712, 0.85, 0.9]
         """
         with self._session.active():
             overlaps = (float(system.settings.HYPERPINWHEEL_QUICK_OVERLAP),) if quick else None
@@ -411,55 +410,6 @@ class Layout(_Stage):
                 self._report(run.experiment, run.layout, run.quality, run.balance)
                 for run in system.hyperpinwheel_reference(overlaps).run()
             )
-
-    def hyperpinwheel_mnist(self) -> tuple[MnistPinwheelReport, ...]:
-        """Прогон. Часть MNIST полного эталонного теста: карта уровня 0 цикла дашборда (`HYPERPINWHEEL_MNIST_TRAIN`
-        обучающих; шаги — из кеша) при каждом перекрытии детекторов угла из `HYPERPINWHEEL_ANGLE_OVERLAPS` (вне статьи).
-
-        Место точки — то, что записывает код штриха уровня 0: смещение от центра цифры в долях радиуса окна. Без кеша цикл
-        учится около 10 минут на перекрытие.
-
-        Returns:
-            По `MnistPinwheelReport` на перекрытие, по возрастанию: точки и места карты, куски на место, особые точки угла,
-            вес угла в коде штриха.
-
-        Example:
-            >>> [report.places for report in Damp().layout.hyperpinwheel_mnist()]
-            [233, 233, 233, 233, 233]
-        """
-        with self._session.active():
-            return tuple(self._mnist_report(run) for run in system.hyperpinwheel_mnist().run())
-
-    def hyperpinwheel_full(self, path: str | None = None) -> HyperpinwheelFullReport:
-        """Прогон. Полный эталонный тест гиперпинвила: стандартный тест 4 × 4 и карта уровня 0 MNIST при тех же перекрытиях
-        детекторов угла (`HYPERPINWHEEL_ANGLE_OVERLAPS`) и лист: таблица «перекрытие | угол | позиция» (4x4, MNIST) и карты
-        по типу — угол, место, угол с границами мест (вне статьи, слово автора 2026-12-02).
-
-        Args:
-            path: куда сохранить лист; `None` — `HYPERPINWHEEL_FULL_SHEET_PATH`.
-
-        Returns:
-            `HyperpinwheelFullReport`: отчёты теста 4 × 4 и MNIST по перекрытиям и путь к листу.
-        """
-        with self._session.active():
-            figures = system.readme_figures()
-            runs = figures._hyperpinwheel_runs()
-            mnist = system.hyperpinwheel_mnist([run.angle_overlap for run in runs]).run()
-            sheet = figures.hyperpinwheel_sheet(str(system.settings.HYPERPINWHEEL_FULL_SHEET_PATH if path is None else path), runs, mnist)
-            return HyperpinwheelFullReport(
-                test=tuple(self._report(run.experiment, run.layout, run.quality, run.balance) for run in runs),
-                mnist=tuple(self._mnist_report(run) for run in mnist),
-                sheet=str(sheet),
-            )
-
-    @staticmethod
-    def _mnist_report(run) -> MnistPinwheelReport:  # noqa: ANN001
-        return MnistPinwheelReport(
-            angle_overlap=float(run.angle_overlap), points=int(run.points), width=int(run.width), height=int(run.height),
-            places=int(run.distinct_places), place_fragments=float(run.place_fragments), singularities=int(run.singularities),
-            mean_neighbour_delta=float(run.mean_neighbour_delta), angle_share=float(run.balance["angle_share"]),
-            place_angle_ratio=float(run.balance["place_angle_ratio"]),
-        )
 
     def _pinwheel(self, test: str) -> PinwheelReport:
         with self._session.active():
@@ -1096,19 +1046,15 @@ class Figures:
         with self._session.active():
             return system.readme_figures().structure()
 
-    def pinwheels(self, *, full: bool = False) -> list[str]:
+    def pinwheels(self) -> list[str]:
         """Только рисунки тестов пинвила и гиперпинвила (`docs/stage3-pinwheel.png`, `docs/stage3-hyperpinwheel.png` —
-        стандартный эталонный тест), без прогона цикла.
-
-        Args:
-            full: ещё лист полного эталонного теста (`docs/stage3-hyperpinwheel-full.png`: 4 × 4 и карта уровня 0 MNIST;
-                учит цикл дашборда на каждое перекрытие, шаги — из кеша).
+        стандартный эталонный тест 4 × 4), без прогона цикла.
 
         Returns:
-            Пути к рисункам.
+            Пути к двум рисункам.
         """
         with self._session.active():
-            return system.readme_figures().pinwheels(full=full)
+            return system.readme_figures().pinwheels()
 
     def rerun(self) -> list[str]:
         """Скриншоты вкладок цикла в Rerun для README: Обзор и этапы 1–7 на прогоне README.

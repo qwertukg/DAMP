@@ -328,21 +328,25 @@ class PinwheelExperiment:
     def code_balance(self) -> dict[str, float]:
         """Вес угла и места в коде стимула (вне статьи; эталонный тест гиперпинвила показывает его переход).
 
-        angle_share — доля единиц кода, которые ставят детекторы угла (среднее по 8 углам в каждом месте теста);
-        place_angle_ratio — насколько меняется код от сдвига места через всю матрицу мест, делённое на то, насколько он
-        меняется от поворота угла на полкруга (1 − косинус); меньше 1 — угол весит больше места."""
+        angle_share — доля единиц кода, которые ставят детекторы угла: среднее по всем кодам теста (PINWHEEL_ANGLE_COUNT
+        углов в каждом месте) — 8 углов через 45° не видят сдвига краёв детекторов при мелком шаге перекрытия (у 0.839…0.841
+        по 8 углам доля одна, 50.45 %; по всем — 50.20…50.40 %, замер 2026-12-03); place_angle_ratio — насколько меняется
+        код от сдвига места через всю матрицу мест, делённое на то, насколько он меняется от поворота угла на полкруга
+        (1 − косинус, по 8 углам); меньше 1 — угол весит больше места."""
         period = float(settings.MNIST_ANGLE_MAX - settings.MNIST_ANGLE_MIN)
         angles = [settings.MNIST_ANGLE_MIN + period * k / 8 for k in range(8)]
+        count = int(settings.PINWHEEL_ANGLE_COUNT)
+        every = np.asarray([float(settings.MNIST_ANGLE_MIN) + period * k / count for k in range(count)], dtype=np.float64)
 
         def cosine(first, second) -> float:  # noqa: ANN001
             return first.common(second) / math.sqrt(first.count() * second.count())
 
-        shares, place_changes, angle_changes = [], [], []
+        place_changes, angle_changes = [], []
         (x0, y0), (x1, _) = min(self._positions), max(self._positions)
-        for x, y in self._positions:
-            for angle in angles:
-                _, code = self._encoder.encode(angle, x, y)
-                shares.append(len(self._encoder.dimension_bits("Angle", angle)) / max(1, code.count()))
+        angle_bits = np.asarray([len(self._encoder.dimension_bits("Angle", float(a))) for a in every], dtype=np.float64)
+        rows = np.asarray([(a, x, y) for x, y in self._positions for a in every], dtype=np.float64)
+        ones = np.asarray(self._encoder.encode_matrix(rows), dtype=bool).sum(axis=1).reshape(len(self._positions), count)
+        shares = angle_bits[None, :] / np.maximum(ones, 1)
         for angle in angles:
             _, here = self._encoder.encode(angle, x0, y0)
             _, moved = self._encoder.encode(angle, x1, y0)
@@ -594,8 +598,8 @@ class HyperpinwheelReference:
 
     Матрица мест 4 × 4 по 360 углов (тест «hyperpinwheel») раскладывается при каждом перекрытии детекторов угла из
     HYPERPINWHEEL_ANGLE_OVERLAPS (0.8, 0.85, 0.9). Чем шире детекторы угла, тем больше бит угла в общем коде:
-    при 0.8 места лежат решёткой и в каждом своя вертушка (гиперпинвил), при 0.85 угол перевешивает место — одна
-    вертушка угла, места кольцами, при 0.9 — один пинвил на всю карту. Раскладка — как у пинвила (§5.13.2).
+    при 0.8 места лежат решёткой и в каждом свой пинвил (гиперпинвил), при 0.85 угол перевешивает место — один
+    пинвил угла, места кольцами, при 0.9 — один пинвил на всю карту. Раскладка — как у пинвила (§5.13.2).
     """
 
     def __init__(self, overlaps: Sequence[float] | None = None, **paths: str | None) -> None:

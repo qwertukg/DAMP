@@ -965,18 +965,19 @@ class PinwheelConfigurationTests(unittest.TestCase):
 
 class HyperpinwheelReferenceTest(unittest.TestCase):
     """Эталонный тест гиперпинвила (слово автора 2026-12-02: «так и должно раскладываться пространство; этим тестом мы
-    показываем переход влияния битов в коде от позиции к углу»). Три варианта (слово автора 2026-12-02): быстрый —
-    гиперпинвил 4 × 4 при 0.8; стандартный — 4 × 4 при перекрытиях детекторов угла 0.7…0.9; полный — ещё карта уровня 0
-    MNIST при тех же перекрытиях (здесь — только его части без обучения цикла: место из кода и вес угла в коде штриха)."""
+    показываем переход влияния битов в коде от позиции к углу»). Варианты: быстрый — гиперпинвил 4 × 4 при 0.785 (как в
+    конвейере; самый гладкий гиперпинвил); стандартный — 4 × 4 при перекрытиях детекторов угла 0.7…0.9 и точках 50 / 50. MNIST в тесте не участвует
+    (слово автора 2026-12-03)."""
 
-    STANDARD = (0.7, 0.75, 0.8, 0.85, 0.9)
-    GRID = (0.7, 0.75, 0.8)  # гиперпинвил: места решёткой, по вертушке внутри
-    RINGS = (0.85, 0.9)  # угол перевешивает место: одна вертушка, места кольцами
+    STANDARD = (0.7, 0.75, 0.785, 0.8, 0.83711, 0.83712, 0.85, 0.9)
+    GRID = (0.7, 0.75, 0.785, 0.8)  # гиперпинвил: места решёткой, по пинвилу внутри
+    RINGS = (0.85, 0.9)  # угол перевешивает место: один пинвил, места кольцами
+    HALF = (0.83711, 0.83712)  # ступеньки по обе стороны от 50 / 50 (слово автора 2026-12-03): переход, решётка мест рвётся
 
-    def test_three_tiers_in_settings(self) -> None:
-        self.assertEqual(tuple(settings.HYPERPINWHEEL_ANGLE_OVERLAPS), self.STANDARD, "стандартный и полный тест")
-        self.assertEqual(float(settings.HYPERPINWHEEL_QUICK_OVERLAP), 0.8, "быстрый тест")
-        self.assertEqual(int(settings.HYPERPINWHEEL_MNIST_TRAIN), 600, "полный тест: цикл дашборда на стандартном объёме")
+    def test_tiers_in_settings(self) -> None:
+        self.assertEqual(tuple(settings.HYPERPINWHEEL_ANGLE_OVERLAPS), self.STANDARD, "стандартный тест")
+        self.assertEqual(float(settings.HYPERPINWHEEL_QUICK_OVERLAP), 0.785, "быстрый тест — при перекрытии конвейера")
+        self.assertEqual(float(settings.MNIST_ANGLE_OVERLAP), 0.785, "перекрытие детекторов угла для всего — 0.785 (слово автора 2026-12-03)")
 
     def test_overlaps_and_angle_weight_grow_together(self) -> None:
         from damp.layout.pinwheel import HyperpinwheelReference
@@ -985,8 +986,8 @@ class HyperpinwheelReferenceTest(unittest.TestCase):
         self.assertEqual(reference.overlaps, self.STANDARD)
         experiments = reference.experiments()
         self.assertEqual([e.angle_overlap for e in experiments], list(self.STANDARD))
-        self.assertTrue(all("-ov0.85." in path for path in experiments[3].images))
-        self.assertEqual(settings.MNIST_ANGLE_OVERLAP, 0.85, "кодер теста не меняет перекрытие конвейера")
+        self.assertTrue(all("-ov0.85." in path for path in experiments[self.STANDARD.index(0.85)].images))
+        self.assertEqual(settings.MNIST_ANGLE_OVERLAP, 0.785, "кодер теста не меняет перекрытие конвейера")
         balances = [e.code_balance() for e in experiments]
         shares = [b["angle_share"] for b in balances]
         ratios = [b["place_angle_ratio"] for b in balances]
@@ -996,7 +997,7 @@ class HyperpinwheelReferenceTest(unittest.TestCase):
         self.assertLess(ratios[-1], 0.5)
 
     def _assert_grid(self, quality) -> None:  # noqa: ANN001
-        self.assertGreaterEqual(quality.singularities, 12, "гиперпинвил: по вертушке почти в каждом из 16 мест")
+        self.assertGreaterEqual(quality.singularities, 12, "гиперпинвил: по пинвилу почти в каждом из 16 мест")
         self.assertLessEqual(quality.place_fragments, 3.0, "каждое место лежит своей областью")
         self.assertLessEqual(quality.mean_neighbour_shift, 0.45)
 
@@ -1008,53 +1009,38 @@ class HyperpinwheelReferenceTest(unittest.TestCase):
         self._assert_grid(run.quality)
 
     def test_space_goes_from_place_to_angle(self) -> None:
-        """Стандартный тест: 0.7–0.8 — гиперпинвил; 0.85 и 0.9 — одна вертушка, места кольцами. Числа эталона — README,
-        этап 3; здесь — границы с запасом."""
+        """Стандартный тест: 0.7–0.8 — гиперпинвил; 0.83711 и 0.83712 (угол ≈ позиция) — переход: места ещё держатся рядом,
+        но рвутся на куски; 0.85 и 0.9 — один пинвил, места кольцами. Числа эталона — README, этап 3; здесь — границы с запасом."""
         from damp.layout.pinwheel import HyperpinwheelReference
 
-        runs = {round(run.angle_overlap, 2): run for run in HyperpinwheelReference().run(save=False)}
+        runs = {round(run.angle_overlap, 5): run for run in HyperpinwheelReference().run(save=False)}
         for overlap in self.GRID:
             with self.subTest(overlap=overlap):
                 self._assert_grid(runs[overlap].quality)
         for overlap in self.RINGS:
             with self.subTest(overlap=overlap):
                 quality = runs[overlap].quality
-                self.assertLessEqual(quality.singularities, 5, "угол перевешивает: одна вертушка на всю карту")
+                self.assertLessEqual(quality.singularities, 5, "угол перевешивает: один пинвил на всю карту")
                 self.assertGreaterEqual(quality.place_fragments, 8.0, "места разбиты кольцами")
                 self.assertGreaterEqual(quality.mean_neighbour_shift, 1.0)
+        for overlap in self.HALF:
+            with self.subTest(overlap=overlap):
+                quality = runs[overlap].quality
+                self.assertGreater(quality.place_fragments, 3.0, "решётка мест рвётся")
+                self.assertLess(quality.place_fragments, 9.0, "но места ещё не кольцами")
+                self.assertTrue(0.45 < quality.mean_neighbour_shift < 1.0, quality.mean_neighbour_shift)
         fragments = [runs[v].quality.place_fragments for v in self.STANDARD]
         self.assertEqual(fragments, sorted(fragments))
 
-    def test_mnist_code_place_is_stroke_level_offset(self) -> None:
-        """Полный тест, MNIST: место точки карты — то же смещение штриха от центра цифры, что пишет код уровня 0
-        (StrokeLevel.pieces)."""
-        import types
+    def test_half_points_straddle_fifty_fifty(self) -> None:
+        """0.83711 и 0.83712 — соседние ступеньки доли угла у 4 × 4 по обе стороны от 50 %: 49.97 % и 50.03 %."""
+        from damp.layout.pinwheel import PinwheelExperiment
 
-        import numpy as np
-
-        from damp.cycle.hyperpinwheel_mnist import stroke_code_places
-        from damp.cycle.primary import StrokeLevel
-
-        rng = np.random.default_rng(5)
-        picture = np.repeat(np.arange(6), 9)
-        y, x = rng.uniform(3, 25, picture.shape[0]), rng.uniform(3, 25, picture.shape[0])
-        pieces = StrokeLevel.pieces(types.SimpleNamespace(picture=picture, y=y, x=x))
-        chosen = rng.choice(picture.shape[0], 20, replace=False)
-        places = stroke_code_places(picture, y, x, picture[chosen], y[chosen], x[chosen])
-        np.testing.assert_allclose(places, pieces.offsets[pieces.offset[chosen]])
-
-    def test_mnist_stroke_code_place_outweighs_angle(self) -> None:
-        """Полный тест, MNIST: в коде штриха уровня 0 место весит больше угла при любом перекрытии (код угла лежит под
-        маской места, П.5), хотя доля бит угла растёт с перекрытием — потому на MNIST перехода нет."""
-        from damp.cycle.hyperpinwheel_mnist import stroke_code_balance
-
-        balances = []
-        for overlap in (0.7, 0.9):
-            with settings.overridden({"MNIST_ANGLE_OVERLAP": overlap}):
-                balances.append(stroke_code_balance(int(settings.LADDER_BINDING_LENGTH_MAX)))
-        self.assertLess(balances[0]["angle_share"], balances[1]["angle_share"])
-        for balance in balances:
-            self.assertGreater(balance["place_angle_ratio"], 2.0)
+        below, above = (PinwheelExperiment(test="hyperpinwheel", angle_overlap=v).code_balance()["angle_share"] for v in self.HALF)
+        self.assertLess(below, 0.5)
+        self.assertGreaterEqual(above, 0.5)
+        self.assertLess(0.5 - below, 0.0005, "ниже 50 % меньше чем на 0.05 п. п.")
+        self.assertLess(above - 0.5, 0.0005, "выше 50 % меньше чем на 0.05 п. п.")
 
 
 def _random_layout(seed: int = 3, *, points: int = 40, grid_size: int = 9, use_gpu: bool = False, **kwargs) -> Layout:
