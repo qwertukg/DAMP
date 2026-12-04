@@ -156,6 +156,16 @@ class MnistLadderRunner:
         # Наблюдатели получают итоги каждого прохода цикла (рисунки README, окно Rerun); на счёт они не влияют.
         # С включённым Rerun (RERUN=on) цикл показывается вкладками этапов 1–7 (figures/rerun_cycle.py).
         watchers = [] if observer is None else [observer]
+        # Карты уровней картинками — те же точки и цвета, что в Rerun, и без его окна (figures/map_pictures.py).
+        self.map_pictures = None
+        if settings.LADDER_SAVE_MAP_PICTURES:
+            from damp.figures.map_pictures import MapPictures
+
+            # Папка картинок — рядом с рабочими файлами прогона (LADDER_FILE_PREFIX; у теста и дашборда — их папка).
+            self.map_pictures = MapPictures(
+                self.count, os.path.join(os.path.dirname(self.FILE_PREFIX), str(settings.LADDER_MAP_PICTURES_DIR))
+            )
+            watchers.append(self.map_pictures)
         self._rerun = None
         if LOGGER.visuals_enabled():
             from damp.figures.rerun_cycle import CycleRerunView

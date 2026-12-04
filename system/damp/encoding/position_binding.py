@@ -51,6 +51,39 @@ from damp.article_refs import (
 from damp.encoding.damp_encoder import Encoder
 from damp.logging import LOGGER
 
+try:  # numba — необязательная зависимость: без неё перечисление выбранных идёт прямым циклом Python.
+    import numba
+except ImportError:  # pragma: no cover - окружение без numba
+    numba = None
+
+
+def _enumerate_picks_py(circles, groups, starts, ends, order, entry, base, size):  # noqa: ANN001, ANN201, PLR0913
+    """Перечисление выбранных одним циклом (PositionBindingEncoder._enumerate, П.5) — быстрый путь прямого цикла
+    _enumerate_direct, те же выборы. Круги идут в порядке circles; круг берёт первого из своих кандидатов
+    order[starts:ends], чей элемент entry ещё не взят в его группе (окно, слой), иначе — своего первого. Взятые элементы
+    группы помечаются её порядковым номером в stamp (место элемента — entry − base) — это то же множество взятых."""
+    stamp = np.full(size, -1, dtype=np.int64)
+    picks = np.empty(starts.shape[0], dtype=np.int64)
+    current = -1
+    group = 0
+    for k in range(circles.shape[0]):
+        index = circles[k]
+        if k == 0 or groups[index] != group:
+            group = groups[index]
+            current += 1
+        choice = order[starts[index]]
+        for position in range(starts[index], ends[index]):
+            row = order[position]
+            if stamp[entry[row] - base] != current:
+                choice = row
+                break
+        stamp[entry[choice] - base] = current
+        picks[index] = choice
+    return picks
+
+
+_enumerate_picks = numba.njit(cache=True, nogil=True)(_enumerate_picks_py) if numba is not None else None
+
 
 @dataclass(frozen=True)
 class KeyholeCodes:
@@ -84,6 +117,13 @@ class PositionBindingEncoder:
     # Строк за одну распаковку кодов признаков.
     CODE_ROWS = 8192
     _UNSET = 255  # цвет невыставленного бита
+    # Перечисление выбранных (_enumerate) — скомпилированным циклом numba (_enumerate_picks_py): те же выборы, что у
+    # прямого цикла Python (_enumerate_direct; на 17 тыс. окон верхнего уровня — 6 млн шагов, 73 % времени кодирования
+    # окон, профиль 2026-12-04). False — только прямой цикл (эталон в тестах). Первый вызов процесса сверяется с прямым
+    # циклом: при расхождении — событие position_binding.enumerate.compiled.warning и прямой цикл до конца процесса.
+    COMPILED_ENUMERATE = True
+    _enumerate_checked = False
+    _enumerate_broken = False
 
     def __init__(
         self,
@@ -386,6 +426,38 @@ class PositionBindingEncoder:
         best = level[order][starts]
         groups = keyhole[order][starts].astype(np.int64) * (int(layer.max()) + 1) + layer[order][starts]
         circles = np.lexsort((pair[order][starts], -best, groups))
+        cls = PositionBindingEncoder
+        if _enumerate_picks is None or not self.COMPILED_ENUMERATE or cls._enumerate_broken:
+            return np.sort(self._enumerate_direct(circles, groups, starts, ends, order, entry))
+        base = int(entry.min())
+        picks = _enumerate_picks(
+            np.ascontiguousarray(circles, dtype=np.int64), np.ascontiguousarray(groups, dtype=np.int64),
+            np.ascontiguousarray(starts, dtype=np.int64), np.ascontiguousarray(ends, dtype=np.int64),
+            np.ascontiguousarray(order, dtype=np.int64), np.ascontiguousarray(entry, dtype=np.int64),
+            base, int(entry.max()) - base + 1,
+        )
+        if not cls._enumerate_checked:
+            cls._enumerate_checked = True
+            direct = self._enumerate_direct(circles, groups, starts, ends, order, entry)
+            same = bool(np.array_equal(picks, direct))
+            LOGGER.event(
+                "position_binding.enumerate.compiled.verify" if same else "position_binding.enumerate.compiled.warning",
+                section=CONTINUATION_LOCAL_DETECTOR,
+                data={"circles": int(starts.shape[0]), "candidates": int(order.shape[0]), "identical": same,
+                      "note": "перечисление выбранных (П.5) скомпилированным циклом сверено с прямым циклом Python: те же "
+                      "выборы" if same else "скомпилированное перечисление разошлось с прямым циклом: до конца процесса — "
+                      "прямой цикл"},
+            )
+            if not same:
+                cls._enumerate_broken = True
+                picks = direct
+        return np.sort(picks)
+
+    @staticmethod
+    def _enumerate_direct(circles: "np.ndarray", groups: "np.ndarray", starts: "np.ndarray", ends: "np.ndarray",
+                          order: "np.ndarray", entry: "np.ndarray") -> "np.ndarray":
+        """Прямой цикл перечисления выбранных (эталон быстрого пути _enumerate_picks_py): взятые элементы группы —
+        множеством."""
         picks = np.empty(starts.shape[0], dtype=np.int64)
         taken: set = set()
         group = None
@@ -396,7 +468,7 @@ class PositionBindingEncoder:
             choice = next((row for row in span if int(entry[row]) not in taken), span[0])
             taken.add(int(entry[choice]))
             picks[index] = choice
-        return np.sort(picks)
+        return picks
 
     def _strongest_entries(self, source: dict, entry: "np.ndarray", first: int) -> "np.ndarray":
         """Вхождения-понятия окна (П.7): в каждом окне — self._concepts самых сильных элементов (ничья — по номеру
