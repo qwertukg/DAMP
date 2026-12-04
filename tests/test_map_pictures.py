@@ -1,9 +1,12 @@
 """Карты уровней картинками (figures/map_pictures.py): те же точки и цвета, что цикл шлёт в Rerun; файл на каждый уровень
-и карта верхних деталей; пишутся и без окна Rerun (RERUN=off), каждый прогон — в свою папку; большие карты рисуются мельче."""
+и карта верхних деталей; пишутся и без окна Rerun (RERUN=off), каждый прогон — в свою папку; большие карты рисуются мельче;
+в конце прогона — коллаж всех карт с подписями и паспортом прогона."""
 import os
 import tempfile
 import unittest
 from pathlib import Path
+
+from types import SimpleNamespace
 
 import numpy as np
 
@@ -114,6 +117,61 @@ class ObserverTest(unittest.TestCase):
         self.assertEqual(tuple(int(v) for v in pixels[0 * 5 + 2, 1 * 5 + 2]), hue_colour(stick_hue(10.0)))
         self.assertEqual(tuple(int(v) for v in pixels[2 * 5 + 2, 2 * 5 + 2]), hue_colour(stick_hue(100.0)))
 
+    def top_trace(self) -> LadderTopTrace:
+        return LadderTopTrace(level=3, picture=np.zeros(1, dtype=np.int64), y=np.zeros(1), x=np.zeros(1),
+                              codes=np.zeros((1, 8), dtype=np.uint8), code_length=8,
+                              map_cells=np.asarray([[1, 1]], dtype=np.int64), map_size=(2, 2), map_labels=np.asarray([4]))
+
+    def test_same_label_counts_neighbour_pairs_of_one_digit(self) -> None:
+        # Клетки 2 × 3: [5 5 7] / [. 5 .] — пары соседей: (5,5) по горизонтали, (5,7) по горизонтали, (5,5) по вертикали.
+        cells = np.asarray([[0, 0], [0, 1], [0, 2], [1, 1]], dtype=np.int64)
+        self.assertAlmostEqual(MapPictures.same_label(cells, np.asarray([5, 5, 7, 5]), (2, 3)), 2.0 / 3.0)
+        self.assertEqual(MapPictures.same_label(np.asarray([[0, 0]]), np.asarray([1]), (2, 2)), 0.0)  # соседей нет
+
+    def test_collage_holds_every_map_with_captions_and_run_passport(self) -> None:
+        from PIL import Image
+
+        names = ["LAYOUT_RANDOM_SEED", "LADDER_LAYOUT_SMOOTH_START_SNAP", "LADDER_KEYHOLE_GROWTH"]
+        with settings.overridden({"LADDER_MAP_COLLAGE_TILE": 200, "LADDER_MAP_COLLAGE_COLUMNS": 2, "LADDER_MAP_COLLAGE_SETTINGS": names}):
+            pictures = MapPictures(12, self.folder.name)
+            pictures.start(SimpleNamespace(ranges={"train": (0, 12), "test": (12, 20)}))
+            pictures.part(0, "memory", self.part(map_angle=np.asarray([10.0, 100.0])))
+            pictures.part(2, "memory", self.part())
+            pictures.top(self.top_trace())
+            reports = [SimpleNamespace(number=2, alone={1: 0.75, 5: 0.5})]
+            pictures.finish(reports, {1: 0.6})
+            title, parameters = pictures.passport()
+            level0, level2, top = (pictures.captions(item, reports, {1: 0.6}) for item in pictures.maps)
+        self.assertEqual([Path(path).name for path in pictures.saved], ["level0-map.png", "level2-map.png", "top-map.png", "collage.png"])
+        # Паспорт: файл настроек, группы картинок, версия; значения настроек — как в файле настроек.
+        self.assertIn(Path(settings.CONFIG_PATH).stem, title)
+        self.assertIn("12 обучающих, 8 проверочных", title)
+        self.assertIn("DAMP ", title)
+        self.assertEqual(parameters, [f"LAYOUT_RANDOM_SEED = {settings.LAYOUT_RANDOM_SEED}",
+                                      f'LADDER_LAYOUT_SMOOTH_START_SNAP = "{settings.LADDER_LAYOUT_SMOOTH_START_SNAP}"',
+                                      f"LADDER_KEYHOLE_GROWTH = {settings.LADDER_KEYHOLE_GROWTH}"])
+        # Подписи карт: уровень; точки, сетка, чем раскрашена; согласие соседей и узнавание.
+        self.assertEqual(level0, ["Уровень 0", "точек 2 · сетка 3 × 4 · цвет — угол штриха", ""])
+        self.assertEqual(level2, ["Уровень 2", "точек 2 · сетка 3 × 4 · цвет — цифра",
+                                  "та же цифра у соседних клеток: 0.000 · узнавание по уровню: 75.0 %"])
+        self.assertEqual(top, ["Карта верхних деталей (уровень 3)", "точек 1 · сетка 2 × 2 · цвет — цифра",
+                               "та же цифра у соседних клеток: 0.000 · голосование верхних деталей: 60.0 %"])
+        with Image.open(pictures.saved[-1]) as sheet:
+            width, height = sheet.size
+        gap = max(6, 200 // 26)
+        self.assertEqual(width, 2 * 200 + 3 * gap)  # две карты в ряду
+        self.assertGreater(height, 2 * 200)  # два ряда карт и шапка
+
+    def test_run_without_maps_writes_no_collage(self) -> None:
+        pictures = MapPictures(3, self.folder.name)
+        pictures.finish([], None)
+        self.assertEqual(pictures.saved, [])
+
+    def test_unknown_setting_in_passport_is_an_error_at_once(self) -> None:
+        with settings.overridden({"LADDER_MAP_COLLAGE_SETTINGS": ["LAYOUT_RANDOM_SEED", "NO_SUCH_SETTING"]}):
+            with self.assertRaises(ValueError):
+                MapPictures(3, self.folder.name)
+
     def test_each_run_gets_its_own_folder(self) -> None:
         first, second = MapPictures(3, self.folder.name), MapPictures(3, self.folder.name)
         first.part(1, "memory", self.part())
@@ -152,7 +210,13 @@ class CycleRunTest(unittest.TestCase):
                 for number in levels:
                     self.assertIn(f"level{number}-map.png", names)
                 self.assertIn("top-map.png", names)
+                self.assertEqual(names[-1], "collage.png")  # коллаж — последним, когда все карты записаны
                 self.assertEqual(len(names), len(set(names)))  # по одному файлу на карту
+                # Согласие соседей в подписи коллажа — та же мерка, что в итоге уровня (LabelMapQuality).
+                measured = {item["level"]: item["same_label"] for item in pictures.maps if not item["top"] and item["same_label"] is not None}
+                for report in runner.reports:
+                    if report.number in measured:
+                        self.assertAlmostEqual(measured[report.number], report.same_label, places=12)
                 self.assertTrue(all(Path(path).stat().st_size > 0 for path in pictures.saved))
                 self.assertEqual(Path(pictures.saved[0]).parent.parent, Path(folder) / str(settings.LADDER_MAP_PICTURES_DIR))
             self.assertNotEqual(Path(first.map_pictures.saved[0]).parent, Path(repeated.map_pictures.saved[0]).parent)
