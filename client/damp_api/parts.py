@@ -17,6 +17,7 @@
 | `Firing` | 4 | `MapDetectors.fire` | какие детекторы сработали на окнах (§6.5) |
 | `Level` | 2–6 | `Damp.cycle.step` | весь проход уровня разом |
 | `TrainedLadder` | 6, 7 | `Damp.cycle.trained` | обученный цикл и читатель: путь новой картинки по уровням |
+| `TrainedBook` | 1–3, 7 | `Damp.cycle.book` | память книги: карты уровней и достраивание набранного текста |
 
 Example:
     >>> digits = damp.stimuli.digits(train=100, test=500)
@@ -33,7 +34,8 @@ from dataclasses import dataclass
 import numpy as np
 
 from ._system import system
-from .reports import LevelMap, LevelVotes, Picture, PrimaryMap, PrimarySight, Sight, SightLevel, Stimulus, TrainingSticks
+from .reports import (LevelMap, LevelVotes, Picture, PrimaryMap, PrimarySight, Sight, SightLevel, Stimulus, TextContinuation,
+                      TextLevelMap, TextLevelSight, TextSight, TrainingSticks)
 
 
 class Session:
@@ -663,3 +665,123 @@ class TrainedLadder(_Part):
             index=np.asarray(atoms.index[:taught], dtype=np.int64),
             originals=int(groups.original_pictures),
         )
+
+
+class TrainedBook(_Part):
+    """Опыт текстовой модальности. Память книги: карта на каждую ширину окна внимания и достраивание набранного текста.
+
+    Часть делает `Damp.cycle.book`. Книга — одна строка символов (каждый знак — символ, буквы — строчные). У уровня —
+    окно внимания своей ширины: код позиции строится по методу автора проекта в своих координатах окна (слой шириной w
+    видит последние w символов), образцы кодов разложены тем же `Layout`, что карты зрения (§5). Набранный текст
+    зажигает точки карт (§6.1), а места книги с ближайшими кодами голосуют за продолжение (§2.2.5, §8.2). Так работает
+    дашборд текста (`python client/run.py book`).
+
+    Example:
+        >>> book = damp.cycle.book()                  # книга TEXT_BOOK_PATH, окна TEXT_KEYHOLE_WIDTHS
+        >>> sight = book.see("кодовое про")
+        >>> [(level.keyhole, level.continuations[0].text) for level in sight.levels if level.continuations]
+    """
+
+    def __init__(self, session: Session, memory) -> None:  # noqa: ANN001
+        super().__init__(session)
+        self._memory = memory
+
+    @property
+    def book(self) -> str:
+        """Имя файла книги."""
+        return str(self._memory.line.name)
+
+    @property
+    def symbols(self) -> int:
+        """Сколько символов в книге."""
+        return int(self._memory.line.count)
+
+    @property
+    def alphabet(self) -> tuple[str, ...]:
+        """Алфавит книги: разные символы от частых к редким."""
+        return tuple(self._memory.line.alphabet)
+
+    @property
+    def keyholes(self) -> tuple[int, ...]:
+        """Ширины окон внимания уровней, от узкого к широкому."""
+        return tuple(int(level.width) for level in self._memory.levels)
+
+    def text(self, first: int, last: int) -> str:
+        """Кусок книги: символы позиций first…last−1."""
+        return self._memory.line.text(int(first), int(last))
+
+    def maps(self, *, tail: int = 8) -> tuple[TextLevelMap, ...]:
+        """Карты уровней для показа (§5): ячейки точек, их куски текста и сколько мест книги хранит каждая.
+
+        Args:
+            tail: сколько последних символов окна показывать у точки (не больше ширины окна уровня).
+
+        Returns:
+            Кортеж `TextLevelMap` — по одной на уровень, от узкого окна к широкому.
+        """
+        memory = self._memory
+        picture = system.text_map_picture()
+        found = []
+        for number, level in enumerate(memory.levels):
+            cells = level.cells()
+            shown = min(int(tail), level.width)
+            counts = level.starts[level.point_code + 1] - level.starts[level.point_code]
+            found.append(TextLevelMap(
+                keyhole=int(level.width),
+                colour=tuple(picture.level_rgb(number, len(memory.levels))),
+                rows=int(level.memory.layout.height),
+                columns=int(level.memory.layout.width),
+                y=np.asarray(cells[:, 0], dtype=np.int32),
+                x=np.asarray(cells[:, 1], dtype=np.int32),
+                tails=tuple("".join(memory.shown(symbol) for symbol in memory.context(int(position), shown))
+                            for position in level.point_position.tolist()),
+                labels=np.asarray(memory.line.index[level.point_position], dtype=np.int32),
+                places=np.asarray(counts, dtype=np.int32),
+                distinct=int(level.distinct),
+                covered=float(level.covered()),
+                same_symbol=float(level.memory.quality.get("same_label", 0.0)),
+            ))
+        return tuple(found)
+
+    def see(self, text: str, *, log: bool = False) -> TextSight:
+        """Набранный текст через память книги: зажжённые точки карт и продолжения по уровням (§6.1, §2.2.5, §8.2).
+
+        Args:
+            text: набранный текст; буквы приводятся к строчным, пробел и перевод строки — набранные символы.
+            log: записать итог в журнал событием `text.see`.
+
+        Returns:
+            `TextSight`: уровни от узкого окна к широкому — зажжённые точки, сила совпадения и продолжения.
+
+        Example:
+            >>> book.see("漢字").levels[0].continuations      # символов нет в книге: ()
+        """
+        with self._session.active():
+            found = self._memory.see(str(text), log=log)
+        return TextSight(
+            symbols=tuple(found.symbols),
+            levels=tuple(
+                TextLevelSight(
+                    keyhole=int(level.width), best=float(level.best), activation=float(level.activation), full=bool(level.full),
+                    voters=int(level.voters), lit_point=np.asarray(level.lit_point, dtype=np.int32),
+                    lit_value=np.asarray(level.lit_value, dtype=np.float32),
+                    continuations=tuple(TextContinuation(symbols=tuple(branch.symbols), strength=tuple(branch.strength))
+                                        for branch in level.branches),
+                )
+                for level in found.levels
+            ),
+            seconds=float(found.seconds),
+        )
+
+    def save_maps(self, folder: str = "data/text/maps") -> tuple[str, ...]:
+        """Картинки карт уровней: в ячейке точки — её кусок текста; прежние файлы не перезаписываются.
+
+        Returns:
+            Пути к картинкам, по одной на уровень.
+        """
+        picture = system.text_map_picture()
+        with self._session.active():
+            return tuple(
+                picture.save(self._memory, level, picture.next_path(folder, f"{level.name}-map"))
+                for level in self._memory.levels
+            )

@@ -30,8 +30,9 @@ MNIST. Проход «код → раскладка → детекторы → �
 У каждого этапа два вида вызовов:
 
 - **кубики** — один шаг этапа. Результат — часть (`damp_api.parts`: `Digits`, `Elements`, `Keyholes`,
-  `KeyholeCodes`, `Memory`, `MapDetectors`, `Firing`, `Level`, `TrainedLadder`) — идёт в следующий вызов; так
+  `KeyholeCodes`, `Memory`, `MapDetectors`, `Firing`, `Level`, `TrainedLadder`, `TrainedBook`) — идёт в следующий вызов; так
   клиент собирает свой цикл. `cycle.trained` — обученный цикл: по нему идёт любая новая картинка (дашборд);
+  `cycle.book` — память книги: набранный текст зажигает карты уровней и достраивается (опыт текстовой модальности);
 - **готовые прогоны** — то же, собранное системой целиком: `cycle.run`, `layout.build`, `recognition.evaluate`
   и другие. Они возвращают простые записи из `damp_api.reports`.
 
@@ -62,7 +63,7 @@ MNIST. Проход «код → раскладка → детекторы → �
 """
 from .cache import Cache
 from .damp import Damp, Settings
-from .parts import Digits, DetectorLayer, Elements, Firing, Level, MapDetectors, Memory, KeyholeCodes, Keyholes, TrainedLadder
+from .parts import Digits, DetectorLayer, Elements, Firing, Level, MapDetectors, Memory, KeyholeCodes, Keyholes, TrainedBook, TrainedLadder
 from .reports import (
     BenchLevel,
     BenchMethod,
@@ -87,6 +88,10 @@ from .reports import (
     SightLevel,
     Stage,
     Stimulus,
+    TextContinuation,
+    TextLevelMap,
+    TextLevelSight,
+    TextSight,
     TrainingSticks,
 )
 
@@ -104,6 +109,7 @@ __all__ = [
     "Firing",
     "Level",
     "TrainedLadder",
+    "TrainedBook",
     "LevelFailed",
     # простые результаты
     "Stage",
@@ -121,6 +127,10 @@ __all__ = [
     "PrimaryMap",
     "PrimarySight",
     "TrainingSticks",
+    "TextLevelMap",
+    "TextSight",
+    "TextLevelSight",
+    "TextContinuation",
     "Prediction",
     "Evaluation",
     # честное сравнение
