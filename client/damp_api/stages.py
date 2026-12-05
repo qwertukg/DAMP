@@ -17,7 +17,7 @@
 | 3 | `Layout` | `layout` | `memory` | `build`, `pinwheel`, `hyperpinwheel` |
 | 4 | `Detectors` | `detectors` | `build`, `fire` | — |
 | 5 | `Embeddings` | `embeddings` | `details` | `build` |
-| 6 | `Cycle` | `cycle` | `keyholes`, `step`, `covers`, `trained` | `run` |
+| 6 | `Cycle` | `cycle` | `keyholes`, `step`, `covers`, `trained`, `book` | `run` |
 | 7 | `Recognition` | `recognition` | `by_response`, `vote` | `evaluate`, `predict`, `predict_dataset`, `calibrate`, `bench` |
 | — | `Figures` | `figures` | — | `readme`, `structure` |
 """
@@ -26,7 +26,7 @@ from __future__ import annotations
 from pathlib import Path
 
 from ._system import system
-from .parts import Digits, Elements, Firing, Level, MapDetectors, Memory, Session, KeyholeCodes, Keyholes, TrainedLadder
+from .parts import Digits, Elements, Firing, Level, MapDetectors, Memory, Session, KeyholeCodes, Keyholes, TrainedBook, TrainedLadder
 from .reports import (
     Code,
     CycleLevel,
@@ -682,6 +682,33 @@ class Cycle(_Stage):
                 decay=float(s.DASHBOARD_LINEAR_DECAY if decay is None else decay),
             )
         return TrainedLadder(self._session, ladder)
+
+    def book(self, path: str | Path | None = None, *, widths: tuple[int, ...] | None = None,
+             map_points: int | None = None) -> TrainedBook:
+        """Кубик. Память книги: карта на каждую ширину окна внимания и достраивание набранного текста (опыт текстовой
+        модальности; код позиции — метод автора проекта, вне статьи; раскладка — §5, активация — §6.1, голоса — §2.2.5).
+
+        Книга читается одной строкой символов (каждый знак — символ, буквы — строчные). Карты уровней — из кеша шагов,
+        если такая книга с такими настройками уже раскладывалась.
+
+        Args:
+            path: файл книги — текст UTF-8 либо PDF с текстовым слоем; `None` — `TEXT_BOOK_PATH`.
+            widths: ширины окон внимания уровней (степени двойки); `None` — `TEXT_KEYHOLE_WIDTHS`.
+            map_points: предел точек карты уровня; `None` — `TEXT_MAP_POINTS`.
+
+        Returns:
+            `TrainedBook`: `see(текст)` — зажжённые точки и продолжения по уровням; `maps()` — карты уровней.
+
+        Raises:
+            FileNotFoundError: нет файла книги либо программы чтения PDF (pdftotext).
+
+        Example:
+            >>> book = damp.cycle.book(widths=(2, 4, 16))
+            >>> book.see("детектор").levels[-1].continuations[0].text
+        """
+        with self._session.active():
+            memory = system.book_memory(path, widths=widths, map_points=map_points)
+        return TrainedBook(self._session, memory)
 
     def run(self, train: int, test: int, *, split: str = "test", map_points: int | None = None,
             shifts: tuple[tuple[int, int], ...] | None = None) -> CycleReport:

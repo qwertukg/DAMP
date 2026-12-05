@@ -1,0 +1,61 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Нечёткий поиск по статье</title>
+<style>
+  :root { --bg: #0d0f12; --card: #171a1f; --line: #2a2f37; --text: #e8eaed; --muted: #8b929c; --mono: Consolas, "DejaVu Sans Mono", "Courier New", monospace; }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; background: var(--bg); color: var(--text); font: 14px/1.4 "Segoe UI", Arial, sans-serif; }
+  body { display: flex; flex-direction: column; }
+  header { display: flex; align-items: baseline; gap: 16px; padding: 8px 16px; border-bottom: 1px solid var(--line); }
+  h1 { margin: 0; font-size: 18px; } h1 span { color: var(--muted); font-weight: 400; }
+  h2 { margin: 0 0 6px; font-size: 13px; font-weight: 600; } h2 span, .muted { color: var(--muted); font-weight: 400; }
+  .grow { flex: 1; }
+  .chip { display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin: 0 5px 0 12px; vertical-align: -1px; }
+  main { flex: 1; min-height: 0; display: flex; flex-direction: column; gap: 10px; padding: 10px 16px; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
+  #input { width: 100%; height: 62px; resize: vertical; background: #0f1216; color: var(--text); border: 1px solid var(--line); border-radius: 6px;
+           padding: 8px 10px; font: 18px/1.35 var(--mono); outline: none; }
+  #input:focus { border-color: #4b5563; }
+  #ghost { margin-top: 8px; min-height: 34px; padding: 4px 10px; font: 24px/1.3 var(--mono); white-space: pre; overflow: hidden; background: #0f1216; border-radius: 6px; }
+  #ghost .key { margin-left: 14px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font: 11px/1 "Segoe UI", Arial, sans-serif; vertical-align: 5px; }
+  #ghost .typed { color: var(--text); } #ghost .caret { display: inline-block; width: 2px; height: 24px; margin: 0 1px; background: #cbd5e1; vertical-align: -4px; }
+  #note { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
+  #rows { display: grid; grid-template-columns: max-content max-content 1fr; gap: 4px 16px; align-items: baseline; }
+  #rows .name { font-weight: 600; white-space: nowrap; }
+  #rows .stat { color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
+  #rows .branches { font: 17px/1.3 var(--mono); white-space: pre; overflow: hidden; }
+  #rows .tail { color: #6b7280; } #rows .sep { color: #3b424d; }
+  #maps { flex: 1; min-height: 0; display: flex; gap: 10px; }
+  .map { flex: 1; min-width: 0; display: flex; flex-direction: column; }
+  .map .frame { flex: 1; min-height: 0; display: flex; align-items: center; justify-content: center; position: relative; }
+  .map canvas { image-rendering: pixelated; background: #000; border-radius: 4px; cursor: grab; touch-action: none; }
+  #tip { position: fixed; z-index: 5; pointer-events: none; background: #0b0d10; border: 1px solid #3b424d; border-radius: 6px; padding: 5px 8px; font: 13px/1.35 var(--mono); white-space: pre; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Нечёткий поиск по статье</h1>
+  <span id="status" class="muted">загружаю память книги…</span>
+  <span class="grow"></span>
+  <span id="legend"></span>
+</header>
+<main>
+  <section class="card">
+    <h2>Набор <span>память достраивает то, что стоит после курсора: чем дальше и чем слабее совпадение — тем прозрачнее; цвет символа — самый узкий уровень, который его тоже достроил; Tab — принять продолжение</span></h2>
+    <textarea id="input" spellcheck="false" autocomplete="off" placeholder="набирайте текст…"></textarea>
+    <div id="ghost"></div>
+    <p id="note"></p>
+  </section>
+  <section class="card">
+    <h2>Уровни <span>окно внимания кончается на курсоре; серым — что видит окно, цветом — продолжения уровня от сильного к слабому</span></h2>
+    <div id="rows"></div>
+  </section>
+  <section id="maps"></section>
+</main>
+<div id="tip" hidden></div>
+<script src="/static/text.js"></script>
+</body>
+</html>

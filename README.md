@@ -1,6 +1,6 @@
 # DAMP: разреженные коды, раскладка и цикл уровней на MNIST
 
-**Версия 0.13.10** · [журнал версий](CHANGELOG.md) · [сверка со статьёй](docs/ARTICLE_COMPLIANCE.md) · [ход подбора](docs/TUNING.md) · [сходимость верха](docs/CONVERGENCE.md) · [скорость](docs/SPEEDUP.md) · [таблица прогонов](docs/RUNS.md)
+**Версия 0.14.0** · [журнал версий](CHANGELOG.md) · [сверка со статьёй](docs/ARTICLE_COMPLIANCE.md) · [ход подбора](docs/TUNING.md) · [сходимость верха](docs/CONVERGENCE.md) · [скорость](docs/SPEEDUP.md) · [таблица прогонов](docs/RUNS.md)
 
 Реализация DAMP по статье [DAMP](docs/DAMP.pdf) и её [продолжению](docs/DAMP_continuation.md). Проверка — на MNIST: весь обучающий набор, 60 000 картинок, проходит все уровни.
 
@@ -68,6 +68,7 @@
   - [Функции API по этапам](#функции-api-по-этапам)
   - [Документация API](#документация-api)
 - [Живой дашборд](#живой-дашборд)
+- [Дашборд текста](#дашборд-текста)
 - [Рисунки README](#рисунки-readme)
 - [Кеш](#кеш)
 - [Логирование](#логирование)
@@ -742,6 +743,7 @@ python client/run.py bench --count 600 --sets 5 --validation 100 --test 100
 |---|---|---|
 | `python client/run.py ladder` | цикл уровней и распознавание (этапы 1–7); готовые шаги — из [кеша](#кеш) | `--count`, `--limit`, `--split`, `--verify-cache` |
 | `python client/run.py dashboard` | [живой дашборд](#живой-дашборд), http://127.0.0.1:8765/ | `--count`, `--map-points`, `--port`, `--no-browser`, `--snapshot ФАЙЛ` |
+| `python client/run.py book` | [дашборд текста](#дашборд-текста): книга, набор текста, достраивание и карты уровней; http://127.0.0.1:8766/ | `--book`, `--widths`, `--map-points`, `--port`, `--no-browser`, `--maps`, `--snapshot ФАЙЛ`, `--text` |
 | `python client/run.py bench` | честное сравнение DAMP, kNN и CNN | `--count`, `--sets`, `--validation`, `--test`, `--map-points`, `--methods`, `--augment` |
 | `python client/run.py figures` | рисунки команды в `docs/`, снимок дашборда; `--rerun` — вкладки Rerun | `--rerun`, `--pinwheels` (только тесты пинвила и гиперпинвила) |
 | `python client/run.py layout` | один проход без цикла: раскладка, детекторы, база эмбеддингов | `--count`, `--label`, `--activation-samples`, `--rebuild`, `--layout-only` |
@@ -750,7 +752,7 @@ python client/run.py bench --count 600 --sets 5 --validation 100 --test 100
 | `python client/run.py sketch 7`, `contour` | цифра из линий её штрихов | `--seed`, `--split`, `--upscale` |
 | `python client/run.py cache` | кеш шагов: записи и место | `--clear [ШАГ]` |
 | `python client/run.py docs` | HTML-справка по `damp_api` в `docs/api/` | `--open`, `--serve` |
-| **Итого** | 13 команд поверх `damp_api` | |
+| **Итого** | 14 команд поверх `damp_api` | |
 
 Все настройки — в `client/config.toml`; другой файл — переменная `DAMP_CONFIG`.
 
@@ -851,7 +853,7 @@ damp.recognition.vote(elements)                      # этап 7: голосо�
 | | Функция | Что делает | Возвращает |
 |---|---|---|---|
 | 🧩 | [`build(memory)`](client/damp_api/stages.py#L449) | детекторы над картой по слоям порогов (§6.4) | `MapDetectors` |
-| 🧩 | [`detectors.fire(codes)`](client/damp_api/parts.py#L388) | какие детекторы сработали на каждом окне (§6.5) | `Firing` |
+| 🧩 | [`detectors.fire(codes)`](client/damp_api/parts.py#L390) | какие детекторы сработали на каждом окне (§6.5) | `Firing` |
 
 **Этап 5. Эмбеддинги** — `damp.embeddings`
 
@@ -869,21 +871,22 @@ damp.recognition.vote(elements)                      # этап 7: голосо�
 | 🧩 | [`step(elements)`](client/damp_api/stages.py#L619) | весь проход уровня разом: окна → коды → память → детекторы → срабатывания → детали | `Level` |
 | 🧩 | [`covers(level)`](client/damp_api/stages.py#L644) | окно уровня уже видит цифру целиком — цикл окончен | `True` / `False` |
 | 🧩 | [`trained(train=None, map_points=None, decay=None)`](client/damp_api/stages.py#L656) | обученный цикл и линейный читатель: по ним идёт любая новая картинка — путь тот же, что у картинки прогона, цифра в цифру ([дашборд](#живой-дашборд)) | `TrainedLadder` |
-| ▶️ | [`run(train, test)`](client/damp_api/stages.py#L686) | весь цикл с мерками уровней (команда `ladder`) | `CycleReport` |
+| 🧩 | [`book(path=None, widths=None, map_points=None)`](client/damp_api/stages.py#L686) | память книги: карта на каждую ширину окна внимания и достраивание набранного текста — опыт текстовой модальности ([дашборд текста](#дашборд-текста)) | `TrainedBook` |
+| ▶️ | [`run(train, test)`](client/damp_api/stages.py#L713) | весь цикл с мерками уровней (команда `ladder`) | `CycleReport` |
 
 **Этап 7. Распознавание** — `damp.recognition`
 
 | | Функция | Что делает | Возвращает |
 |---|---|---|---|
-| 🧩 | [`by_response(firing)`](client/damp_api/stages.py#L796) | ответ по отклику уровня: какие детекторы сработали на окнах картинки | доля верных `{k: …}` |
-| 🧩 | [`vote(details)`](client/damp_api/stages.py#L823) | ответ голосованием деталей: каждая голосует классами похожих обучающих | доля верных `{k: …}` |
-| 🧩 | [`linear(firings, decays=None)`](client/damp_api/stages.py#L744) | линейный читатель (§9.3): один слой softmax над самыми сильными уровнями активации детекторов уровней 1…k | доля верных `{λ: …}` |
-| ▶️ | [`evaluate(count)`](client/damp_api/stages.py#L941) | проход без цикла: точность на проверочных | `Evaluation` |
-| ▶️ | [`predict(файл, count)`](client/damp_api/stages.py#L962) | проход без цикла: цифра на картинке | `Prediction` |
-| ▶️ | [`predict_dataset(count)`](client/damp_api/stages.py#L981), [`calibrate(count)`](client/damp_api/stages.py#L1002) | точность с журналом ответов; подбор температуры softmax | `Evaluation`; (температура, точность) |
-| ▶️ | [`bench(train, sets, validation, test, map_points, methods, augment)`](client/damp_api/stages.py#L845) | честное сравнение DAMP, kNN и CNN: select/report/test, интервалы по наборам (команда `bench`) | `BenchReport` |
+| 🧩 | [`by_response(firing)`](client/damp_api/stages.py#L823) | ответ по отклику уровня: какие детекторы сработали на окнах картинки | доля верных `{k: …}` |
+| 🧩 | [`vote(details)`](client/damp_api/stages.py#L850) | ответ голосованием деталей: каждая голосует классами похожих обучающих | доля верных `{k: …}` |
+| 🧩 | [`linear(firings, decays=None)`](client/damp_api/stages.py#L771) | линейный читатель (§9.3): один слой softmax над самыми сильными уровнями активации детекторов уровней 1…k | доля верных `{λ: …}` |
+| ▶️ | [`evaluate(count)`](client/damp_api/stages.py#L968) | проход без цикла: точность на проверочных | `Evaluation` |
+| ▶️ | [`predict(файл, count)`](client/damp_api/stages.py#L989) | проход без цикла: цифра на картинке | `Prediction` |
+| ▶️ | [`predict_dataset(count)`](client/damp_api/stages.py#L1008), [`calibrate(count)`](client/damp_api/stages.py#L1029) | точность с журналом ответов; подбор температуры softmax | `Evaluation`; (температура, точность) |
+| ▶️ | [`bench(train, sets, validation, test, map_points, methods, augment)`](client/damp_api/stages.py#L872) | честное сравнение DAMP, kNN и CNN: select/report/test, интервалы по наборам (команда `bench`) | `BenchReport` |
 
-**Рисунки** — `damp.figures`: [`readme()`](client/damp_api/stages.py#L1030) — все рисунки README, [`structure()`](client/damp_api/stages.py#L1040) — только схема устройства проекта, `pinwheels()` — только рисунки тестов пинвила и гиперпинвила.
+**Рисунки** — `damp.figures`: [`readme()`](client/damp_api/stages.py#L1057) — все рисунки README, [`structure()`](client/damp_api/stages.py#L1067) — только схема устройства проекта, `pinwheels()` — только рисунки тестов пинвила и гиперпинвила.
 
 **Кеш шагов** — `damp.cache`: `summary()` — записи и место по шагам, `clear(шаг)` — очистить шаг или весь кеш, `size()` — байт на диске.
 
@@ -893,16 +896,17 @@ damp.recognition.vote(elements)                      # этап 7: голосо�
 
 | Часть | Что это | Главное |
 |---|---|---|
-| [`Digits`](client/damp_api/parts.py#L75) | цифры прогона | `pictures`, `train`, `test`, `groups`, `labels`, `sticks`; [`picture(i)`](client/damp_api/parts.py#L138) — картинка, цифра и её штрихи |
-| [`Elements`](client/damp_api/parts.py#L157) | элементы уровня: штрихи или детали | `level`, `count`, `code_length`, `distinct_codes`, `ones`, `per_picture` |
-| [`Keyholes`](client/damp_api/parts.py#L200) | окна внимания уровня | `level`, `count`, `radius`, `keyhole_radius` (средний радиус окна, клеток), `picture_seen`, `per_picture`, `elements_per_keyhole` |
-| [`KeyholeCodes`](client/damp_api/parts.py#L253) | коды окон | `count`, `length`, `place_length`, `content_length`, `ones` |
-| [`Memory`](client/damp_api/parts.py#L294) | карта памяти уровня | `points`, `width`, `height`, `same_label`, `merge` (чистота слияния); [`release()`](client/damp_api/parts.py#L339) — освободить видеокарту |
-| [`MapDetectors`](client/damp_api/parts.py#L357) | детекторы над картой | `count`, `layers`, `activation_threshold`; [`fire(codes)`](client/damp_api/parts.py#L388) |
-| [`Firing`](client/damp_api/parts.py#L407) | срабатывания | `keyholes`, `fired`, `per_keyhole`, `silent` |
-| [`Level`](client/damp_api/parts.py#L446) | проход уровня целиком | `number`, `keyholes`, `codes`, `memory`, `detectors`, `firing`, `details` |
-| [`TrainedLadder`](client/damp_api/parts.py#L473) | обученный цикл и читатель (дашборд) | `levels`, `train_pictures`, `decay`; [`see(картинка)`](client/damp_api/parts.py#L511) → `Sight`; [`maps()`](client/damp_api/parts.py#L575) → `LevelMap` по уровням; [`sticks()`](client/damp_api/parts.py#L646) → `TrainingSticks` |
-| **Итого** | 9 частей; все держат системные объекты внутри и отдают простые значения | |
+| [`Digits`](client/damp_api/parts.py#L77) | цифры прогона | `pictures`, `train`, `test`, `groups`, `labels`, `sticks`; [`picture(i)`](client/damp_api/parts.py#L140) — картинка, цифра и её штрихи |
+| [`Elements`](client/damp_api/parts.py#L159) | элементы уровня: штрихи или детали | `level`, `count`, `code_length`, `distinct_codes`, `ones`, `per_picture` |
+| [`Keyholes`](client/damp_api/parts.py#L202) | окна внимания уровня | `level`, `count`, `radius`, `keyhole_radius` (средний радиус окна, клеток), `picture_seen`, `per_picture`, `elements_per_keyhole` |
+| [`KeyholeCodes`](client/damp_api/parts.py#L255) | коды окон | `count`, `length`, `place_length`, `content_length`, `ones` |
+| [`Memory`](client/damp_api/parts.py#L296) | карта памяти уровня | `points`, `width`, `height`, `same_label`, `merge` (чистота слияния); [`release()`](client/damp_api/parts.py#L341) — освободить видеокарту |
+| [`MapDetectors`](client/damp_api/parts.py#L359) | детекторы над картой | `count`, `layers`, `activation_threshold`; [`fire(codes)`](client/damp_api/parts.py#L390) |
+| [`Firing`](client/damp_api/parts.py#L409) | срабатывания | `keyholes`, `fired`, `per_keyhole`, `silent` |
+| [`Level`](client/damp_api/parts.py#L448) | проход уровня целиком | `number`, `keyholes`, `codes`, `memory`, `detectors`, `firing`, `details` |
+| [`TrainedLadder`](client/damp_api/parts.py#L475) | обученный цикл и читатель (дашборд) | `levels`, `train_pictures`, `decay`; [`see(картинка)`](client/damp_api/parts.py#L513) → `Sight`; [`maps()`](client/damp_api/parts.py#L577) → `LevelMap` по уровням; [`sticks()`](client/damp_api/parts.py#L648) → `TrainingSticks` |
+| [`TrainedBook`](client/damp_api/parts.py#L670) | память книги (дашборд текста) | `book`, `symbols`, `alphabet`, `keyholes`; [`see(текст)`](client/damp_api/parts.py#L746) → `TextSight`; [`maps()`](client/damp_api/parts.py#L713) → `TextLevelMap`; [`text(first, last)`](client/damp_api/parts.py#L709); [`save_maps()`](client/damp_api/parts.py#L776) |
+| **Итого** | 10 частей; все держат системные объекты внутри и отдают простые значения | |
 
 **Что можно узнать у отчёта стенда** (`damp.recognition.bench`, `damp_api/reports.py`): `BenchReport` (весь отчёт: методы, уровни, наборы, путь к JSON, разрыв DAMP − CNN), `BenchMethod` (метод и аугментация), `BenchScore` (точность по наборам и интервал), `BenchRobustness` (устойчивость к сдвигу), `BenchLevel` (мерки уровня DAMP) — все простые значения.
 
@@ -946,6 +950,69 @@ python client/run.py dashboard --count 2000    # больше цифр
 | **Итого** | холст, ответ, по три панели на уровень, след | |
 
 Сервер (`client/dashboard/server.py`) обучает цикл кубиком `damp.cycle.trained()` — тот же цикл, что у прогона, поэтому у цифры MNIST путь тот же, цифра в цифру (`tests/test_trained_ladder.py`). Дашборд читает `config.toml`, а не опору стенда; рисунки посреди штриха считают `DASHBOARD_WORKERS` = 2 рабочих процесса.
+
+[↑ к содержанию](#содержание)
+
+## Дашборд текста
+
+Опыт текстовой модальности (0.14.0, ветка `text-modality-experiment`): скармливаем книгу — набираем текст — память достраивает то, что стоит после курсора, и на картах уровней зажигаются похожие точки. Код позиции — метод автора проекта («Кодирование текста в DAMP», 2026-12-05); в статье его нет (там §2.3.5 и §7.1.4), по статье — широкие детекторы, раскладка, активация и нечёткий поиск.
+
+```powershell
+python client/run.py book                              # книга TEXT_BOOK_PATH, окна TEXT_KEYHOLE_WIDTHS; http://127.0.0.1:8766/
+python client/run.py book --book книга.txt --widths 1 2 4 8 16
+python client/run.py book --maps                       # только картинки карт уровней в data/text/maps/
+python tools/text/complete_bench.py --blocks 2000      # замер достраивания
+```
+
+![Дашборд текста: набранный текст, продолжение и зажжённые точки карт трёх уровней](docs/text-dashboard.png)
+
+*Снимок 0.14.0. Книга — русский текст статьи (`DAML_rus.pdf`, после нормализации 164 891 символ, 247 разных), окна 2, 4, 8 и 16. Набрано «раскладка кодового простран»: память достроила «ства␣». Цвет символа — самый узкий уровень, который достроил его так же; на картах — зажжённые точки, у сильнейших подписан их кусок текста, точное совпадение обведено белым; колесо мыши приближает карту, перетаскивание двигает её, двойной щелчок возвращает всю карту. **Tab** вставляет показанное продолжение на место курсора; повторный Tab достраивает дальше.*
+
+| Шаг | Что происходит | Где в коде | Источник |
+|---|---|---|---|
+| 1. Книга | одна строка символов; нормализация, которая не меняет смысл (`TEXT_NORMALISE`): лишние пробелы и переводы строк, номера и разрывы страниц, слова и предложения, разорванные концом строки, виды кавычек и тире; буквы — строчные; пробел и перевод строки — символы | `system/damp/stimuli/text.py` | метод автора; нормализация — вне статьи |
+| 2. Код позиции | слои окон шириной 1, 2, 4, … с перекрытием 1/3, бит на окно, у символа включаются первые k бит его набора — k слоёв его видят; всё через OR | `system/damp/encoding/text_code.py` | §4.1, §4.2, §4.5, §2.2.1; способ — вне статьи |
+| 3. Окно внимания | сетка окон стоит на окне, которое кончается на позиции: слой шириной w видит последние w символов; одинаковый кусок текста — одинаковый код в любом месте книги | `KeyholeTextCoder` | П.2; сдвиги слоёв — выбор внутри метода |
+| 4. Память | уровень — ширина окна внимания; образцы кодов (частые — первыми, похожие слиты) раскладываются тем же `Layout` | `system/damp/cycle/text_levels.py` | §5, §7.1.7 |
+| 5. Набранный текст | код позиции курсора зажигает точки карты со сходством не ниже λ_a; пока окно не заполнено, сходство — вхождение | `BookMemory.see` | §6.1, §2.2.4, §2.2.2 |
+| 6. Достраивание | места книги с ближайшими кодами голосуют за следующий символ; дальше идут только места, где он и стоял | `system/damp/decode/text_votes.py` | §2.2.5, §8.2 |
+| **Итого** | 6 шагов; детекторы над картами текста (этапы 4–5) не строятся | | |
+
+**Уровни на книге** (замер 2026-12-05; предел карты `TEXT_MAP_POINTS` = 10 000, длина кода 2 048 бит, порог слияния похожих кодов 0.9):
+
+| Окно | Единиц в коде | Разных кодов | Точек на карте | Позиций книги на карте точным кодом | Тот же последний символ у соседей |
+|---|---|---|---|---|---|
+| 2 — буквы | 3.0 | 2 925 | 2 925 (сетка 77²) | 100 % | 0.54 |
+| 4 — слоги | 6.8 | 29 534 | 10 000 (сетка 142²) | 75 % | 0.69 |
+| 8 — слова | 13.5 | 99 699 | 10 000 (сетка 142²) | 35 % | 0.62 |
+| 16 — слова | 24.8 | 146 700 | 10 000 (сетка 142²) | 14 % | 0.42 |
+| **Итого** | 33 тыс. точек на четырёх картах; память книги строится за 50 с (карта на 10 000 точек — 12–13 с), повторно — из [кеша](#кеш) за 10 с; при случайной расстановке у соседей один символ в 0.02–0.06 случаев | | | | |
+
+С пределом 5 000 (замер 2026-12-05): на карте 100 / 66 / 28 / 10 % позиций книги, соседи с одним последним символом — 0.54 / 0.69 / 0.58 / 0.39, карта раскладывается за 9 с, вся память — за 45 с.
+
+Без предела (`TEXT_MAP_POINTS = "none"`, замер 2026-12-05): 2 925 / 24 468 / 67 857 / 104 388 точек (сетки 77², 222², 369², 457²), на карте точным кодом 100 / 85 / 73 / 72 % позиций книги, соседи с одним последним символом — 0.54 / 0.68 / 0.66 / 0.48; построение — 13 мин (окно 8 — 9 мин), из кеша — минута. Точность достраивания от предела не зависит: числа уровней совпадают цифра в цифру.
+
+**Достраивание** (`tools/text/complete_bench.py --blocks 2000`, 2 000 мест; доля мест, где символ на расстоянии +1…+16 от курсора совпал с книгой). «Своё» — память по всей книге, набирается её кусок; «чужое» — память по книге без каждого десятого куска в 2 000 символов, набирается отложенный кусок. Эталон — частотная таблица: самый длинный кусок перед курсором (до 16 символов), встречавшийся в тексте памяти, и самое частое его продолжение.
+
+| Кто достраивает | своё +1 | своё +4 | своё +16 | чужое +1 | чужое +4 | чужое +16 |
+|---|---|---|---|---|---|---|
+| окно 2 | 41.4 % | — | — | 39.2 % | — | — |
+| окно 4 | 68.7 % | 40.8 % | — | 55.0 % | 23.3 % | — |
+| окно 8 | 89.2 % | 76.3 % | — | 56.9 % | 28.1 % | — |
+| окно 16 | 98.0 % | 94.6 % | 90.6 % | 52.2 % | 26.7 % | 8.9 % |
+| главная строка страницы | 97.7 % | 93.8 % | 89.6 % | 58.5 % | 29.8 % | 5.4 % |
+| эталон: частоты | 98.4 % | 94.7 % | 83.1 % | 59.2 % | 30.8 % | 9.2 % |
+| **Итого** | свою книгу память помнит; чужой текст достраивает чуть хуже простой частотной таблицы; отклик четырёх уровней — 45–50 мс на нажатие | | | | | |
+
+Страница (`client/dashboard/static/text.html`, `text.js`) получает данные от сервера `client/dashboard/text_server.py`; сервер ходит к системе только через кубик `damp.cycle.book()`. Прозрачность символа продолжения — доля голосов × сила совпадения уровня × убывание с расстоянием до дальности уровня (окно 2 достраивает на 2 символа, окно 16 — на 16).
+
+**Что известно:**
+
+- по правилу метода «плотность около 25 %» код окна в 2 символа был бы длиной около 10 бит; длина кода окна внимания задана числом (`TEXT_KEYHOLE_CODE_LENGTH` = 2 048), плотность — 0.15…1.2 %;
+- в своих координатах биты окон одинаковы у всех позиций и в код не идут (`TEXT_KEYHOLE_DETECTOR_BITS`), правило алфавита не действует;
+- нормализация не трогает то, что меняло бы смысл или что-то различает: «ёлочки», «ё», минус, надстрочные цифры, буквы формул (их 1 355, из-за них в алфавите 247 знаков, а не около 190);
+- бессмыслица из знакомых букв находит слабо похожие места (сходство 0.6–0.7) и получает бледное продолжение;
+- карты нужны только для показа: достраивание читает все позиции книги, и предел карты на него не влияет; с пределом 10 000 на карту уровня «слова» (окно 16) попадает седьмая часть книги, и точное совпадение с набранным там обычно не загорается.
 
 [↑ к содержанию](#содержание)
 

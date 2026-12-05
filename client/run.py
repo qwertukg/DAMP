@@ -84,6 +84,18 @@ class Commands:
         dashboard.add_argument("--snapshot", type=str, default=None,
                                help="только снимок страницы в файл (пример-пятёрка и след кусочка; нужен playwright)")
 
+        book = commands.add_parser(
+            "book", help="дашборд текста: скармливаем книгу — набираем текст — достраивание и зажжённые точки карт уровней"
+        )
+        book.add_argument("--book", type=str, default=None, help="файл книги: текст UTF-8 или PDF с текстовым слоем; по умолчанию TEXT_BOOK_PATH")
+        book.add_argument("--widths", type=int, nargs="+", default=None, help="ширины окон внимания уровней (степени двойки); по умолчанию TEXT_KEYHOLE_WIDTHS")
+        book.add_argument("--map-points", type=int, default=None, help="предел точек карты уровня; по умолчанию TEXT_MAP_POINTS")
+        book.add_argument("--port", type=int, default=s["TEXT_DASHBOARD_PORT"])
+        book.add_argument("--no-browser", action="store_true", help="не открывать страницу в браузере")
+        book.add_argument("--maps", action="store_true", help="только картинки карт уровней в data/text/maps/")
+        book.add_argument("--snapshot", type=str, default=None, help="только снимок страницы в файл (нужен playwright)")
+        book.add_argument("--text", type=str, default=None, help="набранный текст для снимка; по умолчанию TEXT_DASHBOARD_EXAMPLE")
+
         figures = commands.add_parser("figures", help="все рисунки README в docs/")
         figures.add_argument("--rerun", action="store_true", help="только скриншоты вкладок цикла в Rerun (окна ненадолго откроются)")
         figures.add_argument("--pinwheels", action="store_true", help="только рисунки тестов пинвила и гиперпинвила")
@@ -157,6 +169,28 @@ class Commands:
             return
         print(f"dashboard: уровней {ladder.levels}, обучающих картинок {ladder.train_pictures}; страница — {server.address} (Ctrl+C — стоп)",
               flush=True)
+        if not args.no_browser:
+            webbrowser.open(server.address)
+        server.serve()
+
+    def _book(self, args: argparse.Namespace) -> None:
+        import webbrowser
+
+        from dashboard.text_server import BookServer
+
+        widths = None if args.widths is None else tuple(args.widths)
+        server = BookServer(self.damp, book=args.book, widths=widths, map_points=args.map_points, port=args.port)
+        print("book: строю память книги (карты уровней — из кеша, если такая книга уже раскладывалась)…", flush=True)
+        book = server.prepare()
+        print(f"book: {book.book} — символов {book.symbols}, разных {len(book.alphabet)}, окна уровней {list(book.keyholes)}", flush=True)
+        if args.maps:
+            for path in book.save_maps():
+                print(f"book: карта — {path}")
+            return
+        if args.snapshot:
+            print(f"book: снимок страницы — {server.snapshot(args.snapshot, text=args.text)}")
+            return
+        print(f"book: страница — {server.address} (Ctrl+C — стоп)", flush=True)
         if not args.no_browser:
             webbrowser.open(server.address)
         server.serve()
