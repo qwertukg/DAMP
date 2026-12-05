@@ -155,10 +155,12 @@ class BookMemory:
     def build(cls, path: str | Path | None = None, *, widths: Sequence[int] | None = None,
               map_points: int | None = None) -> "BookMemory":
         """Память книги path (None — TEXT_BOOK_PATH) с уровнями widths (None — TEXT_KEYHOLE_WIDTHS); map_points —
-        предел точек карты уровня (None — TEXT_MAP_POINTS)."""
+        предел точек карты уровня (None — TEXT_MAP_POINTS; у настройки "none" — без предела)."""
         started = time.perf_counter()
         line = BookReader.load(path)
-        limit = int(settings.TEXT_MAP_POINTS if map_points is None else map_points)
+        value = settings.TEXT_MAP_POINTS if map_points is None else map_points
+        # Без предела — заведомо больше числа кодов, как у карт уровней зрения (CycleStep.map_limit).
+        limit = int(settings.LADDER_DICTIONARY_MAX) if value is None else int(value)
         chosen = cls.widths() if widths is None else tuple(sorted({int(width) for width in widths}))
         mapper = MemoryMap()
         levels = [cls._level(line, width, limit, mapper) for width in chosen]

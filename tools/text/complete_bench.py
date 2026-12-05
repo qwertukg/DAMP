@@ -120,6 +120,8 @@ if __name__ == "__main__":
     parser.add_argument("--blocks", type=int, default=0, help="отложить каждый кусок такой длины с шагом 1 / held (0 — отложить конец книги)")
     parser.add_argument("--band", type=float, default=None, help="TEXT_VOTE_BAND на время замера")
     parser.add_argument("--skip-own", action="store_true", help="без замера «своё»")
+    parser.add_argument("--map-points", type=int, default=2000,
+                        help="предел точек карт у памяти «чужого»: достраивание читает все позиции книги, карты ему не нужны")
     ARGS = parser.parse_args()
 
     damp = Damp(log_file=False, changes={} if ARGS.band is None else {"TEXT_VOTE_BAND": ARGS.band})
@@ -148,7 +150,7 @@ if __name__ == "__main__":
         path = Path(folder) / "kept.txt"
         path.write_text(kept, encoding="utf-8", newline="")
         started = time.perf_counter()
-        part = damp.cycle.book(path)
+        part = damp.cycle.book(path, map_points=ARGS.map_points)
         print(f"\nпамять по оставленной части построена за {time.perf_counter() - started:.0f} с: точек на картах "
               f"{[level.points for level in part.maps()]}", flush=True)
         held = []

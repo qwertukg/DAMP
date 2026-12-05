@@ -1,15 +1,18 @@
 """Этап 1: текст как стимул — одна строка символов (вне статьи; метод автора проекта, 2026-12-05).
 
 Автор: «Текст представляют как одну строку символов… Затем её проходят слева направо и строят отдельный битовый код
-для каждой позиции»; «все символы учитываем, переносы текста например тоже символ». Здесь — только подготовка строки:
-чтение книги (текст UTF-8 либо PDF с текстовым слоем) и разбор на символы. Код позиции строит damp.encoding.text_code.
+для каждой позиции». Здесь — только подготовка строки: чтение книги (текст UTF-8 либо PDF с текстовым слоем),
+нормализация, которая не меняет смысл (TextSymbols.clean, TEXT_NORMALISE), и разбор на символы. Код позиции строит
+damp.encoding.text_code.
 
-В статье текст кодируется иначе (§2.3.5 — символ × место в слове, §7.1.4 — разбиения слов на фрагменты); способ автора
-в неё не входит, поэтому события журнала идут с пометкой «вне статьи».
+В статье текст кодируется иначе (§2.3.5 — символ × место в слове, §7.1.4 — разбиения слов на фрагменты), а предобработка
+грубее (§7.1.3: текст режется на слова по небуквенным знакам, знаки выбрасываются); способ автора в неё не входит,
+поэтому события журнала идут с пометкой «вне статьи».
 """
 from __future__ import annotations
 
 import os
+import re
 import shutil
 import subprocess
 import unicodedata
@@ -25,22 +28,90 @@ from damp.logging import LOGGER
 
 
 class TextSymbols:
-    """Разбор текста на символы.
+    """Нормализация текста и разбор на символы.
 
     Символ — один знак Юникода после нормализации NFC; знаки, которые ставятся над предыдущим (чёрточка, тильда), идут
-    вместе с ним одним символом — как графема в демонстрации автора.
+    вместе с ним одним символом — как графема в демонстрации автора. Пробел и перевод строки — символы.
+
+    Нормализация (автор 2026-12-05: «нам можно делать любую нормализацию, которая не меняет смысл», «делай всё что смысл
+    не меняет») убирает то, что относится к вёрстке и начертанию, а не к содержанию. Шаги — TEXT_NORMALISE, по порядку:
+
+        invisible    — невидимые знаки (нулевой ширины, мягкий перенос, управляющие) убираются; табуляция и пробелы
+                       Юникода (неразрывный, тонкий) — обычный пробел;
+        pages        — номер страницы (строка из одного числа прямо перед разрывом страницы) убирается, разрыв страницы
+                       — перевод строки;
+        spaces       — пробелы подряд — один; пробелы у перевода строки убираются;
+        line_breaks  — переводы строк подряд — один;
+        hyphenation  — слово, разорванное переносом в конце строки, склеивается («огра-⏎ниченный»);
+        wrapped      — перевод строки посреди предложения (буква, перевод строки, строчная буква) — пробел;
+        quotes       — кавычки-близнецы (“ ” „ ‘ ’) — прямые кавычки;
+        dashes       — короткое тире и его виды — длинное тире; виды дефиса — дефис.
+
+    Что меняло бы смысл, не делается: «ёлочки», «ё», минус, надстрочные цифры и буквы формул остаются как есть.
     """
 
-    @classmethod
-    def clean(cls, text: str, *, lowercase: bool | None = None) -> str:
-        """Строка символов как есть: каждый знак текста — символ, в том числе пробелы, переводы строк и разрывы страниц
-        (автор 2026-12-05: «все символы учитываем, переносы текста например тоже символ»). Меняется только запись одного и
-        того же знака: нормализация NFC, перевод строки любого вида (CR LF, CR) — один символ перевода строки.
+    STEPS = ("invisible", "pages", "spaces", "line_breaks", "hyphenation", "wrapped", "quotes", "dashes")
+    _INVISIBLE = re.compile("[­​-‏⁠-⁤﻿]")
+    _PAGE_NUMBER = re.compile(r"(?:(?<=\n)|^)[ \t]*\d{1,4}[ \t]*\n(?=\n*\f)")
+    _SPACES = re.compile(" {2,}")
+    _SPACES_AT_BREAK = re.compile(" *\n *")
+    _BREAKS = re.compile("\n{2,}")
+    # Буква, [дефис,] перевод строки, строчная буква: буква — любой буквенный знак, строчная — проверяется отдельно.
+    _HYPHENATED = re.compile(r"(?<=[^\W\d_])-\n(?=([^\W\d_]))")
+    _WRAPPED = re.compile(r"(?<=[^\W\d_])\n(?=([^\W\d_]))")
+    _QUOTES = {ord(char): '"' for char in "“”„‟"} | {ord(char): "'" for char in "‘’‚‛"}
+    _DASHES = {ord(char): "—" for char in "‒–―"} | {ord(char): "-" for char in "‐‑"}
 
-        lowercase — привести буквы к строчным (None — TEXT_LOWERCASE; автор 2026-12-05: «приводить к одному»).
+    @classmethod
+    def steps(cls) -> tuple[str, ...]:
+        """Шаги нормализации из настроек (TEXT_NORMALISE); неизвестное имя — ошибка."""
+        value = settings.TEXT_NORMALISE
+        chosen = tuple(str(step) for step in (value if isinstance(value, (list, tuple)) else (value,) if value else ()))
+        unknown = [step for step in chosen if step not in cls.STEPS]
+        if unknown:
+            raise ValueError(f"TEXT_NORMALISE: нет шагов {unknown}; есть {list(cls.STEPS)}")
+        return chosen
+
+    @staticmethod
+    def _lower_ahead(match: "re.Match", replacement: str) -> str:
+        """Замена перевода строки, только если за ним обычная строчная буква (не заглавная и не буква формулы)."""
+        ahead = match.group(1)
+        return replacement if ahead.islower() and ord(ahead) < 0x10000 else match.group(0)
+
+    @classmethod
+    def clean(cls, text: str, *, lowercase: bool | None = None, steps: Sequence[str] | None = None) -> str:
+        """Строка символов: запись знаков приведена к одной (NFC, один вид перевода строки), вёрстка убрана шагами
+        нормализации, буквы — строчные.
+
+        lowercase — привести буквы к строчным (None — TEXT_LOWERCASE; автор 2026-12-05: «приводить к одному»);
+        steps — шаги нормализации (None — TEXT_NORMALISE; пустой набор — каждый знак текста остаётся символом как есть).
+        Так же чистится набранный текст: пробел или перевод строки в самом его конце — набранный символ и остаётся.
         """
         lower = bool(settings.TEXT_LOWERCASE) if lowercase is None else bool(lowercase)
+        chosen = cls.steps() if steps is None else tuple(steps)
         text = unicodedata.normalize("NFC", str(text)).replace("\r\n", "\n").replace("\r", "\n")
+        if "invisible" in chosen:
+            text = cls._INVISIBLE.sub("", text)
+            text = "".join(
+                " " if char == "\t" or unicodedata.category(char) == "Zs"
+                else "" if unicodedata.category(char) == "Cc" and char not in "\n\f"
+                else char
+                for char in text
+            )
+        if "pages" in chosen:
+            text = cls._PAGE_NUMBER.sub("", text).replace("\f", "\n")
+        if "spaces" in chosen:
+            text = cls._SPACES_AT_BREAK.sub("\n", cls._SPACES.sub(" ", text))
+        if "line_breaks" in chosen:
+            text = cls._BREAKS.sub("\n", text)
+        if "hyphenation" in chosen:
+            text = cls._HYPHENATED.sub(lambda match: cls._lower_ahead(match, ""), text)
+        if "wrapped" in chosen:
+            text = cls._WRAPPED.sub(lambda match: cls._lower_ahead(match, " "), text)
+        if "quotes" in chosen:
+            text = text.translate(cls._QUOTES)
+        if "dashes" in chosen:
+            text = text.translate(cls._DASHES)
         return text.lower() if lower else text
 
     @staticmethod
@@ -57,7 +128,7 @@ class TextSymbols:
 
 @dataclass(frozen=True)
 class TextLine:
-    """Текст одной строкой символов (перевод строки — тоже символ): алфавит и номер символа алфавита у каждой позиции.
+    """Текст одной строкой символов (пробел и перевод строки — тоже символы): алфавит и номер символа алфавита у каждой позиции.
 
     Алфавит — все разные символы строки, от частых к редким (при равной частоте — по порядку знаков Юникода).
     """
@@ -153,8 +224,9 @@ class BookReader:
                 "lowercase": bool(settings.TEXT_LOWERCASE),
                 "frequent": "".join(line.alphabet[:40]),
                 "rare_symbols": int(np.count_nonzero(counts < 5)),
-                "note": "книга одной строкой символов (метод автора проекта): каждый знак — символ, в том числе пробел, "
-                "перевод строки и разрыв страницы; NFC; алфавит — от частых символов к редким",
+                "normalise": list(TextSymbols.steps()),
+                "note": "книга одной строкой символов (метод автора проекта): NFC, вёрстка убрана шагами normalise "
+                "(смысл они не меняют), буквы — строчные; пробел и перевод строки — символы; алфавит — от частых к редким",
             },
         )
         return line

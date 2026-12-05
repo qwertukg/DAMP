@@ -6,11 +6,13 @@ from __future__ import annotations
 
 import os
 import unittest
+from unittest import mock
 
 import numpy as np
 
 os.environ.setdefault("RERUN", "off")
 
+from damp import settings  # noqa: E402
 from damp.encoding.text_code import KeyholeTextCoder, SymbolBits, TextCoder, TextDetectorGrid, text_hash  # noqa: E402
 from damp.stimuli.text import BookReader, TextLine, TextSymbols  # noqa: E402
 
@@ -143,12 +145,37 @@ class KeyholeTest(unittest.TestCase):
 
 
 class SymbolsTest(unittest.TestCase):
-    def test_every_character_is_a_symbol(self) -> None:
-        """Все знаки — символы: пробелы, переводы строк и разрывы страниц остаются; буквы — к строчным."""
-        text = TextSymbols.clean("Первая  строка-\r\nВторая\rТретья\fКонец\n", lowercase=True)
+    def test_without_steps_every_character_is_a_symbol(self) -> None:
+        """Без шагов нормализации все знаки — символы: пробелы, переводы строк и разрывы страниц остаются; буквы — к
+        строчным, перевод строки любого вида — один символ."""
+        text = TextSymbols.clean("Первая  строка-\r\nВторая\rТретья\fКонец\n", lowercase=True, steps=())
         self.assertEqual(text, "первая  строка-\nвторая\nтретья\fконец\n")
-        self.assertEqual(TextSymbols.clean("Аб", lowercase=False), "Аб")
+        self.assertEqual(TextSymbols.clean("Аб", lowercase=False, steps=()), "Аб")
         self.assertEqual(TextSymbols.split("аx̄б"), ["а", "x̄", "б"])  # чёрточка над знаком — вместе со знаком
+
+    def test_normalisation_keeps_the_meaning(self) -> None:
+        """Шаги нормализации убирают вёрстку и начертание (TEXT_NORMALISE): каждый шаг — на своём примере."""
+        def clean(text: str, *steps: str) -> str:
+            return TextSymbols.clean(text, lowercase=False, steps=steps)
+
+        self.assertEqual(clean("а­​б\tв г\x07д", "invisible"), "аб в гд")
+        self.assertEqual(clean("конец страницы.\n\n12\n\n\fНачало новой\n7\nстроки", "pages"), "конец страницы.\n\n\n\nНачало новой\n7\nстроки")
+        self.assertEqual(clean("а   б  \n  в ", "spaces"), "а б\nв ")  # пробел в самом конце — набранный символ
+        self.assertEqual(clean("а\n\n\nб\n", "line_breaks"), "а\nб\n")
+        self.assertEqual(clean("огра-\nниченный Санкт-\nПетербург 5-\nй", "hyphenation"), "ограниченный Санкт-\nПетербург 5-\nй")
+        self.assertEqual(clean("слово\nдругое. Точка.\nНовое\nпредложение\n𝑖", "wrapped"), "слово другое. Точка.\nНовое предложение\n𝑖")
+        self.assertEqual(clean("“а” ‘б’ «в»", "quotes"), "\"а\" 'б' «в»")  # «ёлочки» остаются
+        self.assertEqual(clean("0–9 а‑б − —", "dashes"), "0—9 а-б − —")  # минус остаётся минусом
+        with self.assertRaises(ValueError):
+            with mock.patch.object(settings, "TEXT_NORMALISE", ("spaces", "нет такого")):
+                TextSymbols.steps()
+
+    def test_all_steps_together(self) -> None:
+        """Все шаги вместе, как в настройках: номер страницы и разрыв убраны, слово через страницу склеено."""
+        raw = "Требования диф-\n\n3\n\n\fференцируемости  на все\nфункции.\r\n\r\nНовый абзац – “так”.\n"
+        self.assertEqual(TextSymbols.clean(raw, steps=TextSymbols.STEPS),
+                         "требования дифференцируемости на все функции.\nновый абзац — \"так\".\n")
+        self.assertEqual(TextSymbols.steps(), TextSymbols.STEPS)  # в настройках включены все шаги
 
     def test_line_alphabet_by_frequency(self) -> None:
         line = TextLine.of(list("абаав"))
