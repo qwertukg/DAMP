@@ -258,8 +258,65 @@ def snap(xy: "np.ndarray", height: int, width: int) -> "np.ndarray":
     return cells
 
 
-def smooth_cells(bits: "np.ndarray", height: int, width: int, *, perplexity: float, seed: int, use_gpu: bool) -> "np.ndarray":
-    """Стартовые клетки точек карты height × width по их кодам bits (N × длина, 0 / 1): сродства → плоскость → сетка."""
+def snap_nearest(xy: "np.ndarray", height: int, width: int) -> "np.ndarray":
+    """Точки плоскости → клетки сетки height × width, по одной точке в клетке, с сохранением промежутков между сгустками
+    (LADDER_LAYOUT_SMOOTH_START_SNAP = "nearest"; вне статьи). Плоскость растягивается на сетку по каждой оси, и точка
+    берёт ближайшую свободную клетку к своему месту. Первыми расставляются точки из разреженных мест (расстояние до
+    8-го соседа больше): им важнее своё место, а плотные сгустки расползаются в свободные клетки вокруг себя. В отличие
+    от snap пустые клетки не разносятся по карте равномерно: сгусток остаётся сгустком, пустота между сгустками —
+    пустотой. Замер 2026-12-04 (300 цифр, сразу после расстановки, доля «той же цифры» у соседних клеток из разных
+    картинок): уровни 5 / 6 / 7 — 0.882 / 0.902 / 0.945 против 0.781 / 0.811 / 0.860 у snap."""
+    from scipy.spatial import cKDTree
+
+    xy = np.asarray(xy, dtype=np.float64).reshape(-1, 2)
+    height, width, count = int(height), int(width), int(xy.shape[0])
+    if count > height * width:
+        raise ValueError("точек больше, чем клеток карты")
+    cells = np.zeros((count, 2), dtype=np.int64)
+    if count == 0:
+        return cells
+    low, high = xy.min(axis=0), xy.max(axis=0)
+    place = (xy - low) / np.maximum(high - low, 1e-12) * (np.asarray([height, width]) - 2.0) + 0.5  # место точки на сетке
+    distance, _ = cKDTree(place).query(place, k=min(9, count))
+    sparse = np.asarray(distance, dtype=np.float64).reshape(count, -1)[:, -1]  # расстояние до 8-го соседа: больше — разреженнее
+    free = np.ones((height, width), dtype=bool)
+    for index in np.argsort(-sparse, kind="stable"):
+        y, x = place[index, 0], place[index, 1]
+        row, column = min(max(int(round(y)), 0), height - 1), min(max(int(round(x)), 0), width - 1)
+        if free[row, column]:
+            free[row, column] = False
+            cells[index] = (row, column)
+            continue
+        radius = 1
+        while True:  # окно вокруг места растёт, пока в нём не найдётся свободная клетка не дальше его радиуса
+            top, bottom = max(0, row - radius), min(height, row + radius + 1)
+            left, right = max(0, column - radius), min(width, column + radius + 1)
+            window = free[top:bottom, left:right]
+            if window.any():
+                rows, columns = np.nonzero(window)
+                far = (rows + top - y) ** 2 + (columns + left - x) ** 2
+                best = int(np.argmin(far))
+                # Клетка в углу окна может быть дальше клетки сразу за его стороной: берём её, только если она не дальше
+                # радиуса окна (либо окно уже накрыло всю карту).
+                if far[best] <= radius * radius or (top == 0 and bottom == height and left == 0 and right == width):
+                    taken = (int(rows[best] + top), int(columns[best] + left))
+                    free[taken] = False
+                    cells[index] = taken
+                    break
+            radius += 1
+    return cells
+
+
+SNAPS = ("bisect", "nearest")  # расстановки точек плоскости по клеткам: snap (деление пополам) и snap_nearest
+
+
+def smooth_cells(bits: "np.ndarray", height: int, width: int, *, perplexity: float, seed: int, use_gpu: bool,
+                 placement: str = "bisect") -> "np.ndarray":
+    """Стартовые клетки точек карты height × width по их кодам bits (N × длина, 0 / 1): сродства → плоскость → сетка.
+    placement — расстановка точек плоскости по клеткам: "bisect" — snap (пустые клетки равномерно), "nearest" —
+    snap_nearest (промежутки между сгустками сохраняются)."""
+    if placement not in SNAPS:
+        raise ValueError(f"расстановка по клеткам: {placement!r} — ждём одно из {SNAPS}")
     count = int(np.asarray(bits).shape[0])
     if count > height * width:
         raise ValueError("точек больше, чем клеток карты")
@@ -268,4 +325,4 @@ def smooth_cells(bits: "np.ndarray", height: int, width: int, *, perplexity: flo
         xy = embed_blocked(sparse_affinities(bits, width_of_near, use_gpu=use_gpu), count, seed, use_gpu=use_gpu)
     else:
         xy = embed(affinities(bits, width_of_near), seed, use_gpu=use_gpu)
-    return snap(xy, height, width)
+    return snap(xy, height, width) if placement == "bisect" else snap_nearest(xy, height, width)

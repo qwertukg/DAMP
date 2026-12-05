@@ -81,7 +81,12 @@ class PlaneFieldBuilder:
         place_scale: float = 0.0,
         shear_frames: int = 1,
         shear_delta: float = 0.0,
+        fixed_radius: float | None = None,
     ) -> None:
+        # Радиус окна задан извне (замысел автора 2026-12-03: размер окон уровня — круг кодера кругов, рост вдвое за
+        # уровень): окна ставятся как прежде (на элементе, по кластеру, §6.4), только радиус каждого — fixed_radius.
+        # None — радиус по кластеру (как было).
+        self._fixed_radius = None if fixed_radius is None else float(fixed_radius)
         # Допуск места вдоль наклона (план v8.4, §7.1.4 — несколько разбиений сразу, П.5): > 1 — место элемента ещё в
         # кадрах наклона s ± k·shear_delta (k = 1…(frames−1)/2); элемент окна вносит место и содержание во все круги своих
         # мест (OR). Допуск только по помеховой оси наклона, x и y остаются точными. 1 — как было.
@@ -399,6 +404,8 @@ class PlaneFieldBuilder:
                 if spread > 0.0:
                     digit_scale = self._place_scale * spread
             for centre_y, centre_x, radius, inside in self.picture_fields(own, table[index[first:last]]):
+                if self._fixed_radius is not None:
+                    radius = self._fixed_radius
                 reach = np.hypot(own[:, 0] - centre_y, own[:, 1] - centre_x)
                 rows = np.flatnonzero(reach <= radius + self.ROUNDING)
                 owner.append(np.full(rows.size, len(radii), dtype=np.int64))

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 
 import numpy as np
@@ -122,9 +123,45 @@ class MemoryMap:
         """Номер уровня по имени карты («level3» → 3); у других карт (первичная, перекладки стенда) — 0."""
         return int(name[5:]) if name.startswith("level") and name[5:].isdigit() else 0
 
+    _SMOOTH_START_MAP = re.compile(r"level(\d+)(\+?)")  # запись списка карт гладкого старта: "level3" либо "level4+"
+
     @staticmethod
-    def level_settings(level: int) -> dict[str, object]:
-        """Настройки раскладки, действующие с уровня, — их действующее значение на уровне level (вне статьи).
+    def smooth_start_maps() -> tuple[frozenset[int], int | None, bool]:
+        """Разбор LADDER_LAYOUT_SMOOTH_START_MAPS — списка карт, которые раскладываются с гладкого старта (вне статьи):
+        "levelN" — карта уровня N, "levelN+" — карты уровня N и всех выше, "classes" — карта верхних деталей. Возвращает
+        (уровни, названные по одному; наименьший уровень записей «и выше» либо None; названа ли карта верхних деталей)."""
+        exact: set[int] = set()
+        lowest: int | None = None
+        top = False
+        for item in settings.LADDER_LAYOUT_SMOOTH_START_MAPS:
+            text = str(item)
+            found = MemoryMap._SMOOTH_START_MAP.fullmatch(text)
+            if text == "classes":
+                top = True
+            elif found is None:
+                raise ValueError(f'LADDER_LAYOUT_SMOOTH_START_MAPS: {text!r} — ждём "levelN", "levelN+" или "classes"')
+            elif found.group(2):
+                lowest = int(found.group(1)) if lowest is None else min(lowest, int(found.group(1)))
+            else:
+                exact.add(int(found.group(1)))
+        return frozenset(exact), lowest, top
+
+    @staticmethod
+    def smooth_start_on(level: int, name: str | None = None) -> bool:
+        """Раскладывается ли с гладкого старта карта name уровня level (LADDER_LAYOUT_SMOOTH_START_MAPS). Номер уровня у
+        карты уровня выше нуля — её level; уровень 0 — только карта "level0" (у прочих карт без номера — первичной,
+        перекладок стенда — level тоже 0, записи уровней на них не действуют); карта верхних деталей — "classes"."""
+        exact, lowest, top = MemoryMap.smooth_start_maps()
+        if name is not None and str(name) == "classes":
+            return top
+        number = int(level) if int(level) > 0 else (0 if name is not None and str(name) == "level0" else None)
+        return number is not None and (number in exact or (lowest is not None and number >= lowest))
+
+    @staticmethod
+    def level_settings(level: int, name: str | None = None) -> dict[str, object]:
+        """Настройки раскладки, действующие с уровня, — их действующее значение на уровне level (вне статьи). name — имя
+        карты: гладкий старт задаётся списком карт LADDER_LAYOUT_SMOOTH_START_MAPS (smooth_start_on; автор 2026-12-04:
+        «один общий механизм и управлять им из конфига»), радиус, перплексия и расстановка у всех карт списка общие.
 
         Р5 «лучшая из K»: LADDER_LAYOUT_BEST_OF раскладок с уровня LADDER_LAYOUT_BEST_OF_FROM (1 — одна раскладка);
         v4.15 «лучший ответ»: LADDER_LAYOUT_RESCUE_PASSES проходов с уровня LADDER_LAYOUT_RESCUE_FROM (0 — выключен; доля
@@ -134,14 +171,15 @@ class MemoryMap:
         passes = int(settings.LADDER_LAYOUT_RESCUE_PASSES)
         rescue = passes > 0 and int(level) >= int(settings.LADDER_LAYOUT_RESCUE_FROM)
         coarse = int(settings.LADDER_LAYOUT_COARSE_NEIGHBOURS) if 0 < int(settings.LADDER_LAYOUT_COARSE_FIRST_FROM) <= int(level) else 0
-        smooth = 0 < int(settings.LADDER_LAYOUT_SMOOTH_START_FROM) <= int(level)
+        smooth = MemoryMap.smooth_start_on(level, name)
         again = int(settings.LADDER_LAYOUT_RELAYOUT_PASSES)
         relayout = again > 0 and 0 < int(settings.LADDER_LAYOUT_RELAYOUT_FROM) <= int(level)
         return {
-            "LADDER_LAYOUT_SMOOTH_START_FROM": None,
+            "LADDER_LAYOUT_SMOOTH_START_MAPS": None,
             "LADDER_LAYOUT_SMOOTH_START": bool(smooth),
             "LADDER_LAYOUT_SMOOTH_START_RADIUS": float(settings.LADDER_LAYOUT_SMOOTH_START_RADIUS) if smooth else None,
             "LADDER_LAYOUT_SMOOTH_START_PERPLEXITY": float(settings.LADDER_LAYOUT_SMOOTH_START_PERPLEXITY) if smooth else None,
+            "LADDER_LAYOUT_SMOOTH_START_SNAP": str(settings.LADDER_LAYOUT_SMOOTH_START_SNAP) if smooth else None,
             "LADDER_LAYOUT_COARSE_FIRST_FROM": None,
             "LADDER_LAYOUT_COARSE_NEIGHBOURS": coarse,
             "LADDER_LAYOUT_COARSE_RADIUS": float(settings.LADDER_LAYOUT_COARSE_RADIUS) if coarse > 0 else None,
@@ -220,12 +258,14 @@ class MemoryMap:
 
     def _smooth_start(self, table: LayoutCodeTable, params, schedule: LayoutLambdaSchedule, bits: "np.ndarray",  # noqa: ANN001
                       labels: "np.ndarray", name: str, level: int) -> Layout:
-        """Раскладка карты; с уровня LADDER_LAYOUT_SMOOTH_START_FROM (0 — нет) — с гладкого старта (план v19.15, вне
+        """Раскладка карты; карты из списка LADDER_LAYOUT_SMOOTH_START_MAPS ([] — нет) — с гладкого старта (план v19.15, вне
         статьи; system/damp/layout/smooth_start.py): точки ставятся не в случайные клетки, а по сходству кодов (без меток),
         затем обычная дальняя фаза с радиуса LADDER_LAYOUT_SMOOTH_START_RADIUS · ширина карты и ближняя фаза. Малый радиус
-        наводит местный порядок и не рвёт собранные классы (радиус 0.2 уже теряет треть выигрыша). Выключено — как раньше
+        наводит местный порядок и не рвёт собранные классы (радиус 0.2 уже теряет треть выигрыша). Расстановка точек плоскости
+        по клеткам — LADDER_LAYOUT_SMOOTH_START_SNAP: "bisect" — прежняя (пустые клетки равномерно), "nearest" — с сохранением
+        промежутков между сгустками (smooth_start.snap_nearest). Выключено — как раньше
         (в том числе две фазы со сменой кода, _coarse_first). Действующие на уровне значения — level_settings."""
-        plan = self.level_settings(level)
+        plan = self.level_settings(level, name)
         if not plan["LADDER_LAYOUT_SMOOTH_START"]:
             return self._coarse_first(table, params, schedule, bits, labels, name, level)
         from damp.layout.smooth_start import LARGE_LIMIT, LIMIT, smooth_cells
@@ -238,7 +278,8 @@ class MemoryMap:
         layout = _new_layout(table, params, self.colorizer, lambda_threshold=schedule.start)
         cells = smooth_cells(np.asarray(table.bits(), dtype=np.uint8), int(layout.height), int(layout.width),
                              perplexity=float(plan["LADDER_LAYOUT_SMOOTH_START_PERPLEXITY"]),
-                             seed=int(settings.LAYOUT_RANDOM_SEED), use_gpu=bool(settings.LAYOUT_USE_GPU))
+                             seed=int(settings.LAYOUT_RANDOM_SEED), use_gpu=bool(settings.LAYOUT_USE_GPU),
+                             placement=str(plan["LADDER_LAYOUT_SMOOTH_START_SNAP"]))
         layout.place_cells(cells, log=False)
         radius = max(int(settings.LAYOUT_ADAPTIVE_RADIUS_MIN),
                      int(round(layout.width * float(plan["LADDER_LAYOUT_SMOOTH_START_RADIUS"]))))
@@ -249,6 +290,7 @@ class MemoryMap:
                      data={"name": name, "points": int(cells.shape[0]), "radius": radius, "long_steps": steps,
                            "path": "blocked" if int(cells.shape[0]) > LIMIT else "dense",
                            "perplexity": float(plan["LADDER_LAYOUT_SMOOTH_START_PERPLEXITY"]),
+                           "snap": str(plan["LADDER_LAYOUT_SMOOTH_START_SNAP"]),
                            "note": "гладкий старт раскладки (план v19.15, вне статьи): точки расставлены по сходству кодов без "
                                    "меток, затем дальняя фаза с малого радиуса и ближняя фаза"})
         return layout
@@ -430,7 +472,7 @@ class MemoryMap:
 
         found = CACHE.run("layout.memory", {"codes": dictionary.packed, "code_length": dictionary.code_length, "labels": labels},
                           compute, modules=self.MODULES, ignore=self.IGNORED_MODULES,
-                          level_settings=self.level_settings(self.level(name)))
+                          level_settings=self.level_settings(self.level(name), name))
         layout = computed.get("layout")
         if layout is None:
             layout = self.restore(bits, labels, found["cells"], int(found["width"]), float(found["lambda"]), found["pair_radius"])
