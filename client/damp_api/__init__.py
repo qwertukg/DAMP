@@ -89,6 +89,7 @@ from .reports import (
     Stage,
     Stimulus,
     TextContinuation,
+    TextLevelCloseness,
     TextLevelMap,
     TextLevelSight,
     TextSight,
@@ -131,6 +132,7 @@ __all__ = [
     "TextSight",
     "TextLevelSight",
     "TextContinuation",
+    "TextLevelCloseness",
     "Prediction",
     "Evaluation",
     # честное сравнение

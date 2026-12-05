@@ -35,7 +35,7 @@ import numpy as np
 
 from ._system import system
 from .reports import (LevelMap, LevelVotes, Picture, PrimaryMap, PrimarySight, Sight, SightLevel, Stimulus, TextContinuation,
-                      TextLevelMap, TextLevelSight, TextSight, TrainingSticks)
+                      TextLevelCloseness, TextLevelMap, TextLevelSight, TextSight, TrainingSticks)
 
 
 class Session:
@@ -740,11 +740,27 @@ class TrainedBook(_Part):
                 distinct=int(level.distinct),
                 covered=float(level.covered()),
                 same_symbol=float(level.memory.quality.get("same_label", 0.0)),
+                **self._detectors(level),
             ))
         return tuple(found)
 
+    @staticmethod
+    def _detectors(level) -> dict[str, object]:  # noqa: ANN001
+        """Детекторы над картой уровня (§6.4) простыми значениями: центры, радиусы, слои и пороги слоёв."""
+        if level.detectors is None:
+            return {}
+        found = level.detectors.detectors
+        return {
+            "detector_y": np.asarray([detector.center[0] for detector in found], dtype=np.float32),
+            "detector_x": np.asarray([detector.center[1] for detector in found], dtype=np.float32),
+            "detector_radius": np.asarray([detector.radius for detector in found], dtype=np.float32),
+            "detector_layer": np.asarray(level.detectors.layer_index, dtype=np.int32),
+            "detector_thresholds": tuple(float(value) for value in level.detectors.layer_thresholds),
+        }
+
     def see(self, text: str, *, log: bool = False) -> TextSight:
-        """Набранный текст через память книги: зажжённые точки карт и продолжения по уровням (§6.1, §2.2.5, §8.2).
+        """Набранный текст через память книги: зажжённые точки карт, сработавшие детекторы и продолжения по уровням
+        (§6.1, §6.5, §2.2.5, §8.2).
 
         Args:
             text: набранный текст; буквы приводятся к строчным, пробел и перевод строки — набранные символы.
@@ -767,10 +783,35 @@ class TrainedBook(_Part):
                     lit_value=np.asarray(level.lit_value, dtype=np.float32),
                     continuations=tuple(TextContinuation(symbols=tuple(branch.symbols), strength=tuple(branch.strength))
                                         for branch in level.branches),
+                    fired_detector=np.asarray(level.fired_detector, dtype=np.int32),
+                    fired_level=np.asarray(level.fired_level, dtype=np.float32),
                 )
                 for level in found.levels
             ),
             seconds=float(found.seconds),
+        )
+
+    def compare(self, first: str, second: str) -> tuple[TextLevelCloseness, ...]:
+        """Близость двух текстов по уровням: сходство кодов окон внимания, которые кончаются в конце текстов (§2.2.4).
+
+        Уровень с окном W сравнивает последние W символов каждого текста — так же память смотрит на набранный текст.
+
+        Args:
+            first: первый текст; буквы приводятся к строчным, пробел и перевод строки — символы.
+            second: второй текст.
+
+        Returns:
+            `TextLevelCloseness` каждого уровня — от узкого окна к широкому.
+
+        Example:
+            >>> [round(level.similarity, 2) for level in book.compare("проверка", "прверка")]
+        """
+        with self._session.active():
+            found = self._memory.closeness(str(first), str(second))
+        return tuple(
+            TextLevelCloseness(keyhole=int(level.width), first_ones=int(level.first_ones), second_ones=int(level.second_ones),
+                               shared=int(level.shared), similarity=float(level.similarity))
+            for level in found
         )
 
     def save_maps(self, folder: str = "data/text/maps") -> tuple[str, ...]:

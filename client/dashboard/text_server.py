@@ -9,8 +9,9 @@
 |---|---|
 | `GET /` | страница `static/text.html` |
 | `GET /static/<файл>` | её код (только файлы папки `static/`) |
-| `GET /api/model` | один раз: книга и карты уровней — ячейки точек, кусок текста каждой точки, цвет уровня |
-| `POST /api/see` | набранный текст → по уровням: зажжённые точки карты с активацией (§6.1), сила совпадения и продолжения с силой каждого символа (§2.2.5, §8.2) |
+| `GET /api/model` | один раз: книга и карты уровней — ячейки точек, кусок текста каждой точки, цвет уровня, детекторы над картой (центры, радиусы, слои) |
+| `POST /api/see` | набранный текст → по уровням: зажжённые точки карты с активацией (§6.1), сработавшие детекторы с уровнями (§6.5), сила совпадения и продолжения с силой каждого символа (§2.2.5, §8.2) |
+| `POST /api/compare` | два текста → по уровням: число единиц в кодах, общие единицы и косинусное сходство (§2.2.4) |
 
 Отклик на нажатие считается в этом же процессе (десятки миллисекунд). Массивы идут строкой base64 своих байтов
 (little-endian); тип каждого поля задан здесь и на странице одинаково. Сервер слушает только 127.0.0.1.
@@ -55,6 +56,7 @@ class BookData:
             "symbols": book.symbols,
             "alphabet": len(book.alphabet),
             "lambda": float(settings["TEXT_ACTIVATION_LAMBDA"]),
+            "detector_threshold": float(settings["ACTIVATION_DETECTOR_THRESHOLD"]),
             "reach": float(settings["TEXT_COMPLETE_REACH"]),
             "floor": float(settings["TEXT_COMPLETE_FLOOR"]),
             "levels": [
@@ -73,6 +75,12 @@ class BookData:
                     "labels": packed(level.labels, "<i2"),
                     "places": packed(level.places, "<i4"),
                     "tails": list(level.tails),
+                    "detectors": level.detectors,
+                    "detector_y": packed(level.detector_y if level.detectors else [], "<f4"),
+                    "detector_x": packed(level.detector_x if level.detectors else [], "<f4"),
+                    "detector_radius": packed(level.detector_radius if level.detectors else [], "<f4"),
+                    "detector_layer": packed(level.detector_layer if level.detectors else [], "<i2"),
+                    "detector_thresholds": list(level.detector_thresholds),
                 }
                 for level in maps
             ],
@@ -93,6 +101,8 @@ class BookData:
                     "voters": level.voters,
                     "lit": packed(level.lit_point, "<i4"),
                     "values": packed(level.lit_value, "<f4"),
+                    "fired": packed(level.fired_detector, "<i4"),
+                    "fired_levels": packed(level.fired_level, "<f4"),
                     "continuations": [{"symbols": list(branch.symbols), "strength": [round(value, 4) for value in branch.strength]}
                                       for branch in level.continuations],
                 }
@@ -136,6 +146,17 @@ class BookServer:
         with self._lock:
             sight = self._book.see(text, log=bool(body.get("final", False)))
         return encoded(BookData.sight(sight))
+
+    def compare(self, body: dict) -> bytes:
+        """Близость двух текстов по уровням (у каждого идут в счёт последние TAIL символов)."""
+        first, second = str(body.get("first", ""))[-TAIL:], str(body.get("second", ""))[-TAIL:]
+        with self._lock:
+            found = self._book.compare(first, second)
+        return encoded({
+            "ok": True,
+            "levels": [{"keyhole": level.keyhole, "first": level.first_ones, "second": level.second_ones,
+                        "shared": level.shared, "similarity": round(level.similarity, 6)} for level in found],
+        })
 
     def serve(self) -> None:
         """Обслуживать страницу, пока процесс не остановят (Ctrl+C)."""
@@ -208,7 +229,8 @@ class BookServer:
                 self._send(200, file.read_bytes(), kind)
 
             def do_POST(self) -> None:  # noqa: N802
-                if urlparse(self.path).path != "/api/see":
+                answer = {"/api/see": server.see, "/api/compare": server.compare}.get(urlparse(self.path).path)
+                if answer is None:
                     self._send(404, b"", "text/plain")
                     return
                 try:
@@ -219,7 +241,7 @@ class BookServer:
                     self._json({"ok": False, "error": "пустой или слишком большой запрос"}, 400)
                     return
                 try:
-                    self._send(200, server.see(json.loads(self.rfile.read(length).decode("utf-8"))), "application/json; charset=utf-8")
+                    self._send(200, answer(json.loads(self.rfile.read(length).decode("utf-8"))), "application/json; charset=utf-8")
                 except Exception as error:  # noqa: BLE001 — странице нужна причина, а не оборванное соединение
                     self._json({"ok": False, "error": f"{type(error).__name__}: {error}"}, 500)
 

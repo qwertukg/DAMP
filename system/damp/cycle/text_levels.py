@@ -14,7 +14,10 @@
     - карта: образцы кодов (похожие сливаются, частые — первыми, §7.1.7) раскладываются тем же Layout, что карты
       уровней зрения (MemoryMap, §5); точка карты помнит свой код и место в книге, где он встретился.
 
-Детекторы над картами текста (этапы 4–5) здесь не строятся: достраиванию и показу зажжённых точек они не нужны.
+Над картой уровня строятся детекторы статьи (§6.4) — тем же классом, что над картами уровней зрения (LevelDetectors);
+набранный текст зажигает точки карты, и по ним срабатывают детекторы (§6.5): уровень детектора — энергия зажжённых
+точек его поля к его собственной энергии. Достраивание от детекторов не зависит: оно читает места книги по кодам;
+эмбеддинги (этап 5) здесь не строятся.
 """
 from __future__ import annotations
 
@@ -26,7 +29,8 @@ from typing import Sequence
 import numpy as np
 
 from damp import settings
-from damp.article_refs import CODE_SPACE_ACTIVATION, LAID_OUT_STRUCTURE, OUTSIDE_ARTICLE
+from damp.activation.level_detectors import LevelDetectors
+from damp.article_refs import CODE_SPACE_ACTIVATION, DETECTOR_CONSTRUCTION, LAID_OUT_STRUCTURE, OUTSIDE_ARTICLE
 from damp.decode.text_votes import Continuation, ContinuationVotes
 from damp.encoding.elements import distinct_codes
 from damp.encoding.text_code import KeyholeTextCoder
@@ -51,6 +55,8 @@ class TextLevel:
     point_code: "np.ndarray"  # (P,) номер разного кода у каждой точки карты (порядок точек раскладки)
     point_position: "np.ndarray"  # (P,) место в книге, где код точки встретился
     seconds: dict
+    detectors: "LevelDetectors | None" = None  # детекторы над картой (§6.4); None — TEXT_DETECTORS выключен
+    fields: object = None  # (детекторы × точки) вес точки в поле детектора: её энергия к энергии детектора (§6.5)
 
     @property
     def name(self) -> str:
@@ -76,6 +82,16 @@ class TextLevel:
     def cells(self) -> "np.ndarray":
         """Ячейки точек карты (y, x) в порядке точек раскладки."""
         return np.asarray(self.memory.layout.cells_array(), dtype=np.int64)
+
+    def fire(self, activation: "np.ndarray") -> tuple["np.ndarray", "np.ndarray"]:
+        """Сработавшие детекторы по активации точек карты (§6.5): уровень E(d) = Σ a_j · e_j / e_d по точкам поля детектора
+        с энергией не ниже μ_e; детектор сработал, если E(d) ≥ μ_d (LADDER_DETECTOR_THRESHOLD). activation — a_j каждой
+        точки (ноль — не зажжена). Возвращает номера детекторов (по слоям: слой 0 — самые широкие поля) и их уровни."""
+        if self.fields is None:
+            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32)
+        levels = np.asarray(self.fields @ np.asarray(activation, dtype=np.float64)).reshape(-1)
+        fired = np.flatnonzero(levels >= float(settings.LADDER_DETECTOR_THRESHOLD))
+        return fired.astype(np.int64), levels[fired].astype(np.float32)
 
     @staticmethod
     def words(packed: "np.ndarray") -> "np.ndarray":
@@ -112,11 +128,24 @@ class LevelSight:
     width: int
     lit_point: "np.ndarray"  # (L,) зажжённые точки карты (порядок точек раскладки)
     lit_value: "np.ndarray"  # (L,) их активация a_j — сходство не ниже λ_a
+    fired_detector: "np.ndarray"  # (R,) сработавшие детекторы карты (§6.5), номера по слоям
+    fired_level: "np.ndarray"  # (R,) их уровни активации E(d) ≥ μ_d
     best: float  # наибольшее сходство кода курсора с кодами уровня
     activation: float  # оно же в долях от порога λ_a до единицы: 0 — у порога и ниже, 1 — код найден в книге точно
     full: bool  # заполнено ли окно внимания набранным текстом (иначе сходство — вхождение, §2.2.2)
     voters: int  # сколько мест книги голосовало за продолжение
     branches: tuple[Continuation, ...]  # продолжения от сильного к слабому
+
+
+@dataclass(frozen=True)
+class LevelCloseness:
+    """Близость двух текстов на уровне: сравниваются коды окон внимания, которые кончаются в конце каждого текста."""
+
+    width: int
+    first_ones: int  # единиц в коде первого текста
+    second_ones: int  # единиц в коде второго текста
+    shared: int  # общих единиц
+    similarity: float  # косинусное сходство кодов (§2.2.4)
 
 
 @dataclass(frozen=True)
@@ -215,17 +244,29 @@ class BookMemory:
         seconds["samples"] = time.perf_counter() - clock
         clock = time.perf_counter()
         # Подпись точки — её последний символ: по ней красится карта и меряется, собрались ли похожие коды рядом.
-        memory = mapper.remember(dictionary, sample_position, line.index[sample_position].astype(np.int64), name)
+        labels = line.index[sample_position].astype(np.int64)
+        # Коды без единого общего бита (окно в один символ: бит на символ) раскладывать нечем — карта без раскладки.
+        apart = int(dictionary.bits().sum(axis=0).max()) <= 1
+        if apart:
+            places = (starts[1:] - starts[:-1])[position_code[sample_position]]
+            memory = cls._placed(mapper, dictionary, sample_position, labels, places, name)
+        else:
+            memory = mapper.remember(dictionary, sample_position, labels, name)
         seconds["layout"] = time.perf_counter() - clock
         # Точка карты — образец словаря: позиция книги с тем же кодом (раскладка держит точки в своём порядке).
         sample = LayoutGlyphMap(memory.layout, dictionary.packed).rows
         if np.any(sample < 0):
             raise RuntimeError(f"{name}: у точки карты не нашёлся её образец")
         point_position = sample_position[sample]
+        clock = time.perf_counter()
+        # Над картой без похожих точек детекторам не из чего собраться (§6.4.1: область похожих на центр точек).
+        detectors, fields = cls._detectors(memory, name) if bool(settings.TEXT_DETECTORS) and not apart else (None, None)
+        seconds["detectors"] = time.perf_counter() - clock
         level = TextLevel(
             width=int(width), coder=coder, codes=np.ascontiguousarray(codes), ones=np.bitwise_count(codes).sum(axis=1).astype(np.int64),
             position_code=position_code.astype(np.int64), order=order, starts=starts, memory=memory,
             point_code=position_code[point_position].astype(np.int64), point_position=point_position, seconds=seconds,
+            detectors=detectors, fields=fields,
         )
         LOGGER.event(
             "text.level",
@@ -242,6 +283,7 @@ class BookMemory:
                 "covered": level.covered(),
                 "same_symbol": float(memory.quality.get("same_label", 0.0)),
                 "same_symbol_random": float(memory.quality.get("same_label_random", 0.0)),
+                "detectors": 0 if detectors is None else int(detectors.built),
                 "lambda": float(memory.layout.lambda_threshold),
                 "seconds": seconds,
                 "note": "уровень памяти книги: образцы кодов позиций (частые — первыми, похожие слиты) разложены тем же "
@@ -249,6 +291,74 @@ class BookMemory:
             },
         )
         return level
+
+    @staticmethod
+    def _placed(mapper: MemoryMap, dictionary, rows: "np.ndarray", labels: "np.ndarray", places: "np.ndarray",  # noqa: ANN001
+                name: str) -> LevelMemory:
+        """Карта уровня, у которого никакие два кода не делят ни одного бита (окно в один символ), — без раскладки.
+
+        Раскладка сводит вместе точки со сходством не ниже порога λ, а порог берётся квантилями попарных сходств (§5.5,
+        §7.1.7); здесь сходство любых двух точек — ноль: порога нет, и ни одна перестановка энергию не меняет. Точки
+        ставятся в плотный квадрат строка за строкой, частые коды первыми (places — сколько мест книги у кода точки);
+        энергии точек — тем же счётом, что у разложенных карт (§5.7). Вне статьи: порядок точек — наш."""
+        from damp.decode.map_quality import LabelMapQuality
+
+        bits = dictionary.bits()
+        side = int(np.ceil(np.sqrt(dictionary.count)))
+        cells = np.stack(np.divmod(np.arange(dictionary.count), side), axis=1)
+        layout = mapper.restore(bits, labels, cells, side, 1.0, None)
+        # Раскладка держит точки в своём порядке: образец каждой точки — по её коду.
+        sample = LayoutGlyphMap(layout, dictionary.packed).rows
+        rank = np.empty(dictionary.count, dtype=np.int64)
+        rank[np.argsort(-np.asarray(places), kind="stable")] = np.arange(dictionary.count)
+        layout.restore_positions([(int(y), int(x)) for y, x in cells[rank[sample]].tolist()])
+        energies = [float(value) for value in layout.point_energies(settings.ACTIVATION_POINT_ENERGY_RADIUS)]
+        LOGGER.event(
+            "text.level.placed",
+            section=OUTSIDE_ARTICLE,
+            data={"name": name, "points": dictionary.count, "grid": [int(layout.height), int(layout.width)],
+                  "note": "у кодов уровня нет общих бит: сходство любых двух точек — ноль, раскладывать нечем; точки стоят "
+                  "подряд, частые первыми; детекторы над такой картой не строятся"},
+        )
+        return LevelMemory(layout=layout, dictionary=dictionary, rows=np.asarray(rows), quality=LabelMapQuality().measure(layout),
+                           name=name, energies=energies)
+
+    @staticmethod
+    def _detectors(memory: LevelMemory, name: str):  # noqa: ANN205
+        """Детекторы над картой уровня (§6.4, §7.1.10) — LevelDetectors, из кеша шагов, если такая карта уже была, — и
+        поля детекторов для срабатывания (§6.5): разрежённая матрица «детекторы × точки» с весом e_j / e_d у точек поля,
+        чья энергия не ниже μ_e (ACTIVATION_ENERGY_THRESHOLD). Пороги слоёв λ_d — как у карт уровней зрения: равные шаги
+        между квантилями сходств кодов карты (LADDER_HIERARCHY_LAYERS, LADDER_HIERARCHY_THRESHOLDS)."""
+        from scipy.sparse import csr_matrix
+
+        found = LevelDetectors.build(memory)
+        ordered = found.detectors  # по слоям: слой 0 — самый низкий порог λ_d, самые широкие поля
+        cells = np.asarray(memory.layout.cells_array(), dtype=np.float64)
+        energy = np.asarray(memory.energies, dtype=np.float64)
+        weight = np.where(energy >= float(settings.ACTIVATION_ENERGY_THRESHOLD), energy, 0.0)
+        centre = np.asarray([d.center for d in ordered], dtype=np.float64).reshape(-1, 2)
+        radius = np.asarray([d.radius for d in ordered], dtype=np.float64)
+        own = np.maximum(np.asarray([d.energy for d in ordered], dtype=np.float64), 1e-12)
+        # Поле детектора — точки не дальше радиуса от центра; правило то же, что в LevelDetectors.dominance.
+        inside = np.hypot(cells[:, None, 0] - centre[None, :, 0], cells[:, None, 1] - centre[None, :, 1]) <= radius[None, :]
+        columns, rows = np.nonzero(inside)
+        fields = csr_matrix((weight[columns] / own[rows], (rows, columns)), shape=(len(ordered), cells.shape[0]))
+        LOGGER.event(
+            "text.detectors",
+            section=DETECTOR_CONSTRUCTION,
+            data={
+                "name": name,
+                "detectors": int(found.built),
+                "layer_thresholds": [float(value) for value in found.layer_thresholds],
+                "detectors_per_layer": np.bincount(found.layer_index, minlength=len(found.layer_thresholds)).tolist(),
+                "radius_median": float(np.median(radius)),
+                "radius_max": float(radius.max()),
+                "points_in_field_median": float(np.median(inside.sum(axis=0))),
+                "note": "детекторы статьи над картой уровня текста (§6.4) тем же LevelDetectors, что над картами зрения; "
+                "поля — точки не дальше радиуса от центра; срабатывание — E(d) = Σ a_j·e_j / e_d ≥ μ_d (§6.5)",
+            },
+        )
+        return found, fields
 
     # ------------------------------------------------------------------ набранный текст
     def see(self, text: str, *, log: bool = False) -> BookSight:
@@ -285,8 +395,10 @@ class BookMemory:
                     reach=max(1, int(round(level.width * float(settings.TEXT_COMPLETE_REACH)))),
                     count=int(settings.TEXT_COMPLETE_BRANCHES), floor=float(settings.TEXT_COMPLETE_FLOOR),
                 )
+            fired_detector, fired_level = level.fire(np.where(at_points >= threshold, at_points, 0.0))
             found.append(LevelSight(
                 width=level.width, lit_point=lit.astype(np.int64), lit_value=at_points[lit].astype(np.float32), best=best,
+                fired_detector=fired_detector, fired_level=fired_level,
                 activation=min(1.0, max(0.0, (best - threshold) / max(1e-9, 1.0 - threshold))), full=full,
                 voters=voters, branches=tuple(branches),
             ))
@@ -300,7 +412,7 @@ class BookMemory:
                     "tail": "".join(self.shown(symbol) for symbol in symbols[-24:]),
                     "levels": [
                         {"width": level.width, "points_lit": int(level.lit_point.shape[0]), "best": level.best,
-                         "full": level.full, "voters": level.voters,
+                         "full": level.full, "voters": level.voters, "detectors_fired": int(level.fired_detector.shape[0]),
                          "continuation": "".join(self.shown(s) for s in level.branches[0].symbols) if level.branches else "",
                          "strength": [round(value, 3) for value in level.branches[0].strength] if level.branches else []}
                         for level in sight.levels
@@ -311,6 +423,24 @@ class BookMemory:
                 },
             )
         return sight
+
+    def closeness(self, first: str, second: str) -> tuple[LevelCloseness, ...]:
+        """Близость двух текстов по уровням (автор 2026-12-05: «добавь возможность сравнения близости двух текстов»).
+
+        На каждом уровне сравниваются коды окон внимания, которые кончаются в конце текстов: окно шириной W видит
+        последние W символов каждого — так же память смотрит на набранный текст (see). Сходство — косинусное (§2.2.4):
+        общие единицы к корню из произведения чисел единиц; у пустого текста кода нет — сходство ноль. Тексты приводятся
+        к виду книги, как набранный текст (TextSymbols.clean). Книга в счёте не участвует — только кодеры уровней."""
+        one, two = (TextSymbols.split(TextSymbols.clean(text)) for text in (first, second))
+        found = []
+        for level in self.levels:
+            mine, theirs = level.coder.last(one)[0], level.coder.last(two)[0]
+            ones = int(np.bitwise_count(mine).sum()), int(np.bitwise_count(theirs).sum())
+            shared = int(np.bitwise_count(mine & theirs).sum())
+            similarity = shared / float(ones[0] * ones[1]) ** 0.5 if ones[0] and ones[1] else 0.0
+            found.append(LevelCloseness(width=level.width, first_ones=ones[0], second_ones=ones[1], shared=shared,
+                                        similarity=float(similarity)))
+        return tuple(found)
 
     # ------------------------------------------------------------------ показ
     @staticmethod
@@ -325,4 +455,6 @@ class BookMemory:
     def release(self) -> None:
         """Освободить память видеокарты под раскладками уровней."""
         for level in self.levels:
+            if level.detectors is not None:
+                level.detectors.release()
             level.memory.release()

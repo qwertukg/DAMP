@@ -191,6 +191,13 @@ class System:
 
         return BookMemory.build(path, widths=widths, map_points=map_points)
 
+    def book_text(self, path=None):  # noqa: ANN001, ANN201
+        """Текст книги как есть, до нормализации (PDF — через pdftotext): его читает страница поиска в браузере."""
+        from damp import settings
+        from damp.stimuli.text import BookReader
+
+        return BookReader.raw(settings.TEXT_BOOK_PATH if path is None else path)
+
     def text_map_picture(self):  # noqa: ANN201
         """Рисунки карт памяти книги и цвета уровней (красный — узкое окно, фиолетовый — широкое): класс TextMapPicture."""
         from damp.figures.text_maps import TextMapPicture

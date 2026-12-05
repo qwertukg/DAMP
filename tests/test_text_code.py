@@ -110,19 +110,26 @@ class KeyholeTest(unittest.TestCase):
     """Окно внимания в своих координатах: слой шириной w видит последние w символов."""
 
     def test_fields_end_at_cursor(self) -> None:
-        for width in (1, 2, 4, 8, 16, 32):
-            grid = TextDetectorGrid(width, TextDetectorGrid.ending_shifts(width))
+        for width in (1, 2, 4, 8, 16, 32, 3, 9, 27, 81):
+            base = TextDetectorGrid.base_of(width)
+            grid = TextDetectorGrid(width, TextDetectorGrid.ending_shifts(width), base=base)
+            self.assertEqual(grid.widths[-1], width)
             for layer, field in enumerate(grid.widths):
                 active = grid.active(layer, width - 1)
                 self.assertEqual(len(active), 1)  # на слое — одно окно, оно кончается на последнем символе
                 self.assertEqual((active[0].first, active[0].last), (width - field, width))
         with self.assertRaises(ValueError):
             TextDetectorGrid.ending_shifts(12)
+        # Слои 1, 2, 4, … сдвинуты на половину шага, слои 1, 3, 9, … — без сдвига.
+        self.assertEqual(TextDetectorGrid.ending_shifts(8), (1, 2, 4, 0))
+        self.assertEqual(TextDetectorGrid.ending_shifts(27), (0, 0, 0, 0))
+        self.assertEqual([TextDetectorGrid.base_of(width) for width in (1, 2, 16, 3, 9, 27)], [2, 2, 2, 3, 3, 3])
+        self.assertEqual(TextDetectorGrid.widths_for(27, 3), (1, 3, 9, 27))
 
     def test_fast_path_equals_direct(self) -> None:
         symbols = TextSymbols.split(TextSymbols.clean(TEXT))
         line = TextLine.of(symbols)
-        for width in (1, 2, 4, 8, 16):
+        for width in (1, 2, 4, 8, 16, 3, 9, 27):
             for detector_bits in (False, True):
                 coder = KeyholeTextCoder(width, code_length=256, detector_bits=detector_bits)
                 fast = coder.encode(line.index, line.alphabet)
@@ -141,6 +148,10 @@ class KeyholeTest(unittest.TestCase):
         np.testing.assert_array_equal(first, second)  # последние четыре символа — «тихо»
         self.assertFalse(np.array_equal(coder.last(list("ок")), coder.last(list("ко"))))
         self.assertEqual(int(np.bitwise_count(coder.last(list("тихо"))).sum()), 3 + 2 + 1 + 1)
+        # Слои 1, 3, 9: последний символ видят три слоя, два перед ним — два, шесть дальних — один.
+        triple = KeyholeTextCoder(9, code_length=1024)
+        self.assertEqual((triple.base, triple.fields, triple.layers_at), (3, (1, 3, 9), (3, 2, 2, 1, 1, 1, 1, 1, 1)))
+        np.testing.assert_array_equal(triple.last(list("у окна тихо")), triple.last(list("не окна тихо")))  # последние девять — «окна тихо»
         self.assertEqual(int(np.bitwise_count(coder.last([])).sum()), 0)
 
 

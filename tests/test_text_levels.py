@@ -97,6 +97,89 @@ class BookMemoryTest(unittest.TestCase):
             self.assertTrue(np.all(level.lit_value >= float(settings.TEXT_ACTIVATION_LAMBDA)))
             self.assertAlmostEqual(float(level.lit_value.max()), 1.0, places=6)  # точка с этим кодом есть на карте
 
+    def test_detectors_fire_from_lit_points(self) -> None:
+        """Над каждой картой стоят детекторы статьи (§6.4); срабатывают те, у кого энергия зажжённых точек поля не ниже
+        доли μ_d собственной энергии (§6.5). Срабатывания сверены с прямым счётом по центрам и радиусам."""
+        threshold, floor = float(settings.TEXT_ACTIVATION_LAMBDA), float(settings.LADDER_DETECTOR_THRESHOLD)
+        sight = self.memory.see("Широкие детекторы видят даль")
+        fired_total = 0
+        for level, seen in zip(self.memory.levels, sight.levels):
+            detectors = level.detectors.detectors
+            self.assertGreater(len(detectors), 0)
+            self.assertEqual(level.fields.shape, (len(detectors), level.points))
+            layers = np.asarray(level.detectors.layer_index)
+            self.assertTrue(np.all(np.diff(layers) >= 0))  # детекторы идут по слоям
+            activation = np.zeros(level.points)
+            activation[seen.lit_point] = seen.lit_value
+            cells = level.cells().astype(np.float64)
+            energy = np.asarray(level.memory.energies, dtype=np.float64)
+            weight = np.where(energy >= float(settings.ACTIVATION_ENERGY_THRESHOLD), energy, 0.0)
+            expected = []
+            for number, detector in enumerate(detectors):
+                inside = np.hypot(cells[:, 0] - detector.center[0], cells[:, 1] - detector.center[1]) <= detector.radius
+                value = float((activation[inside] * weight[inside]).sum() / detector.energy)
+                if value >= floor:
+                    expected.append((number, value))
+            self.assertEqual(seen.fired_detector.tolist(), [number for number, _ in expected])
+            np.testing.assert_allclose(seen.fired_level, [value for _, value in expected], rtol=1e-5)
+            self.assertTrue(np.all(seen.lit_value >= threshold))
+            fired_total += len(expected)
+        self.assertGreater(fired_total, 0)  # кусок книги зажигает хотя бы один детектор
+        foreign = self.memory.see("漢字漢字 漢字")
+        self.assertTrue(all(level.fired_detector.shape[0] == 0 for level in foreign.levels))
+
+    def test_detectors_can_be_switched_off(self) -> None:
+        """TEXT_DETECTORS = false — память без детекторов: карты и достраивание те же, срабатываний нет."""
+        path = Path(self.folder.name) / "book.txt"
+        with settings.overridden({"TEXT_DETECTORS": False}), LOGGER.quiet():
+            bare = BookMemory.build(path, widths=(4,), map_points=400)
+        try:
+            self.assertIsNone(bare.levels[0].detectors)
+            mine, theirs = bare.see("окно вним").levels[0], self.memory.see("окно вним").levels[1]
+            self.assertEqual(mine.fired_detector.shape[0], 0)
+            self.assertEqual(mine.branches, theirs.branches)
+            np.testing.assert_array_equal(mine.lit_point, theirs.lit_point)
+        finally:
+            bare.release()
+
+    def test_window_of_one_symbol_has_a_map_without_layout(self) -> None:
+        """Окно в один символ: у разных символов нет общих бит — карта без раскладки (частые первыми) и без детекторов;
+        набранная буква зажигает одну точку и достраивается самой частой следующей буквой."""
+        path = Path(self.folder.name) / "book.txt"
+        with LOGGER.quiet():
+            single = BookMemory.build(path, widths=(1,), map_points=400)
+        try:
+            level = single.levels[0]
+            self.assertEqual(level.points, level.distinct)
+            self.assertIsNone(level.detectors)
+            self.assertEqual(len({tuple(cell) for cell in level.cells().tolist()}), level.points)
+            places = (level.starts[1:] - level.starts[:-1])[level.point_code]
+            side = int(level.memory.layout.width)
+            number = level.cells()[:, 0] * side + level.cells()[:, 1]
+            self.assertTrue(np.all(np.diff(places[np.argsort(number)]) <= 0))  # частые символы стоят первыми
+            seen = single.see("к").levels[0]
+            self.assertEqual((seen.lit_point.shape[0], seen.best, seen.fired_detector.shape[0]), (1, 1.0, 0))
+            self.assertEqual(seen.voters, BOOK.lower().count("к"))
+            after = [BOOK.lower()[at + 1] for at in range(len(BOOK) - 1) if BOOK.lower()[at] == "к"]
+            self.assertEqual(seen.branches[0].symbols[0], max(sorted(set(after)), key=after.count))
+        finally:
+            single.release()
+
+    def test_closeness_of_two_texts(self) -> None:
+        """Близость двух текстов: на уровне сравниваются коды окон, которые кончаются в конце текстов (§2.2.4)."""
+        found = self.memory.closeness("проверка", "прверка")
+        self.assertEqual([level.width for level in found], [2, 4, 16])
+        # Последние четыре символа одинаковы — узкие окна не видят пропавшей буквы; широкое теряет её биты.
+        self.assertEqual([(level.first_ones, level.second_ones, level.shared) for level in found], [(3, 3, 3), (7, 7, 7), (21, 19, 19)])
+        self.assertEqual([round(level.similarity, 3) for level in found], [1.0, 1.0, round(19 / (21 * 19) ** 0.5, 3)])
+        self.assertTrue(all(level.similarity == 1.0 for level in self.memory.closeness("Проверка", "проверка")))  # регистр не важен
+        self.assertTrue(all(level.similarity == 0.0 for level in self.memory.closeness("проверка", "")))
+        # Другое слово с общими буквами ближе нуля, но дальше опечатки; без общих символов остаются только случайно
+        # совпавшие биты разных символов (паразитные, §4.2.1).
+        other = self.memory.closeness("проверка", "детектор")[-1].similarity
+        self.assertTrue(0.0 < other < found[-1].similarity)
+        self.assertTrue(all(level.similarity < 0.2 for level in self.memory.closeness("проверка", "шум")))
+
     def test_unfinished_keyhole_is_compared_by_inclusion(self) -> None:
         """Пока набрано меньше ширины окна, все места книги, где стоит набранное, подходят одинаково (вхождение)."""
         sight = self.memory.see("ко")

@@ -12,6 +12,8 @@
 
   const bytes = (text) => Uint8Array.from(atob(text), (c) => c.charCodeAt(0)).buffer;
   const rgba = (colour, alpha) => `rgba(${colour[0]},${colour[1]},${colour[2]},${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;
+  // Цвет слоя детекторов: фиолетовый — слой 0, самые широкие поля, красный — последний слой, самые узкие.
+  const layerColour = (layer, layers, alpha) => `hsla(${(layers > 1 ? 271 * (1 - layer / (layers - 1)) : 271).toFixed(0)},100%,64%,${Math.max(0, Math.min(1, alpha)).toFixed(3)})`;
   const element = (tag, className, text) => { const e = document.createElement(tag); if (className) e.className = className; if (text !== undefined) e.textContent = text; return e; };
   // Цвет символа точки: тона идут через золотой угол — у соседних номеров алфавита разные цвета.
   const symbolColour = (label, light) => `hsl(${(label * 137.508) % 360}, 60%, ${light}%)`;
@@ -26,6 +28,8 @@
       ...level, number,
       y: new Int16Array(bytes(level.y)), x: new Int16Array(bytes(level.x)),
       labels: new Int16Array(bytes(level.labels)), places: new Int32Array(bytes(level.places)),
+      detectorY: new Float32Array(bytes(level.detector_y)), detectorX: new Float32Array(bytes(level.detector_x)),
+      detectorRadius: new Float32Array(bytes(level.detector_radius)), detectorLayer: new Int16Array(bytes(level.detector_layer)),
       reach: Math.max(1, Math.round(level.keyhole * model.reach)),
     }));
     $('legend').replaceChildren(...levels.flatMap((level) => {
@@ -59,6 +63,10 @@
     // Мерки загрузки для замеров: получение и разбор модели, подготовка карт (точки, фон).
     window.dampTextLoad = {model: fetched - fetching, maps: performance.now() - fetched,
       points: levels.reduce((sum, level) => sum + level.points, 0)};
+    // Сравнение двух текстов: поля можно заполнить из адреса (?first=…&second=…).
+    const query = new URLSearchParams(location.search);
+    pairFirst.value = query.get('first') || ''; pairSecond.value = query.get('second') || '';
+    compare();
     const preset = new URLSearchParams(location.search).get('text');
     if (preset !== null) { input.value = preset; input.setSelectionRange(preset.length, preset.length); }
     input.focus();
@@ -158,6 +166,7 @@
     drawn = number;
     sight = {text, ms: answer.ms, round: performance.now() - started, levels: answer.levels.map((level) => ({
       ...level, lit: new Int32Array(bytes(level.lit)), values: new Float32Array(bytes(level.values)),
+      fired: new Int32Array(bytes(level.fired)), firedLevels: new Float32Array(bytes(level.fired_levels)),
     }))};
     paint();
     document.body.dataset.ready = '1';
@@ -181,6 +190,32 @@
   });
   window.addEventListener('resize', layout);
 
+  // Сравнение двух текстов (автор 2026-12-05): по уровням — косинусное сходство кодов окон, которые кончаются в конце
+  // каждого текста (§2.2.4); в скобках — общие единицы и число единиц в каждом коде.
+  const pairFirst = $('first'), pairSecond = $('second');
+  let compared = 0;
+  async function compare() {
+    if (!model) return;
+    const number = ++compared;
+    if (!pairFirst.value || !pairSecond.value) { $('closeness').replaceChildren(element('span', 'muted', 'введите оба текста')); return; }
+    const answer = await (await fetch('/api/compare', {method: 'POST', headers: {'Content-Type': 'application/json'},
+      body: JSON.stringify({first: pairFirst.value, second: pairSecond.value})})).json();
+    if (number !== compared) return;
+    if (!answer.ok) { $('closeness').replaceChildren(element('span', 'muted', answer.error)); return; }
+    $('closeness').replaceChildren(...answer.levels.map((item, n) => {
+      const level = levels[n], cell = element('span');
+      const name = element('span', 'name', `${level.name} · окно ${level.keyhole}`);
+      name.style.color = rgba(level.colour, 1);
+      cell.append(name, element('span', 'value', item.similarity.toFixed(2)),
+        element('span', 'muted', `(общих ${item.shared} из ${item.first} и ${item.second})`));
+      return cell;
+    }));
+    window.dampTextCompare = answer.levels;
+    layout();  // карточка могла сменить высоту — карты занимают остаток
+  }
+  pairFirst.addEventListener('input', compare);
+  pairSecond.addEventListener('input', compare);
+
   // Прозрачность символа продолжения: доля голосов × сила совпадения уровня × убывание с расстоянием до дальности уровня.
   const opacity = (level, answer, strength, step) => strength * answer.activation * Math.max(0, 1 - step / level.reach);
 
@@ -191,10 +226,12 @@
     paintMaps();
     const drawing = performance.now() - started;
     const lit = sight.levels.map((level) => level.lit.length).join(' / ');
-    $('note').textContent = `отклик памяти ${sight.ms.toFixed(0)} мс (с дорогой ${sight.round.toFixed(0)} мс) · отрисовка ${drawing.toFixed(0)} мс · зажжено точек по уровням: ${lit}`;
+    const fired = sight.levels.map((level) => level.fired.length).join(' / ');
+    $('note').textContent = `отклик памяти ${sight.ms.toFixed(0)} мс (с дорогой ${sight.round.toFixed(0)} мс) · отрисовка ${drawing.toFixed(0)} мс · зажжено точек по уровням: ${lit} · сработало детекторов: ${fired}`;
     // Мерки страницы для замеров: отклик памяти, дорога до страницы, отрисовка, число зажжённых точек.
     window.dampTextStats = {count: (window.dampTextStats ? window.dampTextStats.count : 0) + 1, text: sight.text,
-      server: sight.ms, round: sight.round, paint: drawing, lit: sight.levels.map((level) => level.lit.length)};
+      server: sight.ms, round: sight.round, paint: drawing, lit: sight.levels.map((level) => level.lit.length),
+      fired: sight.levels.map((level) => level.fired.length)};
   }
 
   // Главная строка: продолжение самого уверенного уровня (при равенстве — более широкого). Цвет символа — самый узкий
@@ -242,7 +279,7 @@
     const typed = Array.from(sight.text);
     levels.forEach((level, n) => {
       const answer = sight.levels[n];
-      level.statCell.textContent = `сходство ${answer.best.toFixed(2)}${answer.full ? '' : ' (вхождение)'} · мест ${answer.voters.toLocaleString('ru')} · точек ${answer.lit.length}`;
+      level.statCell.textContent = `сходство ${answer.best.toFixed(2)}${answer.full ? '' : ' (вхождение)'} · мест ${answer.voters.toLocaleString('ru')} · точек ${answer.lit.length}${level.detectors ? ` · детекторов ${answer.fired.length}` : ''}`;
       const parts = [];
       const tail = typed.slice(-level.keyhole).map(shown).join('');
       answer.continuations.forEach((branch, index) => {
@@ -262,7 +299,8 @@
     });
   }
 
-  // Карта уровня: фон — точки цветом своего последнего символа; зажжённые точки — цветом уровня, яркость — активация.
+  // Карта уровня: фон — точки цветом своего последнего символа; зажжённые точки — цветом уровня, яркость — активация;
+  // сработавшие детекторы над картой (§6.5) — круги их полей.
   function paintMaps() { levels.forEach((level) => paintMap(level)); }
 
   function paintMap(level) {
@@ -289,10 +327,11 @@
     }
     const answer = sight ? sight.levels[level.number] : null;
     const count = answer ? answer.lit.length : 0;
+    const fired = level.detectors ? `, детекторов сработало ${answer ? answer.fired.length : 0} из ${level.detectors.toLocaleString('ru')}` : '';
     const zoomed = scale > level.fit * 1.01 ? ` · ×${(scale / level.fit).toFixed(1)}` : '';
     level.title.innerHTML = '';
     level.title.append(document.createTextNode(`${level.name} · окно ${level.keyhole} `),
-      element('span', '', `— ${level.points.toLocaleString('ru')} точек из ${level.distinct.toLocaleString('ru')} кодов, на карте ${(100 * level.covered).toFixed(0)} % книги; зажжено ${count}${zoomed}`));
+      element('span', '', `— ${level.points.toLocaleString('ru')} точек из ${level.distinct.toLocaleString('ru')} кодов, на карте ${(100 * level.covered).toFixed(0)} % книги; зажжено ${count}${fired}${zoomed}`));
     level.title.style.color = rgba(level.colour, 1);
     level.title.title = 'колесо — приблизить, тянуть — двигать, двойной щелчок — вся карта';
     level.lit = new Map();
@@ -315,6 +354,18 @@
     for (const [left, top] of exact) {
       if (size >= 6) pen.strokeRect(left - 1.5, top - 1.5, size + 3, size + 3);
       else { pen.beginPath(); pen.arc(left + size / 2, top + size / 2, 5, 0, 2 * Math.PI); pen.stroke(); }
+    }
+    // Сработавшие детекторы (§6.5): круг поля линией в 1 пиксель. Цвет — слой детектора (фиолетовый — самые широкие поля,
+    // красный — самые узкие), яркость — уровень активации детектора над порогом μ_d.
+    const layers = level.detector_thresholds.length, floor = model.detector_threshold;
+    pen.lineWidth = 1;
+    for (let k = 0; k < answer.fired.length; k++) {
+      const d = answer.fired[k], radius = Math.max(level.detectorRadius[d] * scale, 3);
+      const cx = (level.detectorX[d] + 0.5 - view.x) * scale, cy = (level.detectorY[d] + 0.5 - view.y) * scale;
+      if (cx < -radius || cy < -radius || cx > side + radius || cy > side + radius) continue;
+      const strength = Math.min(1, (answer.firedLevels[k] - floor) / Math.max(1e-9, 1 - floor));
+      pen.strokeStyle = layerColour(level.detectorLayer[d], layers, 0.45 + 0.55 * strength);
+      pen.beginPath(); pen.arc(cx, cy, radius, 0, 2 * Math.PI); pen.stroke();
     }
     // Подписи сильнейших зажжённых точек в окне просмотра: их кусок текста.
     pen.font = '12px Consolas, monospace'; pen.textBaseline = 'middle';

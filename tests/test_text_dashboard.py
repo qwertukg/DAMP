@@ -48,6 +48,13 @@ class BookDashboardTest(unittest.TestCase):
             self.assertTrue(all(0 <= int(y) < level.rows and 0 <= int(x) < level.columns for y, x in zip(level.y, level.x)))
             self.assertTrue(all(1 <= len(tail) <= level.keyhole for tail in level.tails))
             self.assertGreaterEqual(int(np.min(level.places)), 1)
+            # Детекторы над картой (§6.4): центры внутри карты, слои идут по порядку порогов.
+            self.assertGreater(level.detectors, 0)
+            self.assertEqual({len(level.detector_y), len(level.detector_x), len(level.detector_layer)}, {level.detectors})
+            self.assertTrue(np.all((level.detector_y >= 0) & (level.detector_y < level.rows)))
+            self.assertTrue(np.all((level.detector_x >= 0) & (level.detector_x < level.columns)))
+            self.assertEqual(int(np.max(level.detector_layer)) + 1, len(level.detector_thresholds))
+            self.assertEqual(list(level.detector_thresholds), sorted(level.detector_thresholds))
         self.assertEqual(maps[0].covered, 1.0)
         self.assertTrue(any("␣" in tail for tail in maps[0].tails))  # пробел показан видимым знаком
 
@@ -59,9 +66,15 @@ class BookDashboardTest(unittest.TestCase):
         for mine, theirs, level in zip(sight.levels, direct.levels, self.book.maps()):
             self.assertEqual(mine.keyhole, theirs.width)
             np.testing.assert_array_equal(mine.lit_point, theirs.lit_point)
+            np.testing.assert_array_equal(mine.fired_detector, theirs.fired_detector)
+            np.testing.assert_allclose(mine.fired_level, theirs.fired_level)
+            self.assertTrue(np.all(mine.fired_detector < level.detectors))
             self.assertEqual([branch.symbols for branch in mine.continuations], [branch.symbols for branch in theirs.branches])
             self.assertTrue(np.all(mine.lit_point < level.points))
         self.assertEqual(sight.levels[-1].continuations[0].text, "ания")
+        pair = self.book.compare("проверка", "прверка")
+        self.assertEqual([(level.keyhole, level.first_ones, level.second_ones, level.shared) for level in pair], [(2, 3, 3, 3), (4, 7, 7, 7)])
+        self.assertEqual([level.similarity for level in pair], [1.0, 1.0])
 
     def test_page_data_and_server(self) -> None:
         from dashboard.text_server import BookData, BookServer
@@ -82,6 +95,9 @@ class BookDashboardTest(unittest.TestCase):
             level = model["levels"][-1]
             self.assertEqual(len(np.frombuffer(base64.b64decode(level["y"]), dtype="<i2")), level["points"])
             self.assertEqual(len(level["tails"]), level["points"])
+            self.assertEqual(len(np.frombuffer(base64.b64decode(level["detector_radius"]), dtype="<f4")), level["detectors"])
+            self.assertEqual(len(np.frombuffer(base64.b64decode(level["detector_layer"]), dtype="<i2")), level["detectors"])
+            self.assertEqual(model["detector_threshold"], 0.5)
             request = urllib.request.Request(f"{base}/api/see", data=json.dumps({"text": "Окно вним"}).encode("utf-8"),
                                              headers={"Content-Type": "application/json"})
             answer = json.loads(urllib.request.urlopen(request).read().decode("utf-8"))
@@ -93,6 +109,16 @@ class BookDashboardTest(unittest.TestCase):
             self.assertEqual(lit.shape, values.shape)
             self.assertGreater(lit.shape[0], 0)
             self.assertAlmostEqual(float(values.max()), 1.0, places=6)
+            fired = np.frombuffer(base64.b64decode(top["fired"]), dtype="<i4")
+            fired_levels = np.frombuffer(base64.b64decode(top["fired_levels"]), dtype="<f4")
+            self.assertEqual(fired.shape, fired_levels.shape)
+            self.assertTrue(np.all(fired_levels >= model["detector_threshold"]))
+            request = urllib.request.Request(f"{base}/api/compare", data=json.dumps({"first": "раскладка", "second": "раскладки"}).encode("utf-8"),
+                                             headers={"Content-Type": "application/json"})
+            pair = json.loads(urllib.request.urlopen(request).read().decode("utf-8"))
+            self.assertTrue(pair["ok"])
+            self.assertEqual([level["keyhole"] for level in pair["levels"]], [2, 4])
+            self.assertTrue(all(0.0 < level["similarity"] < 1.0 and level["shared"] < level["first"] for level in pair["levels"]))
         finally:
             http.shutdown()
             http.server_close()

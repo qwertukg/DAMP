@@ -26,6 +26,10 @@
 слой шириной w видит последние w символов. Биты окон у всех позиций тогда одни и те же и в код не идут
 (TEXT_KEYHOLE_DETECTOR_BITS), правило алфавита не применяется (алфавит строки — алфавит книги, окно в 16 символов его не
 накрывает). Это тот же метод с одним выбором сдвигов; быстрый путь сверен с прямым расчётом бит в бит.
+
+Основание слоёв (автор 2026-12-05: «у нас щас только степень 2. добавь детекторы степени 3. и их уровни 3, 9 и 27»).
+Ширины слоёв растут не только вдвое (1, 2, 4, …), но и втрое (1, 3, 9, 27): основание — параметр сетки. У окна
+внимания основание читается по его ширине: степень двойки — слои 1, 2, 4, …, степень тройки — слои 1, 3, 9, ….
 """
 from __future__ import annotations
 
@@ -68,14 +72,18 @@ class TextDetectorGrid:
     последний слой — одно окно на всю строку. Шаг слоя — 2/3 ширины окна: соседние окна перекрываются на треть.
 
     shifts — сдвиг каждого слоя в третях символа (0 … 2·ширина − 1); None — без сдвигов. Окно накрывает символ, если
-    середина символа лежит внутри окна.
+    середина символа лежит внутри окна. base — во сколько раз слой шире предыдущего: 2 — ширины 1, 2, 4, … (метод
+    автора), 3 — ширины 1, 3, 9, ….
     """
 
-    def __init__(self, size: int, shifts: Sequence[int] | None = None) -> None:
+    BASES = (2, 3)  # основания слоёв: вдвое (метод автора) и втрое (автор 2026-12-05)
+
+    def __init__(self, size: int, shifts: Sequence[int] | None = None, *, base: int = 2) -> None:
         if int(size) < 1:
             raise ValueError("в строке должен быть хотя бы один символ")
         self.size = int(size)
-        self.widths = self.widths_for(self.size)
+        self.base = int(base)
+        self.widths = self.widths_for(self.size, self.base)
         shifts = tuple(0 for _ in self.widths) if shifts is None else tuple(int(value) for value in shifts)
         if len(shifts) != len(self.widths):
             raise ValueError(f"сдвигов должно быть по одному на слой ({len(self.widths)}), а не {len(shifts)}")
@@ -88,21 +96,33 @@ class TextDetectorGrid:
         self._last = tuple(np.asarray([d.last for d in layer], dtype=np.int64) for layer in self.layers)
 
     @staticmethod
-    def widths_for(size: int) -> tuple[int, ...]:
-        """Ширины слоёв для строки из size символов: удвоение от 1 до первой ширины не меньше строки."""
+    def widths_for(size: int, base: int = 2) -> tuple[int, ...]:
+        """Ширины слоёв для строки из size символов: от 1 в base раз шире до первой ширины не меньше строки."""
+        if int(base) < 2:
+            raise ValueError("основание слоёв — не меньше 2")
         widths = [1]
         while widths[-1] < int(size):
-            widths.append(2 * widths[-1])
+            widths.append(int(base) * widths[-1])
         return tuple(widths)
 
-    @staticmethod
-    def ending_shifts(width: int) -> tuple[int, ...]:
-        """Сдвиги слоёв окна внимания шириной width, при которых окно каждого слоя кончается на последнем символе:
-        слой шириной w сдвинут на w третей символа (половина шага), последний слой — без сдвига."""
-        widths = TextDetectorGrid.widths_for(width)
-        if widths[-1] != int(width):
-            raise ValueError(f"ширина окна внимания — степень двойки (1, 2, 4, …), а не {width}")
-        return tuple(w for w in widths[:-1]) + (0,)
+    @classmethod
+    def base_of(cls, width: int) -> int:
+        """Основание слоёв окна внимания по его ширине: степень двойки — 2 (слои 1, 2, 4, …), степень тройки — 3 (слои
+        1, 3, 9, …). Ширина 1 — один слой при любом основании; считается основанием 2."""
+        for base in cls.BASES:
+            if cls.widths_for(width, base)[-1] == int(width):
+                return base
+        raise ValueError(f"ширина окна внимания — степень двойки (1, 2, 4, …) или тройки (3, 9, 27, …), а не {width}")
+
+    @classmethod
+    def ending_shifts(cls, width: int) -> tuple[int, ...]:
+        """Сдвиги слоёв окна внимания шириной width, при которых окно каждого слоя кончается на последнем символе.
+
+        Окна слоя шириной w кончаются на третях «сдвиг + w + 2w·k»; конец окна внимания — 3·width, отсюда сдвиг
+        (3·width − w) mod 2w. У слоёв 1, 2, 4, … это w третей (половина шага), у последнего — ноль; у слоёв 1, 3, 9, …
+        — ноль у всех: несдвинутая сетка и так кончается на краю окна."""
+        widths = cls.widths_for(width, cls.base_of(width))
+        return tuple((3 * int(width) - w) % (2 * w) for w in widths)
 
     def _layer(self, number: int, width: int, shift: int) -> tuple[TextDetector, ...]:
         """Окна слоя: начало первого — сдвиг минус шаг (у слоя без сдвига — ноль), дальше через шаг, пока окно не
@@ -184,10 +204,11 @@ class TextCoder:
         alphabet_skip: правило алфавита — одно накрывшее окно охватило весь алфавит строки, следующим идёт последний слой.
         detector_bits: ставить ли биты окон; False — в код идут только биты символов.
         seed: зерно случайных бит (0 — ключи демонстрации автора).
+        base: во сколько раз слой шире предыдущего: 2 — слои 1, 2, 4, … (метод автора), 3 — слои 1, 3, 9, ….
     """
 
     def __init__(self, *, code_length: int, shifts: Sequence[int] | None = None, alphabet_skip: bool = True,
-                 detector_bits: bool = True, seed: int = 0) -> None:
+                 detector_bits: bool = True, seed: int = 0, base: int = 2) -> None:
         if int(code_length) < 1:
             raise ValueError("длина кода должна быть положительной")
         self.code_length = int(code_length)
@@ -195,6 +216,7 @@ class TextCoder:
         self.alphabet_skip = bool(alphabet_skip)
         self.detector_bits = bool(detector_bits)
         self.seed = int(seed)
+        self.base = int(base)
         self._prefix = "" if self.seed == 0 else f"seed{self.seed}/"
         self._grids: dict[int, TextDetectorGrid] = {}
         self._symbols: dict[int, SymbolBits] = {}
@@ -202,7 +224,7 @@ class TextCoder:
     def grid(self, size: int) -> TextDetectorGrid:
         """Сетка окон для строки из size ячеек (строится один раз на длину)."""
         if size not in self._grids:
-            self._grids[size] = TextDetectorGrid(size, self.shifts)
+            self._grids[size] = TextDetectorGrid(size, self.shifts, base=self.base)
         return self._grids[size]
 
     def sight(self, cells: Sequence[str | None], position: int, *, alphabet: int | None = None) -> TextSight:
@@ -314,13 +336,14 @@ class TextCoder:
 class KeyholeTextCoder:
     """Код позиции в своих координатах: окно внимания шириной width символов кончается на позиции (быстрый путь).
 
-    Слой шириной w видит последние w символов (w = 1, 2, 4, …, width); символ получает первые k бит своего набора, где k —
-    число слоёв, которые его видят: текущий символ — все слои, предыдущий — на один меньше, и так далее вдвое реже.
+    Слой шириной w видит последние w символов (w = 1, 2, 4, …, width либо 1, 3, 9, …, width — основание слоёв читается
+    по ширине окна, TextDetectorGrid.base_of); символ получает первые k бит своего набора, где k — число слоёв, которые
+    его видят: текущий символ — все слои, предыдущий — на один меньше, и так далее вдвое (втрое) реже.
     То же, что TextCoder на строке из width ячеек со сдвигами TextDetectorGrid.ending_shifts на её последней позиции
     (reference), — сверено бит в бит.
 
     Args:
-        width: ширина окна внимания, символов — степень двойки.
+        width: ширина окна внимания, символов — степень двойки (слои 1, 2, 4, …) или тройки (слои 1, 3, 9, …).
         code_length: длина кода, бит.
         detector_bits: ставить ли биты окон: в своих координатах они одинаковы у всех позиций.
         seed: зерно случайных бит.
@@ -333,11 +356,12 @@ class KeyholeTextCoder:
         self.code_length = int(code_length)
         self.detector_bits = bool(detector_bits)
         self.seed = int(seed)
-        self.fields = TextDetectorGrid.widths_for(self.width)
+        self.base = TextDetectorGrid.base_of(self.width)
+        self.fields = TextDetectorGrid.widths_for(self.width, self.base)
         self.depth = len(self.fields)
         self.reference = TextCoder(
             code_length=self.code_length, shifts=TextDetectorGrid.ending_shifts(self.width), alphabet_skip=False,
-            detector_bits=self.detector_bits, seed=self.seed,
+            detector_bits=self.detector_bits, seed=self.seed, base=self.base,
         )
         self._symbols = SymbolBits(self.code_length, self.depth, seed=self.seed)
         # Сколько слоёв видят символ на расстоянии d назад от позиции: слои шириной больше d.
@@ -356,7 +380,8 @@ class KeyholeTextCoder:
     @property
     def signature(self) -> str:
         """Подпись способа для кеша и журнала."""
-        return f"keyhole-text(width={self.width},bits={self.code_length},detectors={int(self.detector_bits)},seed={self.seed})"
+        base = "" if self.base == 2 else f",base={self.base}"  # у слоёв 1, 2, 4, … подпись прежняя
+        return f"keyhole-text(width={self.width},bits={self.code_length},detectors={int(self.detector_bits)},seed={self.seed}{base})"
 
     def encode(self, index: "np.ndarray", alphabet: Sequence[str]) -> "np.ndarray":
         """Коды всех позиций строки: index — номер символа алфавита у каждой позиции. Возвращает (позиций, ⌈L/8⌉)."""
@@ -411,6 +436,7 @@ class KeyholeTextCoder:
             data={
                 "name": name,
                 "width": self.width,
+                "base": self.base,
                 "fields": list(self.fields),
                 "positions": int(packed.shape[0]),
                 "code_length": self.code_length,

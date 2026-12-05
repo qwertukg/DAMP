@@ -15,6 +15,7 @@
 | `Prediction`, `Evaluation` | ответ и точность распознавания | `Recognition.predict`, `Recognition.evaluate` |
 | `BenchScore`, `BenchRobustness`, `BenchMethod`, `BenchLevel`, `BenchReport` | честное сравнение DAMP, kNN и CNN | `Recognition.bench` |
 | `TextLevelMap`, `TextSight`, `TextLevelSight`, `TextContinuation` | карты памяти книги и отклик на набранный текст | `TrainedBook.maps`, `TrainedBook.see` |
+| `TextLevelCloseness` | близость двух текстов на уровне памяти книги | `TrainedBook.compare` |
 | `LevelFailed` | ошибка: уровень цикла не сложился | кубики цикла |
 """
 from __future__ import annotations
@@ -700,6 +701,11 @@ class TextLevelMap:
         distinct: сколько разных кодов у уровня во всей книге.
         covered: доля позиций книги, чей код есть на карте.
         same_symbol: доля соседних точек карты с одним и тем же последним символом.
+        detector_y: строка центра каждого детектора над картой (§6.4; numpy, порядок по слоям: слой 0 — самые широкие поля).
+        detector_x: столбец центра каждого детектора.
+        detector_radius: радиус поля детектора, ячеек.
+        detector_layer: слой детектора — номер его порога λ_d по возрастанию.
+        detector_thresholds: пороги слоёв λ_d по возрастанию.
     """
 
     keyhole: int
@@ -714,6 +720,16 @@ class TextLevelMap:
     distinct: int
     covered: float
     same_symbol: float
+    detector_y: object = None
+    detector_x: object = None
+    detector_radius: object = None
+    detector_layer: object = None
+    detector_thresholds: tuple[float, ...] = ()
+
+    @property
+    def detectors(self) -> int:
+        """Сколько детекторов над картой."""
+        return 0 if self.detector_radius is None else len(self.detector_radius)
 
     @property
     def points(self) -> int:
@@ -753,6 +769,8 @@ class TextLevelSight:
         lit_point: зажжённые точки карты уровня (numpy, номера точек `TextLevelMap`).
         lit_value: их активация — сходство не ниже λ_a.
         continuations: продолжения от сильного к слабому (`TextContinuation`).
+        fired_detector: сработавшие детекторы карты (§6.5; numpy, номера детекторов `TextLevelMap`).
+        fired_level: их уровни активации E(d) — не ниже порога μ_d.
     """
 
     keyhole: int
@@ -763,6 +781,8 @@ class TextLevelSight:
     lit_point: object
     lit_value: object
     continuations: tuple[TextContinuation, ...]
+    fired_detector: object = None
+    fired_level: object = None
 
 
 @dataclass(frozen=True)
@@ -778,3 +798,22 @@ class TextSight:
     symbols: tuple[str, ...]
     levels: tuple[TextLevelSight, ...]
     seconds: float
+
+
+@dataclass(frozen=True)
+class TextLevelCloseness:
+    """Близость двух текстов на одном уровне памяти книги: коды окон внимания, которые кончаются в конце текстов.
+
+    Attributes:
+        keyhole: ширина окна внимания уровня, символов: сравниваются последние `keyhole` символов каждого текста.
+        first_ones: единиц в коде первого текста.
+        second_ones: единиц в коде второго текста.
+        shared: общих единиц.
+        similarity: косинусное сходство кодов, 0…1 (§2.2.4); 1 — коды совпали.
+    """
+
+    keyhole: int
+    first_ones: int
+    second_ones: int
+    shared: int
+    similarity: float

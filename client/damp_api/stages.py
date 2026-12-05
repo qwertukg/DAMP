@@ -693,7 +693,7 @@ class Cycle(_Stage):
 
         Args:
             path: файл книги — текст UTF-8 либо PDF с текстовым слоем; `None` — `TEXT_BOOK_PATH`.
-            widths: ширины окон внимания уровней (степени двойки); `None` — `TEXT_KEYHOLE_WIDTHS`.
+            widths: ширины окон внимания уровней (степени двойки или тройки); `None` — `TEXT_KEYHOLE_WIDTHS`.
             map_points: предел точек карты уровня; `None` — `TEXT_MAP_POINTS`.
 
         Returns:
@@ -709,6 +709,25 @@ class Cycle(_Stage):
         with self._session.active():
             memory = system.book_memory(path, widths=widths, map_points=map_points)
         return TrainedBook(self._session, memory)
+
+    def book_text(self, path: str | Path | None = None) -> str:
+        """Текст книги как есть, до нормализации: его кладут рядом со страницей «нечёткий поиск в браузере»
+        (`tools/text/browser_trial.py`), и нормализацию, коды и поиск считает сам браузер.
+
+        Args:
+            path: файл книги — текст UTF-8 либо PDF с текстовым слоем; `None` — `TEXT_BOOK_PATH`.
+
+        Returns:
+            Текст файла; у PDF — текстовый слой (pdftotext), разрывы страниц — знаком ``.
+
+        Raises:
+            FileNotFoundError: нет файла книги либо программы чтения PDF (pdftotext).
+
+        Example:
+            >>> len(damp.cycle.book_text())
+        """
+        with self._session.active():
+            return system.book_text(path)
 
     def run(self, train: int, test: int, *, split: str = "test", map_points: int | None = None,
             shifts: tuple[tuple[int, int], ...] | None = None) -> CycleReport:
