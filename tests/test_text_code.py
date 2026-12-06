@@ -13,7 +13,7 @@ import numpy as np
 os.environ.setdefault("RERUN", "off")
 
 from damp import settings  # noqa: E402
-from damp.encoding.text_code import KeyholeTextCoder, SymbolBits, TextCoder, TextDetectorGrid, text_hash  # noqa: E402
+from damp.encoding.text_code import KeyholeTextCoder, SymbolBits, TextCoder, TextDetectorGrid, is_blank, text_hash  # noqa: E402
 from damp.stimuli.text import BookReader, TextLine, TextSymbols  # noqa: E402
 
 # Строка демонстрации автора и числа, которые она показывает (страница damp-detectors.html, расчёт запущен отдельно):
@@ -51,10 +51,11 @@ class DemoLineTest(unittest.TestCase):
         self.assertEqual((grid.layers[-1][0].first, grid.layers[-1][0].last), (0, 42))
 
     def test_shifted_code_bit_for_bit(self) -> None:
-        length, density = TextCoder.fit_length(self.cells, target_density=0.25, shifts=DEMO_SHIFTS)
+        # Страница автора кодирует пробел как любой символ — здесь его биты включены (blank_bits).
+        length, density = TextCoder.fit_length(self.cells, target_density=0.25, shifts=DEMO_SHIFTS, blank_bits=True)
         self.assertEqual(length, 277)
         self.assertAlmostEqual(density, 0.2508165721162111, places=12)
-        coder = TextCoder(code_length=length, shifts=DEMO_SHIFTS)
+        coder = TextCoder(code_length=length, shifts=DEMO_SHIFTS, blank_bits=True)
         sight = coder.sight(self.cells, 21)
         self.assertEqual(len(sight.detectors), 12)
         self.assertEqual(sum(sight.counts.values()), 71)
@@ -65,10 +66,10 @@ class DemoLineTest(unittest.TestCase):
         self.assertEqual(np.flatnonzero(np.unpackbits(packed[21], count=length)).tolist(), list(DEMO_ONES))
 
     def test_unshifted_code(self) -> None:
-        length, density = TextCoder.fit_length(self.cells, target_density=0.25)
+        length, density = TextCoder.fit_length(self.cells, target_density=0.25, blank_bits=True)
         self.assertEqual(length, 277)
         self.assertAlmostEqual(density, 0.25159016675262164, places=12)
-        coder = TextCoder(code_length=length)
+        coder = TextCoder(code_length=length, blank_bits=True)
         sight = coder.sight(self.cells, 21)
         self.assertEqual(len(sight.detectors), 13)
         self.assertEqual(int(coder.ones(sight, 7).shape[0]), 81)
@@ -110,7 +111,7 @@ class KeyholeTest(unittest.TestCase):
     """Окно внимания в своих координатах: слой шириной w видит последние w символов."""
 
     def test_fields_end_at_cursor(self) -> None:
-        for width in (1, 2, 4, 8, 16, 32, 3, 9, 27, 81):
+        for width in (1, 2, 4, 8, 16, 32, 3, 9, 27, 81, 5, 25, 6, 10, 12, 36, 7):
             base = TextDetectorGrid.base_of(width)
             grid = TextDetectorGrid(width, TextDetectorGrid.ending_shifts(width), base=base)
             self.assertEqual(grid.widths[-1], width)
@@ -119,7 +120,11 @@ class KeyholeTest(unittest.TestCase):
                 self.assertEqual(len(active), 1)  # на слое — одно окно, оно кончается на последнем символе
                 self.assertEqual((active[0].first, active[0].last), (width - field, width))
         with self.assertRaises(ValueError):
-            TextDetectorGrid.ending_shifts(12)
+            TextDetectorGrid.ending_shifts(0)
+        # Любая ширина: слои — степени наименьшего основания; не степень — два слоя, 1 и ширина.
+        self.assertEqual([TextDetectorGrid.base_of(width) for width in (25, 36, 64, 81, 6, 10, 12, 7)], [5, 6, 2, 3, 6, 10, 12, 7])
+        self.assertEqual([TextDetectorGrid.widths_for(width, TextDetectorGrid.base_of(width)) for width in (25, 12, 64)],
+                         [(1, 5, 25), (1, 12), (1, 2, 4, 8, 16, 32, 64)])
         # Слои 1, 2, 4, … сдвинуты на половину шага, слои 1, 3, 9, … — без сдвига.
         self.assertEqual(TextDetectorGrid.ending_shifts(8), (1, 2, 4, 0))
         self.assertEqual(TextDetectorGrid.ending_shifts(27), (0, 0, 0, 0))
@@ -129,16 +134,36 @@ class KeyholeTest(unittest.TestCase):
     def test_fast_path_equals_direct(self) -> None:
         symbols = TextSymbols.split(TextSymbols.clean(TEXT))
         line = TextLine.of(symbols)
-        for width in (1, 2, 4, 8, 16, 3, 9, 27):
-            for detector_bits in (False, True):
-                coder = KeyholeTextCoder(width, code_length=256, detector_bits=detector_bits)
+        for width in (1, 2, 4, 8, 16, 3, 9, 27, 5, 6, 12, 25):
+            for detector_bits, blank_bits in ((False, False), (True, False), (False, True), (True, True)):
+                coder = KeyholeTextCoder(width, code_length=256, detector_bits=detector_bits, blank_bits=blank_bits)
                 fast = coder.encode(line.index, line.alphabet)
                 self.assertEqual(fast.shape, (len(symbols), 32))
                 for position in range(len(symbols)):
                     direct = coder.direct(symbols, position)
-                    self.assertTrue(np.array_equal(fast[position], direct[0]), (width, detector_bits, position))
+                    self.assertTrue(np.array_equal(fast[position], direct[0]), (width, detector_bits, blank_bits, position))
                 np.testing.assert_array_equal(coder.encode_symbols(symbols), fast)
                 np.testing.assert_array_equal(coder.last(symbols[:37]), fast[36:37])
+
+    def test_blank_symbols_light_no_symbol_bits(self) -> None:
+        """Непечатаемые символы (пробел, перевод строки, табуляция) бит символа не дают; их место остаётся занятым."""
+        self.assertEqual([is_blank(symbol) for symbol in (" ", "\n", "\t", "\f", "\u00a0", "\u200b", "а", ".", "-", "1", "x\u0304")],
+                         [True, True, True, True, True, True, False, False, False, False, False])
+        ones = lambda coder, text: int(np.bitwise_count(coder.last(list(text))).sum())  # noqa: E731
+        off, on = KeyholeTextCoder(4, code_length=1024, blank_bits=False), KeyholeTextCoder(4, code_length=1024, blank_bits=True)
+        self.assertEqual((ones(off, "а б"), ones(on, "а б")), (3 + 1, 3 + 2 + 1))  # пробел стоит на расстоянии 1: его два бита пропали
+        self.assertEqual((ones(off, " "), ones(off, "\n"), ones(off, " \n\t")), (0, 0, 0))  # одни непечатаемые — код пуст
+        # Место пробела занято: «а» за пробелом дальше от курсора, чем «а» вплотную, и видна меньшему числу слоёв.
+        self.assertEqual((ones(off, "аб"), ones(off, "а б"), ones(off, "а  б")), (3 + 2, 3 + 1, 3 + 1))
+        self.assertFalse(np.array_equal(off.last(list("аб")), off.last(list("а б"))))
+        # В коде строки от пробела остаются только биты окон — детекторов места.
+        coder = TextCoder(code_length=4096, alphabet_skip=False, blank_bits=False)
+        sight = coder.sight([" "], 0)  # строка из одного пробела: одно окно и один символ
+        self.assertEqual(sight.counts, {" ": 1})
+        windows = sorted(int(text_hash(detector.key) * 4096) for detector in sight.detectors)
+        self.assertEqual(coder.ones(sight, 1).tolist(), windows)
+        with_blank = TextCoder(code_length=4096, alphabet_skip=False, blank_bits=True)
+        self.assertEqual(with_blank.ones(sight, 1).shape[0], len(windows) + 1)
 
     def test_same_piece_same_code(self) -> None:
         """Одинаковый кусок текста даёт одинаковый код в любом месте; коды запоминают порядок ближних символов."""

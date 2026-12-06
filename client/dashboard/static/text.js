@@ -23,7 +23,7 @@
     const fetching = performance.now();
     model = await (await fetch('/api/model')).json();
     const fetched = performance.now();
-    $('status').textContent = `${model.book}: ${model.symbols.toLocaleString('ru')} символов, ${model.alphabet} разных; порог зажигания λ = ${model.lambda}`;
+    $('status').textContent = `${model.book}: ${model.symbols.toLocaleString('ru')} символов, ${model.alphabet} разных; порог зажигания точки ${model.lit_floor === undefined ? model.lambda : model.lit_floor}`;
     levels = model.levels.map((level, number) => ({
       ...level, number,
       y: new Int16Array(bytes(level.y)), x: new Int16Array(bytes(level.x)),
@@ -164,7 +164,7 @@
       body: JSON.stringify({text: text.slice(-256), final})})).json();
     if (number < drawn || !answer.ok) { if (!answer.ok) $('note').textContent = answer.error; return; }
     drawn = number;
-    sight = {text, ms: answer.ms, round: performance.now() - started, levels: answer.levels.map((level) => ({
+    sight = {text, ms: answer.ms, round: performance.now() - started, known: answer.known || null, levels: answer.levels.map((level) => ({
       ...level, lit: new Int32Array(bytes(level.lit)), values: new Float32Array(bytes(level.values)),
       fired: new Int32Array(bytes(level.fired)), firedLevels: new Float32Array(bytes(level.fired_levels)),
     }))};
@@ -227,7 +227,11 @@
     const drawing = performance.now() - started;
     const lit = sight.levels.map((level) => level.lit.length).join(' / ');
     const fired = sight.levels.map((level) => level.fired.length).join(' / ');
-    $('note').textContent = `отклик памяти ${sight.ms.toFixed(0)} мс (с дорогой ${sight.round.toFixed(0)} мс) · отрисовка ${drawing.toFixed(0)} мс · зажжено точек по уровням: ${lit} · сработало детекторов: ${fired}`;
+    // Правило «узнанный отрезок»: сколько последних символов набранного память знает; меньше нужного — она молчит.
+    const known = sight.known && sight.known.typed
+      ? `узнано у курсора ${sight.known.after} из ${sight.known.typed} символов${sight.known.silent ? ' — память молчит: такого в книге нет' : ''} · `
+      : '';
+    $('note').textContent = `${known}отклик памяти ${sight.ms.toFixed(0)} мс (с дорогой ${sight.round.toFixed(0)} мс) · отрисовка ${drawing.toFixed(0)} мс · зажжено точек по уровням: ${lit} · сработало детекторов: ${fired}`;
     // Мерки страницы для замеров: отклик памяти, дорога до страницы, отрисовка, число зажжённых точек.
     window.dampTextStats = {count: (window.dampTextStats ? window.dampTextStats.count : 0) + 1, text: sight.text,
       server: sight.ms, round: sight.round, paint: drawing, lit: sight.levels.map((level) => level.lit.length),
@@ -279,7 +283,7 @@
     const typed = Array.from(sight.text);
     levels.forEach((level, n) => {
       const answer = sight.levels[n];
-      level.statCell.textContent = `сходство ${answer.best.toFixed(2)}${answer.full ? '' : ' (вхождение)'} · мест ${answer.voters.toLocaleString('ru')} · точек ${answer.lit.length}${level.detectors ? ` · детекторов ${answer.fired.length}` : ''}`;
+      level.statCell.textContent = `сходство ${answer.best.toFixed(2)}${answer.full ? '' : ' (вхождение)'} · мест ${answer.voters.toLocaleString('ru')}${sight.known ? ` · узнано ${answer.span}` : ''} · точек ${answer.lit.length}${level.detectors ? ` · детекторов ${answer.fired.length}` : ''}`;
       const parts = [];
       const tail = typed.slice(-level.keyhole).map(shown).join('');
       answer.continuations.forEach((branch, index) => {
@@ -329,19 +333,22 @@
     const count = answer ? answer.lit.length : 0;
     const fired = level.detectors ? `, детекторов сработало ${answer ? answer.fired.length : 0} из ${level.detectors.toLocaleString('ru')}` : '';
     const zoomed = scale > level.fit * 1.01 ? ` · ×${(scale / level.fit).toFixed(1)}` : '';
+    // Карту зажигает код одной позиции — последней, чьё окно целиком внутри набранного (окна на весь текст и по центру).
+    const back = !answer || answer.lit_back === undefined || answer.lit_back === 0 ? ''
+      : answer.lit_back < 0 ? ' (окно ещё не заполнено набранным)' : ` (код позиции за ${answer.lit_back} симв. до курсора)`;
     level.title.innerHTML = '';
     level.title.append(document.createTextNode(`${level.name} · окно ${level.keyhole} `),
-      element('span', '', `— ${level.points.toLocaleString('ru')} точек из ${level.distinct.toLocaleString('ru')} кодов, на карте ${(100 * level.covered).toFixed(0)} % книги; зажжено ${count}${fired}${zoomed}`));
+      element('span', '', `— ${level.points.toLocaleString('ru')} точек из ${level.distinct.toLocaleString('ru')} кодов, на карте ${(100 * level.covered).toFixed(0)} % книги; зажжено ${count}${back}${fired}${zoomed}`));
     level.title.style.color = rgba(level.colour, 1);
     level.title.title = 'колесо — приблизить, тянуть — двигать, двойной щелчок — вся карта';
     level.lit = new Map();
     if (!answer) return;
-    const span = 1 - model.lambda;
+    const floor0 = model.lit_floor === undefined ? model.lambda : model.lit_floor, span = Math.max(1e-9, 1 - floor0);
     const size = Math.max(scale, 2.5);  // на уменьшенной карте зажжённая точка не мельче 2.5 пикселя
     const order = Array.from(answer.lit.keys()).sort((a, b) => answer.values[a] - answer.values[b]);
     const exact = [];
     for (const k of order) {
-      const p = answer.lit[k], value = (answer.values[k] - model.lambda) / span;
+      const p = answer.lit[k], value = Math.max(0, (answer.values[k] - floor0) / span);
       level.lit.set(p, answer.values[k]);
       const left = (level.x[p] + 0.5 - view.x) * scale - size / 2, top = (level.y[p] + 0.5 - view.y) * scale - size / 2;
       if (left < -size || top < -size || left > side || top > side) continue;

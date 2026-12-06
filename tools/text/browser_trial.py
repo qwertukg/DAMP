@@ -3,8 +3,10 @@
     python tools/text/browser_trial.py                    # http://127.0.0.1:8767/
     python tools/text/browser_trial.py --book книга.pdf   # положить ещё один текст рядом со страницей
 
-Счёта здесь нет: программа только отдаёт файлы — страницу (client/browser/: index.html, page.js, worker.js, engine.js)
-и тексты по ссылке book/<имя>.txt из папки data/text/browser/. Нормализацию, коды, индекс, достраивание и сравнение
+Счёта здесь нет: программа только отдаёт файлы — страницу (client/browser/: index.html, page.js, engine.js) и тексты по
+ссылке book/<имя>.txt из папки data/text/browser/; страница открывается со своей копией книги (?book=). Без программы
+страница тоже работает: двойной щелчок по client/browser/index.html — книга грузится по ссылке из интернета (gist), а
+если не загрузилась — кнопкой «файл с диска» или перетаскиванием в окно. Нормализацию, коды, индекс, достраивание и сравнение
 двух текстов считает сам браузер (engine.js — перенос system/damp/stimuli/text.py, encoding/text_code.py,
 cycle/text_levels.py и decode/text_votes.py). Раскладки и детекторов на этой странице нет.
 

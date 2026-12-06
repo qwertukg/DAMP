@@ -3,83 +3,135 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Нечёткий поиск в браузере</title>
+<title>Нечёткий поиск по книге</title>
 <link rel="icon" href="data:,">
 <style>
-  :root { --bg: #0d0f12; --card: #171a1f; --line: #2a2f37; --text: #e8eaed; --muted: #8b929c; --mono: Consolas, "DejaVu Sans Mono", "Courier New", monospace; }
+  :root {
+    --bg: #0d0f12; --card: #15181d; --field: #0f1216; --line: #262b33; --line-strong: #3a414c;
+    --text: #e8eaed; --muted: #8b929c; --faint: #5f6772; --accent: #f59e0b; --ok: #4ade80; --button: #253041; --button-hover: #2d3b50;
+    --mono: Consolas, "DejaVu Sans Mono", "Courier New", monospace;
+  }
   * { box-sizing: border-box; }
-  html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.4 "Segoe UI", Arial, sans-serif; }
-  header { display: flex; align-items: baseline; gap: 16px; padding: 8px 16px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
-  h1 { margin: 0; font-size: 18px; } h1 span { color: var(--muted); font-weight: 400; }
-  h2 { margin: 0 0 6px; font-size: 13px; font-weight: 600; } h2 span, .muted { color: var(--muted); font-weight: 400; }
-  .grow { flex: 1; }
-  .chip { display: inline-block; width: 11px; height: 11px; border-radius: 2px; margin: 0 5px 0 12px; vertical-align: -1px; }
-  main { display: flex; flex-direction: column; gap: 10px; padding: 10px 16px; }
-  .card { background: var(--card); border: 1px solid var(--line); border-radius: 8px; padding: 10px 12px; }
-  input[type=text], textarea { background: #0f1216; color: var(--text); border: 1px solid var(--line); border-radius: 6px; outline: none; }
-  input[type=text]:focus, textarea:focus { border-color: #4b5563; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 "Segoe UI", Arial, sans-serif; }
+  .muted { color: var(--muted); } .small { font-size: 12px; } .grow { flex: 1; }
+
+  header { display: flex; align-items: center; gap: 14px; padding: 10px 20px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 18px; font-weight: 600; }
+  .brand { display: flex; align-items: baseline; gap: 10px; }
+  #status { padding: 3px 10px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  #status.ready { color: var(--text); border-color: var(--line-strong); } #status.ready::before { content: "● "; color: var(--ok); }
+  #status.busy::before { content: "◌ "; color: var(--muted); }
+  #status.ask { color: var(--accent); border-color: var(--accent); }
+  #legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); }
+  .chip { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+
+  main { display: flex; flex-direction: column; gap: 12px; padding: 12px 20px 24px; max-width: 1440px; margin: 0 auto; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+  h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  .head .muted { font-size: 12px; }
+
+  input[type=text], input[type=number], textarea { background: var(--field); color: var(--text); border: 1px solid var(--line); border-radius: 6px; outline: none; }
+  input[type=text]:focus, input[type=number]:focus, textarea:focus { border-color: #4b5563; }
   .line { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
-  .line input[type=text] { flex: 1; min-width: 160px; padding: 6px 10px; font: 14px/1.35 var(--mono); }
-  #widths { flex: 0 0 230px !important; }
-  button { background: #253041; color: var(--text); border: 1px solid #3b4a61; border-radius: 6px; padding: 6px 14px; font: inherit; cursor: pointer; }
-  button:hover { background: #2d3b50; }
-  #built { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
-  #table { margin-top: 6px; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
-  #table th, #table td { padding: 1px 14px 1px 0; text-align: right; white-space: nowrap; }
-  #table th { color: var(--muted); font-weight: 400; } #table td:first-child, #table th:first-child { text-align: left; }
-  #input { width: 100%; height: 62px; resize: vertical; padding: 8px 10px; font: 18px/1.35 var(--mono); }
-  #ghost { margin-top: 8px; min-height: 34px; padding: 4px 10px; font: 24px/1.3 var(--mono); white-space: pre; overflow: hidden; background: #0f1216; border-radius: 6px; }
-  #ghost .key { margin-left: 14px; padding: 2px 6px; border: 1px solid var(--line); border-radius: 4px; color: var(--muted); font: 11px/1 "Segoe UI", Arial, sans-serif; vertical-align: 5px; }
-  #ghost .typed { color: var(--text); } #ghost .caret { display: inline-block; width: 2px; height: 24px; margin: 0 1px; background: #cbd5e1; vertical-align: -4px; }
-  #note { margin: 6px 0 0; color: var(--muted); font-size: 12px; }
-  #pair input { font-size: 16px !important; }
-  #closeness { margin-top: 8px; min-height: 20px; display: flex; flex-wrap: wrap; gap: 4px 22px; font-size: 13px; font-variant-numeric: tabular-nums; }
-  #closeness .name { font-weight: 600; } #closeness .value { margin: 0 6px; font: 600 15px/1.3 var(--mono); }
-  #rows { display: grid; grid-template-columns: max-content max-content 1fr; gap: 4px 16px; align-items: baseline; }
+  .line + .line { margin-top: 8px; }
+  #link { flex: 1; min-width: 240px; padding: 6px 10px; font: 13px/1.35 var(--mono); }
+  #widths { width: 130px; padding: 5px 8px; font: 13px/1.35 var(--mono); }
+  #gate { width: 3.4em; padding: 5px 6px; font: 13px/1.35 var(--mono); }
+  .setting { color: var(--muted); font-size: 13px; display: inline-flex; align-items: center; gap: 6px; }
+  button, .button { background: var(--button); color: var(--text); border: 1px solid #3b4a61; border-radius: 6px; padding: 6px 14px; font: inherit; cursor: pointer; }
+  button:hover, .button:hover { background: var(--button-hover); }
+  #filePick input { display: none; }
+  #filePick.ask { border-color: var(--accent); color: var(--accent); box-shadow: 0 0 0 2px rgba(245, 158, 11, .25); }
+  #memory { margin-top: 10px; font-size: 13px; font-variant-numeric: tabular-nums; }
+  #memory b { font-weight: 600; }
+  details { margin-top: 6px; }
+  summary { cursor: pointer; color: var(--muted); font-size: 12px; user-select: none; width: max-content; }
+  summary:hover { color: var(--text); }
+  #built, #howItWorks { margin: 8px 0 0; color: var(--muted); font-size: 12px; max-width: 1100px; }
+  #table { margin-top: 8px; border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; }
+  #table th, #table td { padding: 2px 18px 2px 0; text-align: left; white-space: nowrap; }
+  #table th { color: var(--muted); font-weight: 400; border-bottom: 1px solid var(--line); }
+
+  #input { display: block; width: 100%; height: 66px; resize: vertical; padding: 8px 12px; font: 18px/1.35 var(--mono); }
+  #ghost { margin-top: 10px; min-height: 46px; padding: 8px 12px; font: 24px/1.3 var(--mono); white-space: pre; overflow: hidden; background: var(--field); border: 1px solid var(--line); border-radius: 6px; }
+  #ghost .quiet { color: var(--faint); font: 14px/30px "Segoe UI", Arial, sans-serif; }
+  #ghost .typed { color: var(--text); }
+  .fixed { color: var(--accent); text-decoration: underline; text-underline-offset: 4px; }
+  #ghost .caret { display: inline-block; width: 2px; height: 24px; margin: 0 1px; background: #cbd5e1; vertical-align: -4px; }
+  kbd, #ghost .key { display: inline-block; padding: 1px 6px; border: 1px solid var(--line-strong); border-bottom-width: 2px; border-radius: 4px; color: var(--muted); font: 11px/1.4 "Segoe UI", Arial, sans-serif; }
+  #ghost .key { margin: 0 10px; vertical-align: 5px; }
+  #note { display: flex; flex-wrap: wrap; gap: 6px 8px; margin-top: 8px; min-height: 22px; font-size: 12px; font-variant-numeric: tabular-nums; }
+  .tag { padding: 1px 8px; border-radius: 999px; border: 1px solid var(--line); color: var(--muted); }
+  .tag.known { color: var(--text); } .tag.known::before { content: "● "; color: var(--ok); }
+  .tag.silent { color: var(--muted); } .tag.silent::before { content: "○ "; }
+  .tag.fixes { color: var(--accent); border-color: rgba(245, 158, 11, .5); }
+  .keys { margin: 8px 0 0; color: var(--muted); font-size: 12px; }
+
+  #rows { display: grid; grid-template-columns: max-content max-content 1fr; gap: 6px 18px; align-items: baseline; }
   #rows .name { font-weight: 600; white-space: nowrap; }
   #rows .stat { color: var(--muted); font-size: 12px; white-space: nowrap; font-variant-numeric: tabular-nums; }
   #rows .branches { font: 17px/1.3 var(--mono); white-space: pre; overflow: hidden; }
-  #rows .tail { color: #6b7280; } #rows .sep { color: #3b424d; }
+  #rows .tail { color: #6b7280; } #rows .sep { color: #3b424d; } #rows .quiet { color: var(--faint); font: 13px "Segoe UI", Arial, sans-serif; }
+
+  #pair input { flex: 1; min-width: 200px; padding: 6px 10px; font: 16px/1.35 var(--mono); }
+  #closeness { margin-top: 10px; min-height: 20px; display: flex; flex-wrap: wrap; gap: 4px 24px; font-size: 13px; font-variant-numeric: tabular-nums; }
+  #closeness .name { font-weight: 600; } #closeness .value { margin: 0 6px; font: 600 15px/1.3 var(--mono); }
 </style>
 </head>
 <body>
 <header>
-  <h1>Нечёткий поиск в браузере <span>· пробный вариант</span></h1>
-  <span id="status" class="muted">текст не загружен</span>
+  <div class="brand"><h1>Нечёткий поиск по книге</h1><span class="muted small">DAMP · всё считается в браузере</span></div>
+  <span id="status" class="busy">книга не загружена</span>
   <span class="grow"></span>
-  <span id="legend"></span>
+  <div id="legend"></div>
 </header>
 <main>
   <section class="card">
-    <h2>Текст <span>берётся по ссылке или с диска и кодируется прямо здесь, в браузере: сервер только отдаёт файлы. Карт и детекторов нет — поиску они не нужны</span></h2>
+    <div class="head"><h2>Книга</h2><span class="muted">по ссылке или с диска; память строится прямо здесь, сервер не нужен</span></div>
     <div class="line">
-      <input id="link" type="text" spellcheck="false" autocomplete="off" placeholder="ссылка на текст UTF-8…">
-      <input id="widths" type="text" spellcheck="false" autocomplete="off" title="ширины окон внимания: степени двойки (слои 1, 2, 4, …) и тройки (слои 1, 3, 9, …)">
+      <input id="link" type="text" spellcheck="false" autocomplete="off" placeholder="ссылка на текст в UTF-8…" aria-label="ссылка на текст">
       <button id="load">Загрузить</button>
-      <label class="muted">или файл с диска <input id="file" type="file" accept=".txt,text/plain"></label>
+      <label id="filePick" class="button">Файл с диска…<input id="file" type="file" accept=".txt,text/plain"></label>
+      <span class="muted small">или перетащите файл в окно</span>
     </div>
-    <p id="built"></p>
-    <table id="table"></table>
+    <div class="line">
+      <label class="setting" title="ширины окон внимания — по уровню на число; слои окна — степени наименьшего основания ширины (16 — 1·2·4·8·16, 27 — 1·3·9·27). Применяется при загрузке (Enter)">уровни: окна <input id="widths" type="text" spellcheck="false" autocomplete="off"></label>
+      <label class="setting" title="правило молчания: память говорит, когда узнала у курсора отрезок набранного не короче этого числа символов (или всё набранное, если оно короче); иначе такого в книге нет — она молчит. 0 — говорит всегда. Меняется сразу, без перестройки памяти">молчит, пока не узнала <input id="gate" type="number" min="0" max="64" step="1"> символов</label>
+    </div>
+    <div id="memory" class="muted">память ещё не построена</div>
+    <details id="more">
+      <summary>как устроена память</summary>
+      <p id="howItWorks"></p>
+      <p id="built"></p>
+      <table id="table"></table>
+    </details>
   </section>
+
   <section class="card">
-    <h2>Набор <span>память достраивает то, что стоит после курсора: чем дальше и чем слабее совпадение — тем прозрачнее; цвет символа — самый узкий уровень, который его тоже достроил; Tab — принять продолжение</span></h2>
-    <textarea id="input" spellcheck="false" autocomplete="off" placeholder="набирайте текст…"></textarea>
-    <div id="ghost"></div>
-    <p id="note"></p>
+    <div class="head"><h2>Набор</h2><span class="muted">память узнаёт набранное и достраивает его с обеих сторон — что стояло перед ним и что после</span></div>
+    <textarea id="input" spellcheck="false" autocomplete="off" placeholder="набирайте текст — например, «князь андрей»" aria-label="набранный текст"></textarea>
+    <div id="ghost" aria-live="polite"></div>
+    <div id="note"></div>
+    <p class="keys"><kbd>Tab</kbd> принять строку справа · <kbd>Shift</kbd>+<kbd>Tab</kbd> — слева · <kbd>Ctrl</kbd>+<kbd>Z</kbd> отменить ·
+      <span class="fixed">подчёркнуто</span> — исправлено по книге (наведите — что было набрано) · ярче — увереннее; цвет — самый узкий уровень, который тоже это достроил</p>
   </section>
+
   <section class="card">
-    <h2>Сравнение двух текстов <span>близость кодов по уровням: уровень сравнивает окна, которые кончаются в конце каждого текста, — окно W видит последние W символов; 1.00 — коды совпали</span></h2>
+    <div class="head"><h2>Уровни</h2><span class="muted">что достраивает каждый уровень: серым — набранное, цветом — достроенное перед ним и после него, от сильного к слабому; «узнано» — сколько символов набранного у курсора уровень нашёл в книге</span></div>
+    <div id="rows"></div>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>Сравнение двух текстов</h2><span class="muted">насколько похожи коды концов двух текстов на каждом уровне — что видит окно уровня у последнего символа; 1.00 — коды совпали</span></div>
     <div id="pair" class="line">
-      <input id="first" type="text" spellcheck="false" autocomplete="off" placeholder="первый текст…">
-      <input id="second" type="text" spellcheck="false" autocomplete="off" placeholder="второй текст…">
+      <input id="first" type="text" spellcheck="false" autocomplete="off" placeholder="первый текст…" aria-label="первый текст">
+      <input id="second" type="text" spellcheck="false" autocomplete="off" placeholder="второй текст…" aria-label="второй текст">
     </div>
     <div id="closeness"></div>
   </section>
-  <section class="card">
-    <h2>Уровни <span>окно внимания кончается на курсоре; серым — что видит окно, цветом — продолжения уровня от сильного к слабому</span></h2>
-    <div id="rows"></div>
-  </section>
 </main>
+<script src="engine.js"></script>
 <script src="page.js"></script>
 </body>
 </html>

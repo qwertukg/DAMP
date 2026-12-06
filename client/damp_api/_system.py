@@ -184,12 +184,12 @@ class System:
         return TrainedLadder.train(int(count), map_points=map_points, decay=float(decay))
 
     # ------------------------------------------------------------------ текст (опыт: метод автора проекта)
-    def book_memory(self, path=None, *, widths=None, map_points=None):  # noqa: ANN001, ANN201
+    def book_memory(self, path=None, *, widths=None, map_points=None, windows=None):  # noqa: ANN001, ANN201
         """Память книги по уровням (вне статьи по способу кодирования; раскладка — §5, активация карты — §6.1): код
         каждой позиции в окне внимания, карта образцов на каждую ширину окна, путь набранного текста."""
         from damp.cycle.text_levels import BookMemory
 
-        return BookMemory.build(path, widths=widths, map_points=map_points)
+        return BookMemory.build(path, widths=widths, map_points=map_points, windows=windows)
 
     def book_text(self, path=None):  # noqa: ANN001, ANN201
         """Текст книги как есть, до нормализации (PDF — через pdftotext): его читает страница поиска в браузере."""

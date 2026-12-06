@@ -714,7 +714,8 @@ class TrainedBook(_Part):
         """Карты уровней для показа (§5): ячейки точек, их куски текста и сколько мест книги хранит каждая.
 
         Args:
-            tail: сколько последних символов окна показывать у точки (не больше ширины окна уровня).
+            tail: сколько символов окна показывать у точки: у окон у курсора — последние (не больше ширины окна
+                уровня), у окон по центру и на всём тексте — символы по обе стороны от места точки.
 
         Returns:
             Кортеж `TextLevelMap` — по одной на уровень, от узкого окна к широкому.
@@ -724,7 +725,6 @@ class TrainedBook(_Part):
         found = []
         for number, level in enumerate(memory.levels):
             cells = level.cells()
-            shown = min(int(tail), level.width)
             counts = level.starts[level.point_code + 1] - level.starts[level.point_code]
             found.append(TextLevelMap(
                 keyhole=int(level.width),
@@ -733,7 +733,7 @@ class TrainedBook(_Part):
                 columns=int(level.memory.layout.width),
                 y=np.asarray(cells[:, 0], dtype=np.int32),
                 x=np.asarray(cells[:, 1], dtype=np.int32),
-                tails=tuple("".join(memory.shown(symbol) for symbol in memory.context(int(position), shown))
+                tails=tuple("".join(memory.shown(symbol) for symbol in memory.seen(level, int(position), int(tail)))
                             for position in level.point_position.tolist()),
                 labels=np.asarray(memory.line.index[level.point_position], dtype=np.int32),
                 places=np.asarray(counts, dtype=np.int32),
@@ -785,10 +785,12 @@ class TrainedBook(_Part):
                                         for branch in level.branches),
                     fired_detector=np.asarray(level.fired_detector, dtype=np.int32),
                     fired_level=np.asarray(level.fired_level, dtype=np.float32),
+                    known=int(level.span), lit_back=int(level.lit_back),
                 )
                 for level in found.levels
             ),
             seconds=float(found.seconds),
+            known=int(found.known), compared=int(found.compared), silent=bool(found.silent),
         )
 
     def compare(self, first: str, second: str) -> tuple[TextLevelCloseness, ...]:

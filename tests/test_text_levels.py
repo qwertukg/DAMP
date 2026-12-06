@@ -92,15 +92,18 @@ class BookMemoryTest(unittest.TestCase):
         self.assertEqual(set(wide.branches[0].strength), {1.0})
         self.assertEqual(middle.branches[0].text, "ний ")
         self.assertLessEqual(len(narrow.branches[0].symbols), 2)
-        for level in sight.levels:
+        for level, seen in zip(self.memory.levels, sight.levels):
+            level, seen = seen, level  # seen — уровень памяти, level — его отклик
             self.assertGreater(level.lit_point.shape[0], 0)
-            self.assertTrue(np.all(level.lit_value >= float(settings.TEXT_ACTIVATION_LAMBDA)))
+            self.assertTrue(np.all(level.lit_value >= seen.lit_floor))
             self.assertAlmostEqual(float(level.lit_value.max()), 1.0, places=6)  # точка с этим кодом есть на карте
 
     def test_detectors_fire_from_lit_points(self) -> None:
         """Над каждой картой стоят детекторы статьи (§6.4); срабатывают те, у кого энергия зажжённых точек поля не ниже
-        доли μ_d собственной энергии (§6.5). Срабатывания сверены с прямым счётом по центрам и радиусам."""
-        threshold, floor = float(settings.TEXT_ACTIVATION_LAMBDA), float(settings.LADDER_DETECTOR_THRESHOLD)
+        доли μ_d собственной энергии (§6.5); точка идёт в счёт детектора, если её сходство не ниже порога его слоя
+        (TEXT_LAYER_ACTIVATION). Пороги слоёв — TEXT_DETECTOR_THRESHOLDS. Срабатывания сверены с прямым счётом по
+        центрам и радиусам."""
+        floor = float(settings.LADDER_DETECTOR_THRESHOLD)
         sight = self.memory.see("Широкие детекторы видят даль")
         fired_total = 0
         for level, seen in zip(self.memory.levels, sight.levels):
@@ -109,20 +112,24 @@ class BookMemoryTest(unittest.TestCase):
             self.assertEqual(level.fields.shape, (len(detectors), level.points))
             layers = np.asarray(level.detectors.layer_index)
             self.assertTrue(np.all(np.diff(layers) >= 0))  # детекторы идут по слоям
-            activation = np.zeros(level.points)
-            activation[seen.lit_point] = seen.lit_value
+            thresholds = level.detectors.layer_thresholds
+            self.assertTrue(set(thresholds) <= {float(value) for value in settings.TEXT_DETECTOR_THRESHOLDS})
+            similarity = np.zeros(level.points)
+            similarity[seen.lit_point] = seen.lit_value
             cells = level.cells().astype(np.float64)
             energy = np.asarray(level.memory.energies, dtype=np.float64)
             weight = np.where(energy >= float(settings.ACTIVATION_ENERGY_THRESHOLD), energy, 0.0)
             expected = []
             for number, detector in enumerate(detectors):
+                own = thresholds[int(layers[number])]  # порог активации — порог слоя детектора
+                activation = np.where(similarity >= own, similarity, 0.0)
                 inside = np.hypot(cells[:, 0] - detector.center[0], cells[:, 1] - detector.center[1]) <= detector.radius
                 value = float((activation[inside] * weight[inside]).sum() / detector.energy)
                 if value >= floor:
                     expected.append((number, value))
             self.assertEqual(seen.fired_detector.tolist(), [number for number, _ in expected])
             np.testing.assert_allclose(seen.fired_level, [value for _, value in expected], rtol=1e-5)
-            self.assertTrue(np.all(seen.lit_value >= threshold))
+            self.assertTrue(np.all(seen.lit_value >= level.lit_floor))
             fired_total += len(expected)
         self.assertGreater(fired_total, 0)  # кусок книги зажигает хотя бы один детектор
         foreign = self.memory.see("漢字漢字 漢字")
@@ -179,6 +186,41 @@ class BookMemoryTest(unittest.TestCase):
         other = self.memory.closeness("проверка", "детектор")[-1].similarity
         self.assertTrue(0.0 < other < found[-1].similarity)
         self.assertTrue(all(level.similarity < 0.2 for level in self.memory.closeness("проверка", "шум")))
+
+    def test_typed_part_of_unfilled_window_is_compared_exactly(self) -> None:
+        """Правила «непечатаемые символы без бит» и «набранная часть незаполненного окна сравнивается точно» (оба
+        выключены настройками): с первым место книги перед пробелом подходит по вхождению наравне с местом после него,
+        и память предлагает пробел ещё раз; второе это исправляет — прощается только ненабранное."""
+        text = BOOK.lower()
+        path = Path(self.folder.name) / "book.txt"
+        rules = {"TEXT_DETECTORS": False, "TEXT_BLANK_SYMBOL_BITS": False, "TEXT_UNFILLED_EXACT": True}
+        with settings.overridden(rules), LOGGER.quiet():
+            memory = BookMemory.build(path, widths=(16,), map_points=400)
+        try:
+            for word in ("детекторы", "раскладка", "окно"):
+                typed = word + " "
+                with settings.overridden(rules):
+                    wide = memory.see(typed).levels[-1]
+                self.assertFalse(wide.full)
+                self.assertEqual((wide.best, wide.voters), (1.0, text.count(typed)))
+                self.assertFalse(wide.branches[0].symbols[0].isspace())
+                with settings.overridden({**rules, "TEXT_UNFILLED_EXACT": False}):  # чистое вхождение
+                    loose = memory.see(typed).levels[-1]
+                self.assertGreater(loose.voters, wide.voters)
+                self.assertEqual(loose.branches[0].symbols[0], " ")
+            # Без пробела в конце правило ничего не меняет.
+            with settings.overridden(rules):
+                exact = memory.see("раскладк").levels[-1]
+            with settings.overridden({**rules, "TEXT_UNFILLED_EXACT": False}):
+                loose = memory.see("раскладк").levels[-1]
+            self.assertEqual((exact.voters, exact.branches), (loose.voters, loose.branches))
+        finally:
+            memory.release()
+        # Как настроено сейчас: пробел — обычный символ, после него находятся только места, где он стоит.
+        self.assertTrue(bool(settings.TEXT_BLANK_SYMBOL_BITS))
+        usual = self.memory.see("детекторы ").levels[-1]
+        self.assertEqual((usual.best, usual.voters), (1.0, text.count("детекторы ")))
+        self.assertFalse(usual.branches[0].symbols[0].isspace())
 
     def test_unfinished_keyhole_is_compared_by_inclusion(self) -> None:
         """Пока набрано меньше ширины окна, все места книги, где стоит набранное, подходят одинаково (вхождение)."""

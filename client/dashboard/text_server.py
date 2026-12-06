@@ -56,6 +56,10 @@ class BookData:
             "symbols": book.symbols,
             "alphabet": len(book.alphabet),
             "lambda": float(settings["TEXT_ACTIVATION_LAMBDA"]),
+            # С какого сходства точка карты зажжена (TextLevel.lit_floor): при своём пороге у слоя детекторов — самый
+            # низкий порог слоёв, иначе λ_a. От него страница считает яркость зажжённой точки.
+            "lit_floor": float(min(settings["TEXT_DETECTOR_THRESHOLDS"])) if settings["TEXT_LAYER_ACTIVATION"]
+            and settings["TEXT_DETECTOR_THRESHOLDS"] else float(settings["TEXT_ACTIVATION_LAMBDA"]),
             "detector_threshold": float(settings["ACTIVATION_DETECTOR_THRESHOLD"]),
             "reach": float(settings["TEXT_COMPLETE_REACH"]),
             "floor": float(settings["TEXT_COMPLETE_FLOOR"]),
@@ -92,6 +96,8 @@ class BookData:
             "ok": True,
             "ms": 1000.0 * sight.seconds,
             "symbols": len(sight.symbols),
+            # Правило «узнанный отрезок»: сколько символов узнано у курсора, сколько сверялось, молчит ли память.
+            "known": {"after": sight.known, "typed": sight.compared, "silent": sight.silent} if sight.compared else None,
             "levels": [
                 {
                     "keyhole": level.keyhole,
@@ -103,6 +109,8 @@ class BookData:
                     "values": packed(level.lit_value, "<f4"),
                     "fired": packed(level.fired_detector, "<i4"),
                     "fired_levels": packed(level.fired_level, "<f4"),
+                    "span": level.known,
+                    "lit_back": level.lit_back,
                     "continuations": [{"symbols": list(branch.symbols), "strength": [round(value, 4) for value in branch.strength]}
                                       for branch in level.continuations],
                 }
@@ -119,11 +127,12 @@ class BookServer:
     """Память книги и сервер страницы на этом компьютере (адрес 127.0.0.1: снаружи недоступен)."""
 
     def __init__(self, damp: Damp, *, book: str | None = None, widths: tuple[int, ...] | None = None,
-                 map_points: int | None = None, port: int | None = None) -> None:
+                 map_points: int | None = None, port: int | None = None, windows: str | None = None) -> None:
         self._damp = damp
         self._path = book
         self._widths = widths
         self._map_points = map_points
+        self._windows = windows
         self._host = str(damp.settings["DASHBOARD_HOST"])
         self._port = int(damp.settings["TEXT_DASHBOARD_PORT"] if port is None else port)
         self._book: TrainedBook | None = None
@@ -136,7 +145,7 @@ class BookServer:
 
     def prepare(self) -> TrainedBook:
         """Построить память книги (карты — из кеша шагов, если такая книга уже раскладывалась) и собрать карты для страницы."""
-        self._book = self._damp.cycle.book(self._path, widths=self._widths, map_points=self._map_points)
+        self._book = self._damp.cycle.book(self._path, widths=self._widths, map_points=self._map_points, windows=self._windows)
         self._model = encoded(BookData.model(self._book, self._book.maps(), self._damp.settings))
         return self._book
 

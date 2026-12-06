@@ -88,8 +88,11 @@ class Commands:
             "book", help="дашборд текста: скармливаем книгу — набираем текст — достраивание и зажжённые точки карт уровней"
         )
         book.add_argument("--book", type=str, default=None, help="файл книги: текст UTF-8 или PDF с текстовым слоем; по умолчанию TEXT_BOOK_PATH")
-        book.add_argument("--widths", type=int, nargs="+", default=None, help="ширины окон внимания уровней (степени двойки или тройки); по умолчанию TEXT_KEYHOLE_WIDTHS")
+        book.add_argument("--widths", type=int, nargs="+", default=None, help="ширины окон внимания уровней, любые числа; по умолчанию TEXT_KEYHOLE_WIDTHS")
         book.add_argument("--map-points", type=int, default=None, help="предел точек карты уровня; по умолчанию TEXT_MAP_POINTS")
+        book.add_argument("--windows", choices=("cursor", "text", "centre"), default=None,
+                          help="где лежат окна: cursor — у курсора, text — на всём тексте, как в методе автора, centre — по центру "
+                               "позиции, как на странице в браузере; по умолчанию TEXT_WINDOWS")
         book.add_argument("--port", type=int, default=s["TEXT_DASHBOARD_PORT"])
         book.add_argument("--no-browser", action="store_true", help="не открывать страницу в браузере")
         book.add_argument("--maps", action="store_true", help="только картинки карт уровней в data/text/maps/")
@@ -179,7 +182,7 @@ class Commands:
         from dashboard.text_server import BookServer
 
         widths = None if args.widths is None else tuple(args.widths)
-        server = BookServer(self.damp, book=args.book, widths=widths, map_points=args.map_points, port=args.port)
+        server = BookServer(self.damp, book=args.book, widths=widths, map_points=args.map_points, port=args.port, windows=args.windows)
         print("book: строю память книги (карты уровней — из кеша, если такая книга уже раскладывалась)…", flush=True)
         book = server.prepare()
         print(f"book: {book.book} — символов {book.symbols}, разных {len(book.alphabet)}, окна уровней {list(book.keyholes)}", flush=True)

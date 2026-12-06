@@ -771,6 +771,10 @@ class TextLevelSight:
         continuations: продолжения от сильного к слабому (`TextContinuation`).
         fired_detector: сработавшие детекторы карты (§6.5; numpy, номера детекторов `TextLevelMap`).
         fired_level: их уровни активации E(d) — не ниже порога μ_d.
+        known: окна на весь текст и по центру — сколько последних символов набранного уровень узнал (правило ответа
+            «узнанный отрезок»; без правила — сколько сверялось).
+        lit_back: за сколько символов до курсора стоит позиция, чей код зажигает карту (окна на весь текст и по
+            центру: последняя позиция, чьё окно целиком внутри набранного); −1 — окно ещё не заполнено.
     """
 
     keyhole: int
@@ -783,6 +787,8 @@ class TextLevelSight:
     continuations: tuple[TextContinuation, ...]
     fired_detector: object = None
     fired_level: object = None
+    known: int = 0
+    lit_back: int = 0
 
 
 @dataclass(frozen=True)
@@ -793,11 +799,18 @@ class TextSight:
         symbols: символы набранного текста (буквы — строчные, как в книге).
         levels: отклик каждого уровня (`TextLevelSight`).
         seconds: сколько секунд занял отклик.
+        known: сколько последних символов набранного узнал хоть один уровень (правило «узнанный отрезок»; 0 — правило
+            не действует: окна у курсора или `TEXT_STRETCH = false`).
+        compared: сколько символов набранного сверялось (не больше `TEXT_FIT_SYMBOLS`).
+        silent: память молчит — ни один уровень не узнал `TEXT_GATE` символов подряд; продолжений нет.
     """
 
     symbols: tuple[str, ...]
     levels: tuple[TextLevelSight, ...]
     seconds: float
+    known: int = 0
+    compared: int = 0
+    silent: bool = False
 
 
 @dataclass(frozen=True)
