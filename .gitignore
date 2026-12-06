@@ -27,3 +27,5 @@ docs/api/
 
 # Токен Hugging Face для страницы графа (берётся из .env скриптом tools/text/hf_token_page.py)
 client/browser-graph/*.local.js
+
+graphs/
