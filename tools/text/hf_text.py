@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import io
 import json
+import re
 import sys
 import time
 import urllib.error
@@ -148,6 +149,19 @@ def describe(dataset: str, config: str | None = None, split: str | None = None, 
             "partial": bool(listing.get("partial")), "bytes": sum(f.get("size", 0) for f in files)}
 
 
+REPLY = re.compile(r">>\d+\s*")  # ссылка-ответ форума («>>128») — разметка, не текст
+
+
+def pluck(value, parts: list[str]) -> list[str]:
+    """Строки вложенного столбца по пути листа Parquet («posts.list.element.comment.text» → тексты всех постов строки)."""
+    if not parts:
+        return [value] if isinstance(value, str) else []
+    head, rest = parts[0], parts[1:]
+    if head == "list" and rest[:1] == ["element"]:
+        return [s for item in (value or []) for s in pluck(item, rest[1:])]
+    return pluck((value or {}).get(head) if isinstance(value, dict) else None, rest)
+
+
 def texts(info: dict, offset: int = 0, reserve: bool = False) -> Iterator[tuple[str, int]]:
     """Тексты раздела по порядку строк, начиная со строки offset: (текст, номер строки). Целые файлы и группы строк до
     offset пропускаются по их сведениям, не скачиваясь. reserve — не отдавать последнюю группу строк последнего файла:
@@ -169,7 +183,13 @@ def texts(info: dict, offset: int = 0, reserve: bool = False) -> Iterator[tuple[
                 row += rows
                 continue
             for batch in shard.iter_batches(row_groups=[group], columns=[info["column"]], batch_size=256, use_threads=False):
+                nested = info["column"].split(".")[1:]  # вложенный столбец (2ch: посты треда) — строки склеиваются построчно
                 for value in batch.column(0).to_pylist():
+                    if nested:
+                        parts = [t.strip() for t in pluck(value, nested) if isinstance(t, str)]
+                        if info.get("drop_replies"):
+                            parts = [REPLY.sub("", t).strip() for t in parts]
+                        value = "\n".join(t for t in parts if t)
                     if row >= offset and isinstance(value, str) and value.strip():
                         yield value.strip(), row
                     row += 1
@@ -186,10 +206,12 @@ def main() -> None:
     parser.add_argument("--out", help="файл (по умолчанию — stdout)")
     parser.add_argument("--marks", action="store_true", help="по ходу ленты — в stderr {mark: строка, chars} раз в ~1 млн символов")
     parser.add_argument("--reserve-test", action="store_true", help="не отдавать последнюю группу строк последнего файла (там постоянный проверочный набор)")
+    parser.add_argument("--drop-replies", action="store_true", help="вырезать ссылки-ответы форума «>>число» (2ch)")
     parser.add_argument("--files", help="часть файлов раздела «начало:конец» (как срез Python): большой раздел — в несколько полос, строки считаются внутри части")
     args = parser.parse_args()
     info = describe(args.dataset, args.config, args.split, args.column)
     info["reserve_url"] = info["files"][-1]["url"]
+    info["drop_replies"] = args.drop_replies
     if args.files:
         start, _, stop = args.files.partition(":")
         info["files"] = info["files"][int(start) if start else None:int(stop) if stop else None]

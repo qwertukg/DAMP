@@ -17,7 +17,7 @@
 //        (датасеты вперемешку по жанрам: три полосы читают разные; стоп — когда качество постоянного набора не растёт)
 //   POST /api/graph/add   {label, dataset, config, split, limit} → датасет в очередь
 //   POST /api/graph/see   {text, recall} → ответ
-//   POST /api/graph/word  {text, prefix, share, top} → граф набираемого слова (начала слева, продолжения до конца слова)
+//   POST /api/graph/word  {text, leftText, share, top, depth} → граф набираемого слова: слева и справа на depth символов
 //   POST /api/graph/quiet {}       → 15 с новые куски не идут в граф (страница набирает — ответы без очереди)
 //   POST /api/graph/save  {name}    → data/text/graph/<name>.dgraph (частями — файл может быть больше 4 ГБ;
 //                                     {whole: true} — одним куском, как прежде, до 4 ГБ)
@@ -228,6 +228,8 @@ async function read(item) {
   if (item.config) argv.push('--config', item.config);
   if (item.split) argv.push('--split', item.split);
   if (item.files) argv.push('--files', item.files);
+  if (item.column) argv.push('--column', item.column);  // вложенный текст (2ch: posts.list.element.comment.text)
+  if (item.dropReplies) argv.push('--drop-replies');  // без ссылок-ответов «>>число»
   const knownKey = Object.keys(state.positions).find((k) => k.startsWith(`${item.dataset}|`) && (!item.config || k.split('|')[1] === item.config) && (!item.split || k.split('|')[2] === item.split)
     && (k.split('|')[3] || '') === filesTag(item));
   offset = knownKey ? state.positions[knownKey] : 0;
@@ -253,10 +255,12 @@ async function read(item) {
   let pending = '';
   const dispatch = async (text, last) => {
     if (flights.length >= 2) await flights.shift();
-    while (state.hold) await state.hold;  // граф сохраняется — подождать
-    // На странице набирают («проверить», граф слова): пока шли запросы за последние PROBE_QUIET мс, новые куски не идут —
-    // иначе каждый шаг ответа ждёт, пока потоки доучат очередной кусок (ответ из 24 символов шёл 12 с).
-    while (Date.now() < state.probeUntil) await new Promise((resolve) => setTimeout(resolve, Math.max(50, state.probeUntil - Date.now())));
+    // Граф сохраняется (state.hold) или на странице набирают («проверить», граф слова: запросы за последние PROBE_QUIET мс) —
+    // новые куски не идут: иначе каждый шаг ответа ждёт, пока потоки доучат очередной кусок (ответ из 24 символов шёл 12 с).
+    // Оба условия — в одном цикле: кусок, дождавшийся конца паузы, не должен войти посреди сохранения.
+    while (state.hold || Date.now() < state.probeUntil) {
+      if (state.hold) await state.hold; else await new Promise((resolve) => setTimeout(resolve, Math.max(50, state.probeUntil - Date.now())));
+    }
     item.read += text.length;
     flights.push(call({type: 'chunk', text, source: item.id, last}).then((answer) => { showStats(answer.stats); }));
   };
@@ -372,7 +376,7 @@ const server = http.createServer(async (request, response) => {
     }
     if (url.pathname === '/api/graph/word') {  // граф слова для карточки страницы
       if (!state.started) throw new Error('графа нет');
-      const answer = await call({type: 'word', text: String(data.text || ''), prefix: typeof data.prefix === 'string' ? data.prefix : undefined, share: Number(data.share ?? 0.03), top: Number(data.top ?? 8)});
+      const answer = await call({type: 'word', text: String(data.text || ''), leftText: typeof data.leftText === 'string' ? data.leftText : undefined, share: Number(data.share ?? 0.03), top: Number(data.top ?? 5), depth: Number(data.depth ?? 8), nodes: Number(data.nodes ?? 40), whole: Boolean(data.whole)});
       return send(response, 200, answer.result);
     }
     if (url.pathname === '/api/graph/save') return send(response, 200, await save(data.name, Boolean(data.whole)));

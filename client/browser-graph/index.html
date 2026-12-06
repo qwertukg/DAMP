@@ -68,7 +68,7 @@
   #probe { width: 100%; padding: 8px 12px; font: 17px/1.35 var(--mono); }
   #answer { margin-top: 8px; min-height: 30px; padding: 6px 12px; font: 20px/1.3 var(--mono); white-space: pre; overflow: hidden; background: var(--field); border: 1px solid var(--line); border-radius: 6px; }
   .wordbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; } .wordbar input[type=range] { vertical-align: middle; width: 140px; }
-  #wordGraph { display: block; width: 100%; height: 480px; background: var(--field); border: 1px solid var(--line); border-radius: 6px; cursor: grab; user-select: none; }
+  #wordGraph { display: block; width: 100%; height: 620px; background: var(--field); border: 1px solid var(--line); border-radius: 6px; cursor: grab; user-select: none; }
   #wordGraph.drag { cursor: grabbing; } #wordGraph text { fill: var(--text); font: 11px var(--mono); dominant-baseline: central; }
   #wordGraph .lbl { fill: var(--muted); font-size: 10px; } #wordGraph .hid { fill: var(--faint); font-size: 10px; font-style: italic; }
   #wordGraph .nd { fill: var(--card); stroke-width: 1.4; } #wordGraph .pick { cursor: pointer; } #wordGraph .on .nd { stroke-width: 3; }
@@ -152,8 +152,10 @@
   </section>
 
   <section class="card">
-    <div class="head"><h2>Граф слова</h2><span class="muted">набираемое слово — от пробела до пробела: слева — начала слова, после которых граф ведёт к набранному (␣ — пробел перед словом), справа — продолжения до конца слова (▪). Толщина — счёт связи, цвет — ширина слоя (красный — узкий, фиолетовый — 17). Нажмите на ␣ слева — справа окончания этого начала.</span></div>
-    <div class="wordbar small"><label>скрывать узлы слабее <input id="wordShare" type="range" min="0" max="20" value="3"> <span id="wordShareText">3 %</span> продолжений узла (и больше 8 у одного узла)</label>
+    <div class="head"><h2>Граф слова</h2><span class="muted">в центре — всё набранное (или последнее слово); слева — что граф знает перед ним, справа — продолжения, на глубину ползунка (␣ — пробел). Толщина — счёт связи, цвет — ширина слоя (красный — узкий, фиолетовый — 17). Нажмите на узел слева — справа продолжения от этой левой строки.</span></div>
+    <div class="wordbar small"><label title="в центре — всё, что в поле ввода; иначе — последнее слово"><input id="wordWhole" type="checkbox" checked> по всему полю</label>
+      <label>глубина <input id="wordDepth" type="range" min="1" max="20" value="8"> <span id="wordDepthText">8</span> символов</label>
+      <label>скрывать узлы слабее <input id="wordShare" type="range" min="0" max="20" value="3"> <span id="wordShareText">3 %</span> продолжений узла (и больше 5 у узла; на сторону — 40 сильнейших, поровну по уровням)</label>
       <button id="wordFit" type="button">вписать</button><span id="wordNote" class="muted"></span></div>
     <svg id="wordGraph" aria-label="граф набираемого слова"><g id="wordView"></g></svg>
   </section>

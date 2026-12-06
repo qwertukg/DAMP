@@ -90,9 +90,43 @@ def kotlin() -> None:
     print("→", out, flush=True)
 
 
+def twoch() -> None:
+    """Набор графа на корпусе 2ch (vladlinv/2ch, автор 2026-12-06: «давай теперь попробуем обучаться на копусе 2ch»): по
+    ~WANT символов из начала последней группы строк последнего файла самых больших досок (тексты постов треда построчно,
+    без ссылок-ответов «>>число»; обучение туда не доходит — hf_text --reserve-test) и «Война и мир» как чужой текст.
+    Пишет data/text/graph/testset-2ch.json."""
+    column = "posts.list.element.comment.text"
+    result, about = {}, {}
+    for board in ("b", "po", "fag", "news", "dev"):
+        info = dict(hf_text.describe("vladlinv/2ch", board, "train", column), drop_replies=True)
+        last = info["files"][-1]
+        meta = pq.ParquetFile(hf_text.HttpRangeFile(last["url"]), buffer_size=4 << 20, pre_buffer=False).metadata
+        first_row = sum(meta.row_group(k).num_rows for k in range(meta.num_row_groups - 1))
+        out, size = [], 0
+        for text, _ in hf_text.texts(dict(info, files=[last]), first_row):
+            out.append(text)
+            size += len(text) + 2
+            if size >= WANT:
+                break
+        name = f"2ch /{board}/"
+        result[name] = "\n\n".join(out)
+        about[name] = {"dataset": "vladlinv/2ch", "config": board, "files": len(info["files"]), "first_row_in_last_file": first_row, "threads": len(out), "chars": len(result[name])}
+        print(name, json.dumps(about[name], ensure_ascii=False), flush=True)
+    book = (ROOT / "data" / "text" / "browser" / "warandpeace.txt").read_text(encoding="utf-8")
+    middle = len(book) // 2
+    result["«Война и мир» (чужая)"] = book[middle:middle + WANT]
+    about["«Война и мир» (чужая)"] = {"chars": WANT, "from": middle}
+    out = ROOT / "data" / "text" / "graph" / "testset-2ch.json"
+    out.write_text(json.dumps({"about": about, "texts": result}, ensure_ascii=False), encoding="utf-8")
+    print("→", out, flush=True)
+
+
 def main() -> None:
     if "--kotlin" in sys.argv:
         kotlin()
+        return
+    if "--2ch" in sys.argv:
+        twoch()
         return
     result, about = {}, {}
     for name, dataset, config, split in SETS:

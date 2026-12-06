@@ -66,7 +66,8 @@ function parse(argv) {
     else if (value === '--no-nodes') args.nodeTables = false;
     else if (value === '--nodes') args.nodeTables = true;
     else if (value === '--out') args.out = argv[++k];
-    else if (value === '--code') args.code = true;  // код: без нормализации текста, свой проверочный набор
+    else if (value === '--code') args.code = true;
+    else if (value === '--fill') args.fill = Number(argv[++k]);  // доля мест до забывания (по умолчанию 0.6)  // код: без нормализации текста, свой проверочный набор
     else if (value === '--testset') args.testset = argv[++k];
     else args.sources.push(value);
   }
@@ -153,6 +154,7 @@ async function main() {
   if (args.packed) options.packed = true;  // только если заданы: без них заголовок графа — как раньше
   if (!args.nodeTables) options.nodeTables = false;
   if (args.code) options.text = 'code';
+  if (args.fill) options.fill = args.fill;
   if (args.testset) options.testset = args.testset;
   const g = E.create(options, []);  // главный: алфавит, отложенное, итоги; таблицы — у рабочих
   g.owned = null;

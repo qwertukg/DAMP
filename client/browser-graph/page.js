@@ -1024,136 +1024,171 @@
   $('probe').addEventListener('input', probe);
 
   // ------------------------------------------------------------------ граф слова
-  // Набираемое слово (от пробела до пробела): слева — начала слова, после которых граф ведёт к набранному, справа —
-  // продолжения до конца слова; узлы слабее порога скрыты (автор 2026-12-06: «показывай узлы с высоким рейтингом, с
-  // низким — скрывай»). Цвет связи — ширина слоя (красный — узкий, фиолетовый — широкий), толщина — счёт.
+  // Набираемое слово в центре; слева — что граф знает перед ним, справа — продолжения, на глубину ползунка, через пробелы
+  // и знаки (автор 2026-12-06: «убери „до пробела“, делай ползунок, который будет регулировать глубину»); узлы слабее
+  // порога скрыты («показывай узлы с высоким рейтингом, с низким — скрывай»). Цвет связи — ширина слоя (красный — узкий,
+  // фиолетовый — широкий), толщина — счёт. Нажатие на узел слева — справа продолжения от этой левой строки.
   const LAYER_COLOR = {0: '#5f6772', 1: '#e5534b', 3: '#f47b47', 5: '#f99a1c', 7: '#e3c02a', 9: '#5cc15a', 11: '#2bb3b3', 13: '#4b9fe0', 15: '#8f83ea', 17: '#c07ae6'};
   const SVG_NS = 'http://www.w3.org/2000/svg';
-  let wordPrefix = null, wordWord = '', wordTimer = 0, wordAsked = 0, wordLast = null;
+  let wordLeft = null, wordWord = '', wordTimer = 0, wordAsked = 0;
   const wordView = {k: 1, tx: 0, ty: 0, drag: null, moved: false};
   function scheduleWord() { clearTimeout(wordTimer); wordTimer = setTimeout(wordGraph, 250); }
   async function wordGraph() {
     if (!started) return;
-    const text = $('probe').value, share = Number($('wordShare').value) / 100, request = ++wordAsked;
-    const args = {type: 'word', text, share, top: 8};
-    if (wordPrefix !== null) args.prefix = wordPrefix;
+    const text = $('probe').value, share = Number($('wordShare').value) / 100, depth = Number($('wordDepth').value), request = ++wordAsked;
+    const args = {type: 'word', text, share, top: 5, depth, nodes: 40, whole: $('wordWhole').checked};  // на сторону — 40 узлов поровну по уровням (сильнейшие), у узла — до 5; whole — по всему набранному
+    if (wordLeft !== null) args.leftText = wordLeft;
     let result;
     try { result = service.on ? await serviceCall('word', args) : (await call(args)).result; } catch (error) { $('wordNote').textContent = `граф слова: ${error.message}`; return; }
     if (request !== wordAsked) return;
-    if (result.word !== wordWord) { wordWord = result.word; if (wordPrefix !== null) { wordPrefix = null; scheduleWord(); return; } }
-    wordLast = {result, share};
-    drawWord(result, share, true);
+    const key = result.whole ? Array.from(result.word).slice(0, 16).join('') : result.word;  // по всему полю: левая строка — к началу набранного
+    if (key !== wordWord) { wordWord = key; if (wordLeft !== null) { wordLeft = null; scheduleWord(); return; } }
+    drawWord(result, true);
   }
   function svgEl(tag, attrs, text) {
     const e = document.createElementNS(SVG_NS, tag);
-    for (const [k, v] of Object.entries(attrs || {})) e.setAttribute(k, v);
+    for (const [k, v] of Object.entries(attrs || {})) if (v !== null && v !== undefined) e.setAttribute(k, v);  // null — атрибута нет
     if (text !== undefined) e.textContent = text;
     return e;
   }
-  function drawWord(r, share, refit) {
-    const view = $('wordView'), DX = 44, DY = 15, fmt = (n) => Math.round(n).toLocaleString('ru-RU');
+  const glyph = (ch) => ({' ': '␣', '\n': '⏎', '\t': '⇥'}[ch] || ch);
+  const visible = (s) => s.replace(/\n/g, '⏎').replace(/\t/g, '⇥');
+  function drawWord(r, refit) {
+    const view = $('wordView'), DX = 34, DY = 15, fmt = (n) => Math.round(n).toLocaleString('ru-RU');
     view.replaceChildren();
-    if (!r.word) { $('wordNote').textContent = 'наберите слово — граф покажет его начала и продолжения до пробела'; return; }
-    // левое дерево: начала слова (сильные), от слова к пробелу
-    const leftSum = r.left.reduce((s, p) => s + (p.prefix ? p.weight : 0), 0) || 1;  // порог — от суммы настоящих начал; «—» (слово с начала) — всегда
-    const leftShown = r.left.filter((p, i) => !p.prefix || (i < 14 && p.weight >= share * leftSum));
-    const lroot = {kids: new Map(), weight: 0};
-    for (const p of leftShown) {
-      let node = lroot;
-      const chars = Array.from(p.prefix);
-      for (let i = chars.length - 1; i >= -1; i--) {
-        const key = i >= 0 ? chars[i] : '␣';
-        if (!node.kids.has(key)) node.kids.set(key, {ch: key, kids: new Map(), weight: 0, width: p.width, start: i < 0 ? p.prefix : undefined, path: chars.slice(Math.max(i, 0)).join('')});
-        node = node.kids.get(key); node.weight += p.weight;
+    if (!r.word) { $('wordNote').textContent = 'наберите текст — граф покажет, что он знает слева и справа от набираемого слова'; return; }
+    if (!r.left || Array.isArray(r.left) || !r.right) { $('wordNote').textContent = 'сервис графа — прежней версии (граф слова до пробела): перезапустите сервис'; return; }
+    r.leftText = r.leftText ?? null;
+    // по всему полю: в центре — всё набранное (длинное — начало … конец), в подписях — начало (слева) и конец (справа)
+    const chars = Array.from(r.word), long = chars.length > 40;
+    const core = r.word.trim() ? visible(r.word) : glyph(r.word);
+    const shown = r.whole && long ? `${visible(chars.slice(0, 16).join(''))} … ${visible(chars.slice(-20).join(''))}` : core;
+    const leftCore = r.whole && chars.length > 10 ? `${visible(chars.slice(0, 10).join(''))}…` : core;
+    const rightCore = r.whole && chars.length > 10 ? `…${visible(chars.slice(-10).join(''))}` : core;
+    // само набранное — цепочка узлов, по узлу на символ (автор 2026-12-06: «само слово тоже делай как цепочку узлов»):
+    // выбранная левая строка — бледными узлами впереди; длинное — первые 12 … последние 20; ветки слева цепляются к первому
+    // узлу, справа — к последнему
+    // куски набранного — от развилки до развилки (cuts — места, где граф ветвится; без них — по символу)
+    const GAPC = 8, centreNodes = [], coreChars = Array.from(r.word), cutAt = new Set(r.cuts || coreChars.map((_, i) => i));
+    const corePieces = [];
+    coreChars.forEach((ch, i) => { if (!i || cutAt.has(i)) corePieces.push({text: '', from: i}); corePieces[corePieces.length - 1].text += ch; });
+    if (r.leftText !== null) centreNodes.push({text: r.leftText, muted: true});
+    if (r.whole && coreChars.length > 40) {  // длинное — куски первых 12 символов … куски последних 20
+      for (const p of corePieces) if (p.from < 12) centreNodes.push({text: Array.from(p.text).slice(0, 12 - p.from).join('')});
+      centreNodes.push({text: '…', gap: true});
+      const tail = coreChars.length - 20;
+      for (const p of corePieces) { const end = p.from + Array.from(p.text).length; if (end > tail) centreNodes.push({text: Array.from(p.text).slice(Math.max(0, tail - p.from)).join('')}); }
+    } else for (const p of corePieces) centreNodes.push({text: p.text});
+    for (const n of centreNodes) n.w2 = n.gap ? 6 : Array.from(n.text).length > 1 ? 7 + 3.4 * Array.from(n.text).length : 8;
+    const half = (centreNodes.reduce((sum, n) => sum + 2 * n.w2, 0) + GAPC * (centreNodes.length - 1)) / 2;
+    // Цепочки с известным началом и концом — одним узлом-куском (автор 2026-12-06: «склеивать только те, о которых мы
+    // знаем, что цепочка имеет начало и конец, как на картинке», «склеивать во время обучения нельзя — может склеиться
+    // слишком рано»): после развилки (или у слова) — подряд узлы с одним показанным продолжением до следующей развилки
+    // (≥ 2 продолжений); цепочка, упёршаяся в предел глубины или узлов, не склеивается — её конец неизвестен.
+    let pieces = 0;
+    const compress = (node, side) => {
+      node.kids = node.kids.map((first) => {
+        const steps = [first];
+        let end = first;
+        while (end.kids.length === 1) { end = end.kids[0]; steps.push(end); }
+        if (steps.length >= 2 && end.kids.length >= 2) {
+          const text = steps.map((x) => x.ch);
+          const piece = {ch: (side > 0 ? text : text.slice().reverse()).join(''), piece: true, c: first.c, w: first.w, kids: end.kids, hidden: end.hidden, hiddenSum: end.hiddenSum,
+            steps: steps.map((x) => ({ch: x.ch, c: x.c, w: x.w})), innerHidden: steps.slice(0, -1).reduce((n, x) => n + x.hidden, 0)};
+          pieces++;
+          compress(piece, side);
+          return piece;
+        }
+        compress(first, side);
+        return first;
+      });
+    };
+    compress(r.left, -1); compress(r.right, 1);
+    // раскладка: листья подряд, узел — посередине детей; по горизонтали — по ширине узлов (кусок шире буквы); подписи
+    // листьев — в колонке за самыми дальними узлами стороны
+    const GAP = 18, label = (node) => Array.from(node.ch).map(glyph).join(''), halfW = (node) => (node.piece ? 7 + 3.4 * Array.from(node.ch).length : 7);
+    let slot = 0, count = 0, farthest = 0;
+    const place = (node, depth, side, path, x) => {
+      Object.assign(node, {depth, side, path, x});
+      farthest = Math.max(farthest, Math.abs(x) + node.w2);
+      const ys = [];
+      for (const kid of node.kids) {
+        kid.w2 = halfW(kid);
+        place(kid, depth + 1, side, side > 0 ? path + kid.ch : kid.ch + path, x + side * (node.w2 + GAP + kid.w2));
+        ys.push(kid.y); count++;
       }
-    }
-    // раскладка: листья подряд, узел — посередине детей
-    let slot = 0;
-    const place = (node, depth, side, kidsOf, rowsOf) => {
-      node.depth = depth; node.side = side;
-      const kids = kidsOf(node), [before, after] = rowsOf(node), ys = [];
-      node.rowYs = [];
-      for (let n = 0; n < before; n++) { node.rowYs.push(slot * DY); ys.push(slot++ * DY); }
-      for (const kid of kids) { place(kid, depth + 1, side, kidsOf, rowsOf); ys.push(kid.y); }
-      for (let n = 0; n < after; n++) { node.rowYs.push(slot * DY); if (!kids.length && !before) ys.push(slot * DY); slot++; }
       if (!ys.length) ys.push(slot++ * DY);
       node.y = (Math.min(...ys) + Math.max(...ys)) / 2;
     };
-    const centre = (wordPrefix !== null ? `␣${wordPrefix}|` : '') + r.word, half = 10 + 4.2 * Array.from(centre).length;
-    slot = 0; place(lroot, 0, -1, (n) => [...n.kids.values()].sort((a, b) => b.weight - a.weight), () => [0, 0]);
-    const lShift = lroot.y;
-    let leftDepth = 1;
-    const deepest = (n) => { leftDepth = Math.max(leftDepth, n.depth); for (const k of n.kids.values()) deepest(k); };
-    deepest(lroot);
-    const align = (n) => { for (const k of n.kids.values()) { if (k.start !== undefined) k.depth = leftDepth; align(k); } };
-    align(lroot);
-    slot = 0; place(r.right, 0, 1, (n) => n.kids, (n) => [n.end ? 1 : 0, n.hidden ? 1 : 0]);
-    const rShift = r.right.y;
-    const maxCount = Math.max(1, lroot.weight, r.right.total);
+    r.left.w2 = half; r.right.w2 = half;
+    place(r.left, 0, -1, '', 0); const lShift = r.left.y, leftCount = count, leftFar = farthest;
+    slot = 0; count = 0; farthest = 0; place(r.right, 0, 1, '', 0); const rShift = r.right.y, rightCount = count, rightFar = farthest;
+    let maxCount = 1;
+    const scan = (n) => { for (const k of n.kids) { maxCount = Math.max(maxCount, k.c); scan(k); } };
+    scan(r.left); scan(r.right);
     const thick = (c) => 0.7 + 5 * Math.log1p(c) / Math.log1p(maxCount);
-    const xOf = (node) => node.side * (half + 18 + (node.depth - 1) * DX);
     const curve = (x1, y1, x2, y2) => { const xm = (x1 + x2) / 2; return `M${x1},${y1} C${xm},${y1} ${xm},${y2} ${x2},${y2}`; };
     const edges = svgEl('g'), nodes = svgEl('g');
-    // левое
-    const drawLeft = (node, px, py) => {
-      for (const kid of [...node.kids.values()].sort((a, b) => b.weight - a.weight)) {
-        const x = xOf(kid), y = kid.y - lShift, isStart = kid.start !== undefined;
-        const path = svgEl('path', {class: 'edge', d: curve(px, py, x, y), stroke: LAYER_COLOR[kid.width] || LAYER_COLOR[0], 'stroke-width': thick(kid.weight)});
-        path.append(svgEl('title', {}, `${isStart ? '␣' + kid.start : '…' + kid.path}|${r.word}: вес начала ${fmt(kid.weight)} (самая редкая связь пути от пробела, слой ${kid.width})`));
-        edges.append(path);
-        const g = svgEl('g', {class: isStart ? `pick${wordPrefix === kid.start ? ' on' : ''}` : ''});
-        g.append(svgEl('circle', {class: 'nd', cx: x, cy: y, r: 7, stroke: LAYER_COLOR[kid.width] || LAYER_COLOR[0]}), svgEl('text', {x, y, 'text-anchor': 'middle'}, kid.ch));
-        if (isStart) {
-          const label = svgEl('text', {x: x - 11, y, 'text-anchor': 'end'});
-          label.append(svgEl('tspan', {}, `${kid.start || '—'}|${r.word} `), svgEl('tspan', {class: 'lbl'}, fmt(kid.weight)));
-          g.append(label);
-          g.append(svgEl('title', {}, `начало «${kid.start}» — нажмите: справа окончания этого начала`));
-          g.addEventListener('click', () => { if (wordView.moved) return; wordPrefix = wordPrefix === kid.start ? null : kid.start; scheduleWord(); });
-        }
-        nodes.append(g);
-        drawLeft(kid, x - 8, y);
-      }
-    };
-    drawLeft(lroot, -half, 0);
-    let leftBottom = 0;
-    const lowest = (n) => { for (const k of n.kids.values()) { leftBottom = Math.max(leftBottom, k.y - lShift); lowest(k); } };
-    lowest(lroot);
-    if (r.left.length > leftShown.length) nodes.append(svgEl('text', {class: 'hid', x: -half - 18, y: leftBottom + DY + 2, 'text-anchor': 'end'}, `скрыто слабых начал: ${r.left.length - leftShown.length}`));
-    // правое
-    const stemOf = (path) => (wordPrefix !== null ? wordPrefix : '') + r.word + path;
-    const drawRight = (node, px, py, path) => {
-      const rows = node.rowYs.map((y) => y - rShift);
-      let row = 0;
-      if (node.end) {
-        const y = rows[row++], x = px + 30;
-        const p = svgEl('path', {class: 'edge', d: curve(px, py, x, y), stroke: LAYER_COLOR[node.width] || LAYER_COLOR[0], 'stroke-width': thick(node.end)});
-        p.append(svgEl('title', {}, `конец слова «${stemOf(path)}»: счёт ${fmt(node.end)}, слой ${node.width}`));
-        edges.append(p);
-        const label = svgEl('text', {x: x + 8, y});
-        label.append(svgEl('tspan', {}, `${stemOf(path)} `), svgEl('tspan', {class: 'lbl'}, fmt(node.end)));
-        nodes.append(svgEl('rect', {x: x - 3, y: y - 3, width: 6, height: 6, fill: 'var(--text)'}), label);
-      }
-      if (node.hidden) nodes.append(svgEl('text', {class: 'hid', x: px + 14, y: rows[row]}, `+${node.hidden} слабых (${fmt(node.hiddenSum)})`));
+    const labelX = (side) => side * ((side > 0 ? rightFar : leftFar) + 18);
+    const draw = (node, px, py, shift) => {
+      const side = node.side;
       for (const kid of node.kids) {
-        const x = xOf(kid), y = kid.y - rShift;
-        const p = svgEl('path', {class: 'edge', d: curve(px, py, x - 7, y), stroke: LAYER_COLOR[kid.w] || LAYER_COLOR[0], 'stroke-width': thick(kid.c)});
-        p.append(svgEl('title', {}, `${stemOf(path)}|${kid.ch}: счёт ${fmt(kid.c)}, слой ${kid.w}`));
-        edges.append(p);
-        const g = svgEl('g');
-        g.append(svgEl('circle', {class: 'nd', cx: x, cy: y, r: 7, stroke: LAYER_COLOR[kid.w] || LAYER_COLOR[0]}), svgEl('text', {x, y, 'text-anchor': 'middle'}, kid.ch));
-        g.append(svgEl('title', {}, `${stemOf(path + kid.ch)}…: счёт связи ${fmt(kid.c)}, слой ${kid.w}${kid.cut ? ' — дальше не раскрыто' : ''}`));
+        const x = kid.x, y = kid.y - shift, color = LAYER_COLOR[kid.w] || LAYER_COLOR[0], w2 = kid.w2;
+        const full = side > 0 ? `${rightCore}${visible(kid.path)}` : `${visible(kid.path)}|${leftCore}`;
+        const path = svgEl('path', {class: 'edge', d: curve(px, py, x - side * w2, y), stroke: color, 'stroke-width': thick(kid.c)});
+        path.append(svgEl('title', {}, `${full}: счёт ${fmt(kid.c)}, слой ${kid.w}`));
+        edges.append(path);
+        const isPick = side < 0, on = isPick && wordLeft === kid.path;
+        const g = svgEl('g', {class: `${isPick ? 'pick' : ''}${on ? ' on' : ''}`});
+        if (kid.piece) g.append(svgEl('rect', {class: 'nd', x: x - w2, y: y - 8, width: 2 * w2, height: 16, rx: 6, stroke: color}), svgEl('text', {x, y, 'text-anchor': 'middle'}, label(kid)));
+        else g.append(svgEl('circle', {class: 'nd', cx: x, cy: y, r: 7, stroke: color}), svgEl('text', {x, y, 'text-anchor': 'middle'}, glyph(kid.ch)));
+        const inside = kid.piece ? `\nкусок — цепочка без развилок от развилки до развилки: ${kid.steps.map((x) => `${glyph(x.ch)} ${fmt(x.c)}`).join(' · ')}${kid.innerHidden ? `; внутри скрыто слабых ответвлений: ${kid.innerHidden}` : ''}` : '';
+        g.append(svgEl('title', {}, `${full}: счёт ${fmt(kid.c)}, слой ${kid.w}${inside}${kid.cut === 'depth' ? ' — дальше глубина ползунка' : kid.cut === 'nodes' ? ' — дальше не раскрыто (слишком много узлов)' : ''}${isPick ? '\nнажмите — справа продолжения от этой строки' : ''}`));
+        if (kid.hidden) {  // скрытые слабые продолжения — мелко у узла, подробности — в подсказке
+          const more = svgEl('text', {class: 'hid', x: x + side * (w2 + 2), y: y - 9, 'text-anchor': side > 0 ? 'start' : 'end'}, `+${kid.hidden}`);
+          more.append(svgEl('title', {}, `скрыто ${kid.hidden} слабых продолжений (счёт ${fmt(kid.hiddenSum)})`));
+          nodes.append(more);
+        }
+        if (!kid.kids.length) {
+          const lx = labelX(side);
+          if (Math.abs(lx - x) > w2 + 6) edges.append(svgEl('path', {d: `M${x + side * (w2 + 1)},${y} L${lx - side * 4},${y}`, stroke: 'var(--line-strong)', 'stroke-width': 1, 'stroke-dasharray': '2 3', fill: 'none'}));
+          const label = svgEl('text', {x: lx, y, 'text-anchor': side > 0 ? 'start' : 'end'});
+          label.append(svgEl('tspan', {}, `${full} `), svgEl('tspan', {class: 'lbl'}, fmt(kid.c)));
+          g.append(label);
+        }
+        if (isPick) g.addEventListener('click', () => { if (wordView.moved) return; wordLeft = wordLeft === kid.path ? null : kid.path; scheduleWord(); });
         nodes.append(g);
-        drawRight(kid, x + 7, y, path + kid.ch);
+        draw(kid, x + side * w2, y, shift);
       }
     };
-    drawRight(r.right, half, 0, '');
+    draw(r.left, -half, 0, lShift);
+    draw(r.right, half, 0, rShift);
+    for (const [root, side] of [[r.left, -1], [r.right, 1]]) if (root.hidden) {
+      const more = svgEl('text', {class: 'hid', x: side * (half + 4), y: -16, 'text-anchor': side > 0 ? 'start' : 'end'}, `+${root.hidden}`);
+      more.append(svgEl('title', {}, `скрыто ${root.hidden} слабых ${side > 0 ? 'продолжений' : 'символов слева'} (счёт ${fmt(root.hiddenSum)})`));
+      nodes.append(more);
+    }
     const box = svgEl('g');
-    box.append(svgEl('rect', {x: -half, y: -13, width: 2 * half, height: 26, rx: 7, fill: 'var(--card)', stroke: 'var(--accent)', 'stroke-width': 1.6}),
-      svgEl('text', {x: 0, y: 0, 'text-anchor': 'middle', style: 'font-size:14px;font-weight:700'}, centre));
+    let cx = -half;
+    centreNodes.forEach((n, i) => {
+      const x = cx + n.w2;
+      if (i) box.append(svgEl('line', {x1: cx - GAPC, y1: 0, x2: cx, y2: 0, stroke: 'var(--accent)', 'stroke-width': 2, 'stroke-dasharray': n.gap || centreNodes[i - 1].gap ? '2 3' : null, opacity: n.muted ? 0.5 : 1}));
+      cx += 2 * n.w2 + GAPC;
+      if (n.gap) { box.append(svgEl('text', {x, y: 0, 'text-anchor': 'middle'}, '…')); return; }
+      const g = svgEl('g', {opacity: n.muted ? 0.55 : 1}), shownText = Array.from(n.text).map(glyph).join('');
+      if (Array.from(n.text).length > 1) g.append(svgEl('rect', {x: x - n.w2, y: -9, width: 2 * n.w2, height: 18, rx: 7, fill: 'var(--card)', stroke: 'var(--accent)', 'stroke-width': 1.8, 'stroke-dasharray': n.muted ? '2 2' : null}));
+      else g.append(svgEl('circle', {cx: x, cy: 0, r: 8, fill: 'var(--card)', stroke: 'var(--accent)', 'stroke-width': 1.8, 'stroke-dasharray': n.muted ? '2 2' : null}));
+      g.append(svgEl('text', {x, y: 0, 'text-anchor': 'middle', style: 'font-weight:700'}, shownText));
+      g.append(svgEl('title', {}, n.muted ? 'выбранная левая строка' : `набранное: кусок «${visible(n.text)}» — от развилки до развилки (граф внутри куска не ветвится)`));
+      box.append(g);
+    });
     view.append(edges, nodes, box);
     const typedWord = ($('probe').value.match(graphText === 'code' ? /[\p{L}\p{N}_]*$/u : /[\p{L}\p{N}]*$/u) || [''])[0];
-    $('wordNote').textContent = `начал: ${r.left.length} (показано ${leftShown.length})` + (wordPrefix !== null ? ` · выбрано начало «${wordPrefix || '—'}»` : '') +
-      (Array.from(typedWord).length > Array.from(r.word).length ? ` · «${typedWord}»: часть знаков вне алфавита графа${graphText === 'code' ? ' (граф кода)' : ''} — слово для графа «${r.word}»` : '');
+    const outside = r.whole ? r.word.includes('¤') : Array.from(typedWord).length > Array.from(r.word).length;
+    $('wordNote').textContent = `${r.whole ? 'по всему полю' : 'по последнему слову'}; узлов: слева ${leftCount}, справа ${rightCount}; склеено цепочек: ${pieces}; глубина ${r.depth}` +
+      (r.whole && chars.length > 16 ? ' · слева — что перед началом набранного (окно 17 накрывает его первые символы)' : '') +
+      (r.leftText !== null ? ` · слева выбрано «${visible(r.leftText)}»` : '') +
+      (outside ? ` · в набранном есть знаки вне алфавита графа${graphText === 'code' ? ' (граф кода)' : ''} — для графа это «¤»` : '');
     if (refit) fitWord();
   }
   function applyWord() { $('wordView').setAttribute('transform', `translate(${wordView.tx},${wordView.ty}) scale(${wordView.k})`); }
@@ -1179,6 +1214,8 @@
   window.addEventListener('mouseup', () => { if (!wordView.drag) return; wordView.drag = null; $('wordGraph').classList.remove('drag'); setTimeout(() => { wordView.moved = false; }, 0); });
   $('wordFit').addEventListener('click', fitWord);
   $('wordShare').addEventListener('input', () => { $('wordShareText').textContent = `${$('wordShare').value} %`; scheduleWord(); });
+  $('wordDepth').addEventListener('input', () => { $('wordDepthText').textContent = $('wordDepth').value; scheduleWord(); });
+  $('wordWhole').addEventListener('change', () => { wordLeft = null; scheduleWord(); });
   $('probe').addEventListener('input', scheduleWord);
   // Курсор в поле — сервис перестаёт лить куски в граф (15 с после последнего запроса): очередь дообучается, пока
   // набирают, и ответы идут без ожидания (иначе первый ответ ждал 12–14 с).

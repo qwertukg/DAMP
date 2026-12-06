@@ -27,15 +27,17 @@ function graphEngine() {
 
   // Таблица «отпечаток → счёт» с открытой адресацией; при заполнении забывает редкое (порог растёт). Место записи — по
   // первой полосе отпечатка (верхние 32 бита ключа).
+  // fill — доля мест, при которой таблица полна и включается забывание (options.fill, по умолчанию 0.6; опыт 2026-12-06,
+  // автор: «больше связей уместить» — плотнее заполнять: больше связей в той же памяти, поиск дольше)
   class CountTable {
-    constructor(bits) {
+    constructor(bits, fill = 0.6) {
       this.bits = bits;
       this.capacity = 1 << bits;
       this.mask = this.capacity - 1;
       this.keys = new Float64Array(this.capacity);
       this.counts = new Uint32Array(this.capacity);
       this.used = 0;
-      this.limit = Math.floor(this.capacity * 0.6);
+      this.limit = Math.floor(this.capacity * fill);
       this.threshold = 1;
       this.prunes = 0;
       this.forgotten = 0;
@@ -103,8 +105,8 @@ function graphEngine() {
       for (let i = 0; i < this.capacity; i++) if (this.counts[i] >= minCount && this.keys[i] !== 0) { keys[n] = this.keys[i]; counts[n] = this.counts[i]; n++; }
       return {keys, counts};
     }
-    static restore(info, keys, counts) {
-      const table = new CountTable(info.bits);
+    static restore(info, keys, counts, fill) {
+      const table = new CountTable(info.bits, fill);
       for (let n = 0; n < keys.length; n++) table.put(keys[n], counts[n]);
       Object.assign(table, {threshold: info.threshold, prunes: info.prunes, forgotten: info.forgotten});
       return table;
@@ -121,7 +123,7 @@ function graphEngine() {
   // же порядок работы, что у CountTable; в файле ключ — как у CountTable, но без бит 16–20 второй полосы: граф с
   // options.packed читается только так же упакованным (настройка — в заголовке файла).
   class PackedTable {
-    constructor(bits) {
+    constructor(bits, fill = 0.6) {
       this.bits = bits;
       this.capacity = 1 << bits;
       this.mask = this.capacity - 1;
@@ -129,7 +131,7 @@ function graphEngine() {
       this.lo = new Uint16Array(this.capacity);
       this.counts = new Uint16Array(this.capacity);
       this.used = 0;
-      this.limit = Math.floor(this.capacity * 0.6);
+      this.limit = Math.floor(this.capacity * fill);
       this.threshold = 1;
       this.prunes = 0;
       this.forgotten = 0;
@@ -189,8 +191,8 @@ function graphEngine() {
       for (let i = 0; i < this.capacity; i++) if (this.counts[i] >= minCount && this.counts[i] !== 0) { keys[n] = this.hi[i] * 2097152 + this.lo[i]; counts[n] = this.counts[i]; n++; }
       return {keys, counts};
     }
-    static restore(info, keys, counts) {
-      const table = new PackedTable(info.bits);
+    static restore(info, keys, counts, fill) {
+      const table = new PackedTable(info.bits, fill);
       for (let n = 0; n < keys.length; n++) table.put(keys[n], counts[n]);
       Object.assign(table, {threshold: info.threshold, prunes: info.prunes, forgotten: info.forgotten});
       return table;
@@ -201,10 +203,10 @@ function graphEngine() {
   // === false (они нужны только графику «Слияние»: ответ строится по связям, а узлы занимали ~треть памяти).
   const packedEdges = (options, r) => Boolean(options.packed) && r >= 2;
   const hasNodes = (options) => options.nodeTables !== false;
-  const edgeTable = (options, r, bits) => (packedEdges(options, r) ? new PackedTable(bits) : new CountTable(bits));
+  const edgeTable = (options, r, bits) => (packedEdges(options, r) ? new PackedTable(bits, options.fill) : new CountTable(bits, options.fill));
   function restoreTable(options, r, kind, info, keys, counts) {
     if (kind === 'nodes' && !hasNodes(options)) return null;
-    return (kind === 'edges' && packedEdges(options, r) ? PackedTable : CountTable).restore(info, keys, counts);
+    return (kind === 'edges' && packedEdges(options, r) ? PackedTable : CountTable).restore(info, keys, counts, options.fill);
   }
   // Пустая часть файла — у таблиц, которых нет (узлы при nodeTables: false).
   const emptyPart = () => ({info: {bits: 0, threshold: 1, prunes: 0, forgotten: 0}, keys: new Float64Array(0), counts: new Uint32Array(0)});
@@ -822,22 +824,32 @@ function graphWorkerMain(self) {
     });
   }
   // Граф слова (карточка «Граф слова» страницы; автор 2026-12-06: «строй граф прямо на нашей странице по всему что есть
-  // в инпуте влево до 1 пробела и вправо до первого пробела», «узлы с высоким рейтингом показывай, с низким — скрывай»).
-  // Слово — набранное от последней не буквы. Справа — продолжения до конца слова (из набранного; если выбрано начало —
-  // из «␣ начало слово»): у узла показаны дети со счётом не меньше share от всех его продолжений, не больше top, остальные
-  // скрыты (сколько и с каким счётом). Слева — начала слова до maxLeft букв, после которых граф ведёт к слову: поиск справа
-  // налево по узлам окна, затем проверка связями вперёд от пробела (узел хранит символы по сторону от центра окна
-  // набором — порядок букв начала дают только связи вперёд). Связь справа — у самого широкого слоя, знающего её (как
-  // ответ графа); слева — у самого широкого, что помещается.
+  // в инпуте», «узлы с высоким рейтингом показывай, с низким — скрывай», затем «убери „до пробела“, делай ползунок,
+  // который будет регулировать глубину»). В центре — набираемое слово (от последней не буквы; набранное кончается не
+  // буквой — последний символ). Справа — продолжения на depth символов (через пробелы и знаки; из набранного, а если
+  // выбрана левая строка — из «левая строка + слово»), связь — у самого широкого слоя, знающего её (как ответ графа).
+  // Слева — что граф знает перед словом, на depth символов (не больше, чем накроет окно 17): строка «x … слово» жива, если
+  // окно, накрывшее x, знает её (≥ MIN); порядок x и соседей справа проверяется связями вперёд в узких окнах (узел хранит
+  // символы по сторону от центра окна набором). У узла показаны дети со счётом не меньше share от всех его детей, не
+  // больше top, остальные скрыты (сколько и с каким счётом); раскрываются сильнейшие, всего не больше nodes узлов.
   async function wordGraph(message) {
-    const MIN = 2, share = message.share ?? 0.03, top = message.top ?? 8, maxRight = message.right ?? 14, maxLeft = message.left ?? 5, maxNodes = message.nodes ?? 300;
+    // budget — узлов на сторону поровну по уровням (не меньше 3 на уровень): на уровне остаются сильнейшие связи всей стороны —
+    // вглубь идут самые сильные цепочки (иначе узлы съедают первые уровни и глубина не растёт, а без предела — сотни узлов)
+    const MIN = 2, share = message.share ?? 0.03, top = message.top ?? 5, depth = Math.max(1, Math.min(24, message.depth ?? 8)), budget = message.nodes ?? 40;
+    const perLevel = Math.max(3, Math.ceil(budget / depth));
     const isWord = new Uint8Array(256), pattern = g.options.text === 'code' ? /[\p{L}\p{N}_]/u : /[\p{L}\p{N}]/u;
     g.alphabet.forEach((s, n) => { isWord[n] = pattern.test(s) ? 1 : 0; });
-    const name = (s) => (s < g.alphabet.length ? g.alphabet[s] : '¤'), space = g.number.get(' ');
+    const name = (s) => (s < g.alphabet.length ? g.alphabet[s] : '¤');
     const typed = Array.from(encode(message.text || '', false));
     let k = typed.length;
     while (k > 0 && isWord[typed[k - 1]]) k--;
-    const word = typed.slice(k);
+    // whole (страница, автор 2026-12-06: «можно сделать, чтобы по всему, что есть в поле ввода, строился?») — в центре всё
+    // набранное: справа — его продолжения, слева — что перед его началом (окно 17 накрывает новый символ и столько начала
+    // набранного, сколько поместится); иначе — последнее слово
+    const whole = Boolean(message.whole);
+    const core = whole ? typed : k < typed.length ? typed.slice(k) : typed.slice(-1);
+    const head = (taken) => core.slice(0, Math.min(core.length, 17 - taken));  // начало центра, что накроет окно вместе с taken символами слева
+    const leftText = typeof message.leftText === 'string' ? Array.from(encode(message.leftText, false)) : null;
     // счёты следующего символа пачкой; strict — только самый широкий слой, что помещается, иначе — самый широкий знающий
     async function nextMany(contexts, strict) {
       const nodes = contexts.map((t) => E.nodesAt(g, t.length > 40 ? t.slice(t.length - 40) : t)), out = contexts.map(() => null), width = contexts.map(() => 0);
@@ -853,55 +865,90 @@ function graphWorkerMain(self) {
       }
       return contexts.map((_, i) => ({c: out[i] || new Uint32Array(256), w: width[i]}));
     }
-    // справа — дерево продолжений до конца слова
-    const leaf = (ch, c, w) => ({ch, c, w, kids: [], total: 0, end: 0, hidden: 0, hiddenSum: 0});
-    const right = leaf('', 0, 0), withPrefix = typeof message.prefix === 'string';
-    let frontier = [{node: right, t: withPrefix ? [space, ...Array.from(encode(message.prefix, false)), ...word] : typed, depth: 0}], made = 0;
+    const leaf = (ch, c, w) => ({ch, c, w, kids: [], total: 0, hidden: 0, hiddenSum: 0});
+    // само набранное — куски от развилки до развилки (автор 2026-12-06: «склеенные показывай склеенными, хочу видеть, из
+    // каких кусков всё состоит»): после символа i — развилка, если у графа там ≥ 2 сильных продолжений (не слабее share от
+    // всех, как у веток); cuts — места в слове, где начинается новый кусок
+    const base = leftText ? leftText : typed.slice(0, typed.length - core.length), cutCtx = [];
+    for (let i = 1; i < core.length; i++) cutCtx.push([...base.slice(-40), ...core.slice(0, i)]);
+    const cuts = [];
+    (cutCtx.length ? await nextMany(cutCtx, false) : []).forEach(({c}, n) => {
+      let total = 0, strong = 0;
+      for (let x = 0; x < 256; x++) if (c[x] >= MIN) total += c[x];
+      for (let x = 0; x < 256; x++) if (c[x] >= MIN && c[x] >= share * total) strong++;
+      if (strong >= 2) cuts.push(n + 1);
+    });
+    // справа — продолжения на depth символов
+    const right = leaf('', 0, 0);
+    let frontier = [{node: right, t: leftText ? [...leftText, ...core] : typed, d: 0}];
     while (frontier.length) {
-      const got = await nextMany(frontier.map((f) => f.t), false), next = [];
+      const got = await nextMany(frontier.map((f) => f.t), false), cands = [];
       frontier.forEach((f, i) => {
         const {c, w} = got[i], kids = [];
-        let total = 0, end = 0;
-        for (let s = 0; s < 256; s++) { if (c[s] < MIN) continue; total += c[s]; if (isWord[s]) kids.push(s); else end += c[s]; }
+        let total = 0;
+        for (let s = 0; s < 256; s++) if (c[s] >= MIN) { total += c[s]; kids.push(s); }
         Object.assign(f.node, {total, width: w});
-        if (end >= share * total) f.node.end = end; else if (end) { f.node.hidden++; f.node.hiddenSum += end; }
         kids.sort((a, b) => c[b] - c[a]);
         kids.forEach((s, r) => {
           if (r >= top || c[s] < share * total) { f.node.hidden++; f.node.hiddenSum += c[s]; return; }
-          const kid = leaf(name(s), c[s], w);
-          f.node.kids.push(kid);
-          if (f.depth + 1 < maxRight && made < maxNodes) { made++; next.push({node: kid, t: [...f.t.slice(-40), s], depth: f.depth + 1}); } else kid.cut = true;
+          cands.push({f, s, c: c[s], w});
         });
       });
+      cands.sort((a, b) => b.c - a.c);  // уровень — сильнейшие связи всей стороны
+      const next = [];
+      let taken = 0;
+      for (const q of cands) {
+        if (taken >= perLevel) { q.f.node.hidden++; q.f.node.hiddenSum += q.c; continue; }
+        const kid = leaf(name(q.s), q.c, q.w);
+        q.f.node.kids.push(kid); taken++;
+        if (q.f.d + 1 < depth) next.push({node: kid, t: [...q.f.t.slice(-40), q.s], d: q.f.d + 1}); else kid.cut = 'depth';
+      }
       frontier = next;
     }
-    // слева — начала слова
-    const left = [];
-    if (word.length) {
-      let level = [{p: []}];
-      const found = [{p: []}];
-      for (let depth = 1; depth <= maxLeft && level.length; depth++) {
-        const probe = [];
-        for (const a of level) for (let s = 0; s < g.alphabet.length; s++) if (isWord[s] && a.p.length + word.length + 1 <= 18) probe.push({p: [s, ...a.p], S: [s, ...a.p, ...word]});
-        // окно должно накрыть новую букву: длина контекста нечётная — связь «S без последней → последняя» или все продолжения S
-        const odd = (q) => (q.S.length - 1) % 2 === 1;
-        const got = await nextMany(probe.map((q) => (odd(q) ? q.S.slice(0, -1) : q.S)), true), alive = [];
-        probe.forEach((q, i) => {
-          const {c} = got[i], n = odd(q) ? c[q.S[q.S.length - 1]] : c.reduce((x, v) => x + (v >= MIN ? v : 0), 0);
-          if (n >= MIN) alive.push({p: q.p, weight: n});
-        });
-        alive.sort((a, b) => b.weight - a.weight);
-        level = alive.slice(0, 24);
-        found.push(...level);
+    for (const f of frontier) f.node.cut = 'nodes';
+    // слева — что граф знает перед словом
+    const left = Object.assign(leaf('', 0, 0), {s: []});
+    let front = [left];
+    for (let d = 1; d <= depth && front.length; d++) {
+      const probe = [];
+      for (const node of front) for (let s = 0; s < g.alphabet.length; s++) { const S = [s, ...node.s, ...head(node.s.length + 1)]; if (S.length <= 18 && S.length > node.s.length + 1) probe.push({node, s, S}); }
+      if (!probe.length) break;
+      // окно должно накрыть x: длина контекста нечётная — связь «S без последней → последняя» или все продолжения S
+      const odd = (S) => (S.length - 1) % 2 === 1;
+      const got = await nextMany(probe.map((q) => (odd(q.S) ? q.S.slice(0, -1) : q.S)), true), groups = new Map();
+      probe.forEach((q, i) => {
+        const {c, w} = got[i], n = odd(q.S) ? c[q.S[q.S.length - 1]] : c.reduce((x, v) => x + (v >= MIN ? v : 0), 0);
+        if (n < MIN) return;
+        if (!groups.has(q.node)) groups.set(q.node, []);
+        groups.get(q.node).push({node: q.node, s: q.s, n, w, S: q.S});
+      });
+      const cands = [];
+      for (const [node, list] of groups) {
+        list.sort((a, b) => b.n - a.n);
+        node.total = list.reduce((x, q) => x + q.n, 0);
+        list.forEach((q, r) => { if (r < top + 4 && q.n >= share * node.total) cands.push(q); else { node.hidden++; node.hiddenSum += q.n; } });
       }
-      const chains = found.map((a) => [space, ...a.p, ...word]), ctxs = [], owners = [];
-      chains.forEach((t, i) => { for (let m = 1; m < t.length; m++) { ctxs.push(t.slice(0, m)); owners.push([i, t[m]]); } });
-      const got = await nextMany(ctxs, true), weakest = chains.map(() => Infinity), weakWidth = chains.map(() => 0);
-      got.forEach(({c, w}, n) => { const [i, s] = owners[n]; if (c[s] < weakest[i]) { weakest[i] = c[s]; weakWidth[i] = w; } });
-      found.forEach((a, i) => { if (weakest[i] >= MIN && weakest[i] < Infinity) left.push({prefix: a.p.map(name).join(''), weight: weakest[i], width: weakWidth[i]}); });
-      left.sort((a, b) => b.weight - a.weight);
+      // порядок: связи вперёд «x → сосед» (окно 1) и «x сосед → следующий» (окно 3)
+      const ctxs = [], owner = [];
+      cands.forEach((q, i) => { for (const m of [1, 3]) if (m < q.S.length) { ctxs.push(q.S.slice(0, m)); owner.push([i, q.S[m]]); } });
+      const vgot = await nextMany(ctxs, true), weakest = cands.map(() => Infinity);
+      vgot.forEach(({c}, n) => { const [i, s] = owner[n]; weakest[i] = Math.min(weakest[i], c[s]); });
+      const kept = new Map(), grow = [], order = cands.map((q, i) => i).sort((a, b) => cands[b].n - cands[a].n);
+      let taken = 0;
+      for (const i of order) {
+        const q = cands[i], list = kept.get(q.node) || [];
+        kept.set(q.node, list);
+        if (weakest[i] >= MIN && list.length < top && taken < perLevel) {
+          const kid = Object.assign(leaf(name(q.s), q.n, q.w), {s: [q.s, ...q.node.s]});
+          q.node.kids.push(kid); list.push(kid); taken++;
+          if (d < depth && kid.s.length + Math.min(core.length, whole ? 1 : core.length) + 1 <= 18) grow.push(kid); else kid.cut = 'depth';
+        } else { q.node.hidden++; q.node.hiddenSum += q.n; }
+      }
+      for (const node of kept.keys()) node.kids.sort((a, b) => b.c - a.c);
+      front = grow;
     }
-    return {word: word.map(name).join(''), prefix: withPrefix ? message.prefix : null, left, right};
+    const strip = (node) => { delete node.s; node.kids.forEach(strip); return node; };
+    return {word: core.map(name).join(''), whole, leftText: leftText ? message.leftText : null, depth, cuts, left: strip(left), right};
   }
   async function measure() {
     // Снимок проверочных: пока проверка ждёт ответов дочерних, следующий кусок может добавить или заменить проверочные.
