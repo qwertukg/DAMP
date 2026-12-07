@@ -14,6 +14,8 @@
 | `LevelMap`, `TrainingSticks` | карты уровней обученного цикла и углопозиции обучающих картинок | `TrainedLadder.maps`, `TrainedLadder.sticks` |
 | `Prediction`, `Evaluation` | ответ и точность распознавания | `Recognition.predict`, `Recognition.evaluate` |
 | `BenchScore`, `BenchRobustness`, `BenchMethod`, `BenchLevel`, `BenchReport` | честное сравнение DAMP, kNN и CNN | `Recognition.bench` |
+| `TextLevelMap`, `TextSight`, `TextLevelSight`, `TextContinuation` | карты памяти книги и отклик на набранный текст | `TrainedBook.maps`, `TrainedBook.see` |
+| `TextLevelCloseness` | близость двух текстов на уровне памяти книги | `TrainedBook.compare` |
 | `LevelFailed` | ошибка: уровень цикла не сложился | кубики цикла |
 """
 from __future__ import annotations
@@ -680,3 +682,151 @@ class BenchReport:
     gap: dict[str, object] | None
     path: str | None
     seconds: dict[str, float]
+
+
+@dataclass(frozen=True)
+class TextLevelMap:
+    """Карта уровня памяти книги: точки — образцы кодов позиций в окне внимания (опыт текстовой модальности; §5).
+
+    Attributes:
+        keyhole: ширина окна внимания уровня, символов.
+        colour: цвет уровня (r, g, b): красный — самое узкое окно, фиолетовый — самое широкое.
+        rows: строк сетки карты.
+        columns: столбцов сетки карты.
+        y: строка ячейки каждой точки (numpy, порядок точек раскладки).
+        x: столбец ячейки каждой точки.
+        tails: кусок книги каждой точки — последние символы её окна внимания (пробел — `␣`, перевод строки — `⏎`).
+        labels: номер последнего символа точки в алфавите книги (по нему красится карта).
+        places: сколько мест книги хранит точка — позиций с точно таким же кодом.
+        distinct: сколько разных кодов у уровня во всей книге.
+        covered: доля позиций книги, чей код есть на карте.
+        same_symbol: доля соседних точек карты с одним и тем же последним символом.
+        detector_y: строка центра каждого детектора над картой (§6.4; numpy, порядок по слоям: слой 0 — самые широкие поля).
+        detector_x: столбец центра каждого детектора.
+        detector_radius: радиус поля детектора, ячеек.
+        detector_layer: слой детектора — номер его порога λ_d по возрастанию.
+        detector_thresholds: пороги слоёв λ_d по возрастанию.
+    """
+
+    keyhole: int
+    colour: tuple[int, int, int]
+    rows: int
+    columns: int
+    y: object
+    x: object
+    tails: tuple[str, ...]
+    labels: object
+    places: object
+    distinct: int
+    covered: float
+    same_symbol: float
+    detector_y: object = None
+    detector_x: object = None
+    detector_radius: object = None
+    detector_layer: object = None
+    detector_thresholds: tuple[float, ...] = ()
+
+    @property
+    def detectors(self) -> int:
+        """Сколько детекторов над картой."""
+        return 0 if self.detector_radius is None else len(self.detector_radius)
+
+    @property
+    def points(self) -> int:
+        """Сколько точек на карте."""
+        return len(self.tails)
+
+
+@dataclass(frozen=True)
+class TextContinuation:
+    """Одно продолжение набранного текста (§2.2.5, §8.2): символы подряд от курсора и сила каждого.
+
+    Attributes:
+        symbols: достроенные символы (как в книге: пробел и перевод строки — сами символы).
+        strength: сила каждого символа — доля голосов мест книги, где стоит всё продолжение до него включительно;
+            с расстоянием не растёт.
+    """
+
+    symbols: tuple[str, ...]
+    strength: tuple[float, ...]
+
+    @property
+    def text(self) -> str:
+        """Продолжение одной строкой."""
+        return "".join(self.symbols)
+
+
+@dataclass(frozen=True)
+class TextLevelSight:
+    """Что уровень памяти книги сделал с набранным текстом: зажжённые точки карты (§6.1) и продолжения.
+
+    Attributes:
+        keyhole: ширина окна внимания уровня, символов.
+        best: наибольшее сходство кода позиции курсора с кодами уровня.
+        activation: оно же в долях от порога λ_a до единицы: 0 — у порога и ниже, 1 — такой код есть в книге.
+        full: заполнено ли окно внимания набранным текстом; пока нет — сходство считается вхождением (§2.2.2).
+        voters: сколько мест книги голосовало за продолжение.
+        lit_point: зажжённые точки карты уровня (numpy, номера точек `TextLevelMap`).
+        lit_value: их активация — сходство не ниже λ_a.
+        continuations: продолжения от сильного к слабому (`TextContinuation`).
+        fired_detector: сработавшие детекторы карты (§6.5; numpy, номера детекторов `TextLevelMap`).
+        fired_level: их уровни активации E(d) — не ниже порога μ_d.
+        known: окна на весь текст и по центру — сколько последних символов набранного уровень узнал (правило ответа
+            «узнанный отрезок»; без правила — сколько сверялось).
+        lit_back: за сколько символов до курсора стоит позиция, чей код зажигает карту (окна на весь текст и по
+            центру: последняя позиция, чьё окно целиком внутри набранного); −1 — окно ещё не заполнено.
+    """
+
+    keyhole: int
+    best: float
+    activation: float
+    full: bool
+    voters: int
+    lit_point: object
+    lit_value: object
+    continuations: tuple[TextContinuation, ...]
+    fired_detector: object = None
+    fired_level: object = None
+    known: int = 0
+    lit_back: int = 0
+
+
+@dataclass(frozen=True)
+class TextSight:
+    """Отклик памяти книги на набранный текст: уровни от узкого окна к широкому.
+
+    Attributes:
+        symbols: символы набранного текста (буквы — строчные, как в книге).
+        levels: отклик каждого уровня (`TextLevelSight`).
+        seconds: сколько секунд занял отклик.
+        known: сколько последних символов набранного узнал хоть один уровень (правило «узнанный отрезок»; 0 — правило
+            не действует: окна у курсора или `TEXT_STRETCH = false`).
+        compared: сколько символов набранного сверялось (не больше `TEXT_FIT_SYMBOLS`).
+        silent: память молчит — ни один уровень не узнал `TEXT_GATE` символов подряд; продолжений нет.
+    """
+
+    symbols: tuple[str, ...]
+    levels: tuple[TextLevelSight, ...]
+    seconds: float
+    known: int = 0
+    compared: int = 0
+    silent: bool = False
+
+
+@dataclass(frozen=True)
+class TextLevelCloseness:
+    """Близость двух текстов на одном уровне памяти книги: коды окон внимания, которые кончаются в конце текстов.
+
+    Attributes:
+        keyhole: ширина окна внимания уровня, символов: сравниваются последние `keyhole` символов каждого текста.
+        first_ones: единиц в коде первого текста.
+        second_ones: единиц в коде второго текста.
+        shared: общих единиц.
+        similarity: косинусное сходство кодов, 0…1 (§2.2.4); 1 — коды совпали.
+    """
+
+    keyhole: int
+    first_ones: int
+    second_ones: int
+    shared: int
+    similarity: float

@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Граф откликов: рост в реальном времени</title>
+<link rel="icon" href="data:,">
+<style>
+  :root {
+    --bg: #0d0f12; --card: #15181d; --field: #0f1216; --line: #262b33; --line-strong: #3a414c; --grid: #22272e;
+    --text: #e8eaed; --muted: #8b929c; --faint: #5f6772; --accent: #f59e0b; --ok: #4ade80; --button: #253041; --button-hover: #2d3b50;
+    --mono: Consolas, "DejaVu Sans Mono", "Courier New", monospace;
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 "Segoe UI", Arial, sans-serif; }
+  .muted { color: var(--muted); } .small { font-size: 12px; } .grow { flex: 1; }
+  header { display: flex; align-items: center; gap: 14px; padding: 10px 20px; border-bottom: 1px solid var(--line); flex-wrap: wrap; }
+  h1 { margin: 0; font-size: 18px; font-weight: 600; }
+  #status { padding: 3px 10px; border: 1px solid var(--line); border-radius: 999px; color: var(--muted); font-size: 12px; }
+  #status.run { color: var(--text); border-color: var(--line-strong); } #status.run::before { content: "● "; color: var(--ok); }
+  #status.pause::before { content: "❚❚ "; color: var(--muted); }
+  #status.ask { color: var(--accent); border-color: var(--accent); }
+  main { display: flex; flex-direction: column; gap: 12px; padding: 12px 20px 24px; max-width: 1500px; margin: 0 auto; }
+  .card { background: var(--card); border: 1px solid var(--line); border-radius: 10px; padding: 12px 14px; }
+  .head { display: flex; align-items: baseline; gap: 10px; margin-bottom: 10px; flex-wrap: wrap; }
+  h2 { margin: 0; font-size: 14px; font-weight: 600; }
+  .head .muted { font-size: 12px; }
+  .line { display: flex; gap: 10px; align-items: center; flex-wrap: wrap; }
+  .line + .line { margin-top: 8px; }
+  input[type=text], select { background: var(--field); color: var(--text); border: 1px solid var(--line); border-radius: 6px; outline: none; padding: 6px 10px; font: 13px/1.35 var(--mono); }
+  input[type=text]:focus { border-color: #4b5563; }
+  #link { flex: 1; min-width: 260px; }
+  #widths { width: 120px; }
+  button, .button { background: var(--button); color: var(--text); border: 1px solid #3b4a61; border-radius: 6px; padding: 6px 14px; font: inherit; cursor: pointer; }
+  button:hover, .button:hover { background: var(--button-hover); }
+  button:disabled { opacity: .45; cursor: default; }
+  #files input, #graphPick input { display: none; }
+  .preset { padding: 3px 10px; font-size: 12px; background: var(--field); border-color: var(--line-strong); }
+  .preset.mix { border-color: #3b82f6; color: #93c5fd; }
+  .preset.loaded { border-color: #4ade80; }
+  .preset.gated { color: var(--muted); border-style: dashed; }
+  .setting { color: var(--muted); font-size: 13px; display: inline-flex; align-items: center; gap: 6px; }
+  #queue { margin-top: 10px; display: grid; grid-template-columns: minmax(180px, max-content) 1fr max-content; gap: 4px 14px; align-items: center; font-size: 12px; }
+  #queue .bar { height: 6px; background: var(--field); border-radius: 3px; overflow: hidden; }
+  #queue .bar span { display: block; height: 100%; background: #3b82f6; width: 0; }
+  #queue .state { color: var(--muted); font-variant-numeric: tabular-nums; }
+  .tiles { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 10px; }
+  .tile { background: var(--field); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+  .tile .label { color: var(--muted); font-size: 12px; }
+  .tile .value { font-size: 22px; font-weight: 600; font-variant-numeric: tabular-nums; }
+  .tile .sub { color: var(--muted); font-size: 12px; font-variant-numeric: tabular-nums; }
+  .charts { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 12px; }
+  @media (max-width: 1100px) { .charts { grid-template-columns: 1fr; } }
+  .chart h3 { margin: 0; font-size: 13px; font-weight: 600; }
+  .chart .note { color: var(--muted); font-size: 12px; margin: 2px 0 6px; }
+  .legend { display: flex; flex-wrap: wrap; gap: 4px 14px; font-size: 12px; color: var(--muted); margin-bottom: 4px; }
+  .legend i { display: inline-block; width: 14px; height: 2px; border-radius: 1px; margin-right: 6px; vertical-align: 4px; }
+  .plot { position: relative; height: 230px; }
+  .plot canvas { width: 100%; height: 100%; display: block; }
+  .tip { position: absolute; pointer-events: none; background: #0b0d10; border: 1px solid var(--line-strong); border-radius: 6px; padding: 6px 8px; font-size: 12px; white-space: nowrap; display: none; z-index: 2; font-variant-numeric: tabular-nums; }
+  .tip i { display: inline-block; width: 10px; height: 2px; margin-right: 6px; vertical-align: 3px; }
+  table { border-collapse: collapse; font-size: 12px; font-variant-numeric: tabular-nums; width: 100%; }
+  th, td { padding: 4px 12px 4px 0; text-align: right; white-space: nowrap; }
+  th { color: var(--muted); font-weight: 400; border-bottom: 1px solid var(--line); }
+  td:first-child, th:first-child { text-align: left; }
+  tr.total td { font-weight: 600; }
+  .chip { display: inline-block; width: 10px; height: 10px; border-radius: 2px; margin-right: 6px; vertical-align: -1px; }
+  #probe { width: 100%; padding: 8px 12px; font: 17px/1.35 var(--mono); }
+  #answer { margin-top: 8px; min-height: 30px; padding: 6px 12px; font: 20px/1.3 var(--mono); white-space: pre; overflow: hidden; background: var(--field); border: 1px solid var(--line); border-radius: 6px; }
+  .wordbar { display: flex; gap: 12px; align-items: center; flex-wrap: wrap; margin-bottom: 8px; } .wordbar input[type=range] { vertical-align: middle; width: 140px; }
+  #wordGraph { display: block; width: 100%; height: 620px; background: var(--field); border: 1px solid var(--line); border-radius: 6px; cursor: grab; user-select: none; }
+  #wordGraph.drag { cursor: grabbing; } #wordGraph text { fill: var(--text); font: 11px var(--mono); dominant-baseline: central; }
+  #wordGraph .lbl { fill: var(--muted); font-size: 10px; } #wordGraph .hid { fill: var(--faint); font-size: 10px; font-style: italic; }
+  #wordGraph .nd { fill: var(--card); stroke-width: 1.4; } #wordGraph .pick { cursor: pointer; } #wordGraph .on .nd { stroke-width: 3; }
+  #wordGraph .edge { fill: none; stroke-linecap: round; opacity: .9; }
+  #answer .typed { color: var(--text); } #answer .next { color: #60a5fa; } #answer .quiet { color: var(--faint); font: 13px/26px "Segoe UI", Arial, sans-serif; }
+</style>
+</head>
+<body>
+<header>
+  <h1>Граф откликов: рост в реальном времени</h1>
+  <span class="muted small">опыт: память — части и связи, текст не хранится · всё считается в браузере</span>
+  <span id="status">добавьте текст</span>
+  <span class="grow"></span>
+</header>
+<main>
+  <section class="card">
+    <div class="head"><h2>Данные</h2><span class="muted">текст доливается в граф кусками, без пересчёта старого; файлы, ссылки и датасеты Hugging Face можно добавлять в любой момент</span></div>
+    <div class="line">
+      <label id="files" class="button">Добавить файлы…<input id="file" type="file" accept=".txt,text/plain" multiple></label>
+      <input id="link" type="text" spellcheck="false" autocomplete="off" aria-label="ссылка на текст или датасет" placeholder="ссылка на текст или датасет: huggingface.co/datasets/владелец/название"
+        title="прямая ссылка на текст в UTF-8 или датасет Hugging Face: https://huggingface.co/datasets/владелец/название, адрес просмотра …/viewer/конфигурация/раздел или просто «владелец/название»; ?offset=N — начать со строки N">
+      <label class="setting" title="для датасетов Hugging Face: сколько символов взять (пусто — всё, что доступно)">не больше <input id="limit" type="text" placeholder="всё" style="width: 4em"> млн символов</label>
+      <button id="addLink">Добавить по ссылке</button>
+      <button id="pause" disabled>Пауза</button>
+      <button id="saveGraph" disabled title="сохранить граф (не текст) в файл .dgraph: связи и узлы, встреченные не реже двух раз">Сохранить граф</button>
+      <label id="graphPick" class="button" title="загрузить граф из файла .dgraph — сохранённый здесь или собранный вне браузера (tools/text/graph_build.js); его можно проверять и доливать">Загрузить граф…<input id="graphFile" type="file" accept=".dgraph"></label>
+      <select id="serverGraphs" hidden title="графы на сервере (data/text/graph)"></select>
+      <button id="loadServerGraph" hidden>Загрузить с сервера</button>
+    </div>
+    <div class="line">
+      <label class="setting" title="ширины окон: слой на каждую разную ширину; задаются до начала">слои (ширины окон) <input id="widths" type="text" value="1 3 5 7 9 11 13 15 17"></label>
+      <label class="setting" title="конец каждого куска (столько процентов) не идёт в граф: оттуда проверочные запросы — набрано 24 символа, какой следующий">отложить <input id="hold" type="text" value="2" style="width: 3em"> % каждого куска для проверки</label>
+      <label class="setting" title="память таблиц связей и узлов в потоке счёта; когда таблица слоя заполнена, редкое забывается">таблицы <select id="tables"><option value="0">малые</option><option value="1">средние</option><option value="2">большие</option><option value="3" selected>очень большие</option><option value="4">огромные</option><option value="5" hidden>сверхбольшие</option></select></label>
+      <label class="setting" title="запись связи у слоёв шире 3: 12 байт (ключ 8 + счёт 4) или 8 байт (отпечаток 48 бит + счёт до 65 535) — в той же памяти в 1.5 раза больше связей; граф, собранный упакованным, читается только упакованным">запись связи <select id="packed"><option value="0">12 байт</option><option value="1" selected>8 байт</option></select></label>
+      <label class="setting" title="таблицы узлов нужны только графику «Слияние» — ответ строится по связям; без них освобождается около трети памяти таблиц">узлы <select id="nodeTables"><option value="1">есть</option><option value="0" selected>нет</option></select></label>
+      <label class="setting" id="whereBox" hidden title="граф на сервере (tools/text/graph_service.js): таблицы до ~14 ГБ вместо 2–4 ГБ во вкладке, датасеты читает сервис, вкладку можно закрыть — обучение идёт; в браузере — как раньше (и файлы с диска)">граф <select id="where"><option value="server" selected>на сервере</option><option value="browser">в браузере</option></select></label>
+      <label class="setting" title="память текста — дальняя связь внутрь набранного: если конец набранного уже повторялся в нём (от 6 символов) или начало текущего слова уже встречалось как начало слова, ответ берётся оттуда — когда граф сам не уверен (ответил узким слоем). Таблиц не занимает, переобучения не требует: на постоянном наборе +2.1 пункта (61.6 → 63.7 % у графа на 550 млн символов)">память текста <select id="recall"><option value="1" selected>есть</option><option value="0">нет</option></select></label>
+      <label class="setting" title="сито: связь широкого слоя, встреченная впервые, не пишется в таблицу — только отпечаток; со второй встречи — запись со счётом 2. Одиночки не вытесняют повторы: на 550 млн символов +1 пункт качества (60.6 → 61.6 %) за +21 % памяти. В файл графа не сохраняется">сито <select id="sieve"><option value="0">нет</option><option value="25" selected>есть</option></select></label>
+    </div>
+    <div class="line" id="presets"><span class="setting">быстро:</span></div>
+    <div class="line"><span id="hfLogin" class="muted small"></span></div>
+    <div class="line"><span id="readList" class="muted small"></span></div>
+    <div id="queue"></div>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>Сейчас</h2><span class="muted">граф после последнего куска</span></div>
+    <div class="tiles">
+      <div class="tile"><div class="label">прочитано символов</div><div class="value" id="tRead">0</div><div class="sub" id="tReadSub">в граф — 0, отложено — 0</div></div>
+      <div class="tile"><div class="label">скорость</div><div class="value" id="tSpeed">—</div><div class="sub" id="tSpeedSub">символов в секунду счёта</div></div>
+      <div class="tile"><div class="label">память графа</div><div class="value" id="tMemory">—</div><div class="sub" id="tMemorySub">связь — 10 байт</div></div>
+      <div class="tile"><div class="label">алфавит</div><div class="value" id="tAlphabet">0</div><div class="sub" id="tAlphabetSub">«прочее» — 0</div></div>
+      <div class="tile"><div class="label">отложенный текст: верный следующий</div><div class="value" id="tQuality">—</div><div class="sub" id="tQualitySub">запросов пока нет</div></div>
+    </div>
+  </section>
+
+  <section class="charts">
+    <div class="card chart"><h3>Связи по слоям</h3><div class="note">сколько разных связей «узел → следующий символ» слой помнит — встреченных не меньше 2 раз; падения — забывание, когда таблица слоя заполнилась</div><div class="legend" id="legendEdges"></div><div class="plot"><canvas id="chartEdges"></canvas><div class="tip"></div></div></div>
+    <div class="card chart"><h3>Слияние: попало в уже известный узел, % мест</h3><div class="note">за последний кусок; узкие слои сливают почти всё, широкие — тем больше, чем больше прочитано</div><div class="legend" id="legendHits"></div><div class="plot"><canvas id="chartHits"></canvas><div class="tip"></div></div></div>
+    <div class="card chart"><h3>Память графа, МБ</h3><div class="note">помнящиеся связи (не меньше 2 раз) в упакованном виде, 10 байт на связь; выделено под таблицы — в плитке «память»</div><div class="plot"><canvas id="chartMemory"></canvas><div class="tip"></div></div></div>
+    <div class="card chart"><h3>Качество, %</h3><div class="note">набрано 24 символа — какой следующий. Постоянный набор: куски датасетов, которых граф не читал, и «Война и мир» (не дрейфует, совпадает с tools/text/graph_eval.js); отложенное — 2 % каждого куска (меняется вместе с последним датасетом). 4 подряд и молчит — по постоянному набору</div><div class="legend" id="legendQuality"></div><div class="plot"><canvas id="chartQuality"></canvas><div class="tip"></div></div></div>
+    <div class="card chart"><h3>Точность слоёв на отложенном, %</h3><div class="note">из запросов, где слой знает продолжение (связь не реже 2 раз), — у скольких его лучший символ верен; отвечает самый широкий знающий слой</div><div class="legend" id="legendLayerRight"></div><div class="plot"><canvas id="chartLayerRight"></canvas><div class="tip"></div></div></div>
+    <div class="card chart"><h3>Запас качества, % запросов</h3><div class="note">ответ верен — как в «качестве»; верен хоть один слой — потолок, если бы граф выбирал слой без ошибок; при несогласии двух самых широких знающих слоёв — как часто прав широкий и как часто узкий (доля от несогласий)</div><div class="legend" id="legendHeadroom"></div><div class="plot"><canvas id="chartHeadroom"></canvas><div class="tip"></div></div></div>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>Постоянный набор</h2><span class="muted" id="fixedNote">по каждому датасету: куски, которых граф не читал</span></div>
+    <table id="fixedSets"></table>
+    <p class="muted small" id="matchNote" title="«Память документа» — первая дальняя связь, пока только замер (ответ графа она не меняет): самый длинный повтор конца набранного (1000 символов) раньше в нём же и символ, который шёл за повтором. Так устроены механизмы копирования в нейросетях и модель совпадений в сжатии; в мозге — кратковременная память"></p>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>Слои</h2><span class="muted">узлы и связи, что пришло за последний кусок, порог забывания (связи реже порога забыты)</span></div>
+    <table id="layers"></table>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>Проверить</h2><span class="muted">набирайте — граф продолжит по самым сильным связям, даже пока растёт</span><span id="graphKind" class="muted"></span></div>
+    <input id="probe" type="text" spellcheck="false" autocomplete="off" placeholder="например, «в соответствии с»" aria-label="текст для проверки">
+    <div id="answer"><span class="quiet">граф ещё пуст</span></div>
+  </section>
+
+  <section class="card">
+    <div class="head"><h2>Граф слова</h2><span class="muted">в центре — всё набранное (или последнее слово); слева — что граф знает перед ним, справа — продолжения, на глубину ползунка (␣ — пробел). Толщина — счёт связи, цвет — ширина слоя (красный — узкий, фиолетовый — 17). Нажмите на узел слева — справа продолжения от этой левой строки.</span></div>
+    <div class="wordbar small"><label title="в центре — всё, что в поле ввода; иначе — последнее слово"><input id="wordWhole" type="checkbox" checked> по всему полю</label>
+      <label>глубина <input id="wordDepth" type="range" min="1" max="20" value="8"> <span id="wordDepthText">8</span> символов</label>
+      <label>скрывать узлы слабее <input id="wordShare" type="range" min="0" max="20" value="3"> <span id="wordShareText">3 %</span> продолжений узла (и больше 5 у узла; на сторону — 40 сильнейших, поровну по уровням)</label>
+      <button id="wordFit" type="button">вписать</button><span id="wordNote" class="muted"></span></div>
+    <svg id="wordGraph" aria-label="граф набираемого слова"><g id="wordView"></g></svg>
+  </section>
+</main>
+<script src="../browser/engine.js"></script>
+<script src="graph_core.js"></script>
+<script src="hf-token.local.js"></script><!-- токен Hugging Face из .env (tools/text/hf_token_page.py); нет файла — без входа -->
+<script src="page.js"></script>
+</body>
+</html>
