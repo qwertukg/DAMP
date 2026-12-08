@@ -9,11 +9,12 @@
 | `GET /` | страница `static/index.html` |
 | `GET /static/<файл>` | её стили и код (только файлы папки `static/`) |
 | `GET /api/model` | один раз: первичная карта («уровень 0»: точки с углом и местом штриха, детекторы), карты уровней (точки, их окна, детекторы по слоям), углопозиции обучающих картинок, кисть |
-| `GET /api/example` | пример: случайная пятёрка из первых `DASHBOARD_EXAMPLES` картинок MNIST t10k и её номер в MNIST |
+| `GET /api/example` | пример: случайная пятёрка из первых `DASHBOARD_EXAMPLES` картинок MNIST t10k и её номер в MNIST; `?digit=7` — другая цифра, `?mnist=123` — картинка t10k с этим номером (любая из 10 000) |
 | `GET /api/status` | сколько рабочих процессов готово считать рисунки (страница шлёт столько запросов сразу) |
 | `POST /api/see` | рисунок 28×28 → путь по уровням: кусочки, зажжённые точки, сработавшие детекторы, детали (у штриха — его деталь уровня 0: сильнейшая точка первичной карты и сила); класс — ответ памяти (среднее долей голосов кусочков по уровням и согласие уровней, §7.1.13.3), голоса по уровням и вероятности линейного читателя (§9.3); с выбранной точкой карты — ещё и её кусочки |
 | `POST /api/point` | рисунок и выбранная точка карты → все кусочки рисунка, которые её зажгли, по убыванию активации |
 | `GET /api/snapshots` | карты на выбор: снимки из папки загруженного снимка (`--load`), какой загружен, их сверка в этом запуске и ход фоновой сверки (`checking`); можно ли менять и почему нет |
+| `GET /api/settings` | настройки карты, которая сейчас отвечает: значение из снимка, значение своего `config.toml`, раздел, тег и пояснение из комментариев файла настроек; описание снимка |
 | `POST /api/load` | `{"name": снимок}` → цикл другого снимка без перезапуска; сверка — только при первой загрузке снимка в этом запуске: первая картинка сразу, остальные в фоне |
 
 Рисунки считают рабочие процессы (`DASHBOARD_WORKERS`): у каждого свой обученный цикл, поэтому несколько рисунков
@@ -39,12 +40,13 @@ import multiprocessing
 import os
 import queue
 import random
+import re
 import threading
 import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
@@ -57,6 +59,42 @@ SIDE = 28  # сторона рисунка, как у MNIST
 # двумя кадрами удваивала бы время кадра (замер 2026-12-08: рисунок 0.2–0.3 с, с картинкой сверки между кадрами — 0.5–0.6 с).
 CHECK_IDLE_SECONDS = 2.0
 BODY_LIMIT = 65536  # рисунок 28×28 в base64 — около килобайта
+
+
+class ConfigNotes:
+    """Пояснения настроек из файла настроек (client/config.toml): раздел, тег и комментарий над ключом.
+
+    Файл идёт по значимости: разделы «# N. Заголовок», над ключом — пояснение в комментариях, в конце строки ключа —
+    тег ([КАНОН], [РАСШИРЕНИЕ], [НЕ КАНОН]). Ключи, идущие подряд под одним пояснением, делят его.
+    """
+
+    KEY = re.compile(r"^([A-Z][A-Z0-9_]*)\s*=\s*(.*?)\s*(?:#\s*(\[[^\]]+\]).*)?$")
+    SECTION = re.compile(r"^#\s*(\d+\.\s+.+?)\s*$")
+
+    @classmethod
+    def read(cls, path: "str | Path") -> "dict[str, dict]":
+        """Имя настройки → {"section": раздел, "tag": тег, "note": пояснение}, в порядке файла."""
+        found: dict[str, dict] = {}
+        section, block, shared = "", [], ""
+        for line in Path(path).read_text(encoding="utf-8").splitlines():
+            text = line.strip()
+            if not text:
+                block, shared = [], ""
+                continue
+            if text.startswith("#"):
+                title = cls.SECTION.match(text)
+                if title:
+                    section, block, shared = title.group(1), [], ""
+                elif not text.startswith("# ===") and text != "#":
+                    block.append(text.lstrip("#").strip())
+                continue
+            key = cls.KEY.match(text)
+            if key is None:
+                continue  # заголовок раздела [..] и всё прочее
+            if block:
+                shared, block = " ".join(block), []
+            found[key.group(1)] = {"section": section, "tag": (key.group(3) or "").strip("[]"), "note": shared}
+        return found
 
 
 def packed(values, dtype: str) -> str:  # noqa: ANN001
@@ -464,9 +502,14 @@ class DashboardServer:
         self._workers: SightWorkers | None = None  # рабочие процессы: поднимаются в serve
         self._maps: tuple[LevelMap, ...] = ()
         self._lit = int(damp.settings["DASHBOARD_LIT_PER_PIECE"])
+        # Настройки примеров читаются здесь, один раз: чтение настройки на запрос шло бы мимо очереди рисунков, а
+        # значения настроек в системном слое общие на весь процесс.
+        self._example_digit = int(damp.settings["LADDER_FIGURE_DIGIT"])
+        self._example_count = int(damp.settings["DASHBOARD_EXAMPLES"])
         self._model: bytes = b""
-        self._examples = None  # Digits: картинки MNIST t10k для кнопки «пример»
-        self._fives: list[int] = []
+        self._examples = None  # (картинки, цифры) MNIST t10k для кнопки «пример»
+        self._now = damp  # Damp карты, которая сейчас отвечает: после смены карты — с настройками её снимка
+        self._settings: bytes = b""  # ответ /api/settings этой карты (собирается по первому запросу)
 
     @property
     def address(self) -> str:
@@ -492,17 +535,12 @@ class DashboardServer:
         return ladder
 
     def _load_examples(self) -> None:
-        """Примеры кнопки «пример» — проверочные картинки MNIST t10k (в обучении их нет); цифра — та же, что у
-        рисунков проекта. Читаются один раз: в фоне после загрузки карты либо первым нажатием кнопки."""
+        """Примеры кнопки «пример» — проверочные картинки MNIST t10k (в обучении их нет), все 10 000, как есть (без
+        разбора на штрихи: путь рисунка разберёт сам). Читаются один раз: в фоне после загрузки карты либо первым
+        нажатием кнопки."""
         with self._examples_lock:
-            if self._examples is not None:
-                return
-            settings = self._damp.settings
-            examples = self._damp.stimuli.digits(train=1, test=int(settings["DASHBOARD_EXAMPLES"]), train_views=())
-            first, last = examples.groups["test"]
-            labels = examples.labels
-            self._fives = [i for i in range(first, last) if labels[i] == int(settings["LADDER_FIGURE_DIGIT"])]
-            self._examples = examples
+            if self._examples is None:
+                self._examples = self._damp.stimuli.pictures("test")
 
     def _start_background(self, name: str, ladder: TrainedLadder, *, check: bool, same: int = 0) -> None:
         """Запустить фон карты name (прежний фон выходит на ближайшей картинке). Первая картинка сверки уже пройдена
@@ -558,6 +596,36 @@ class DashboardServer:
         model = DashboardData.model(ladder, maps, ladder.sticks(), damp.settings)
         self._model = json.dumps(model, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self._ladder, self._maps, self._answers = ladder, maps, SightAnswers(ladder, maps, self._lit)
+        self._now, self._settings = damp, b""
+
+    LOCAL = ("DASHBOARD_", "LOG_", "CACHE_", "RERUN_", "FIGURE_", "README_FIGURES_", "BENCH_")  # настройки машины и страницы
+
+    def settings(self) -> bytes:
+        """Настройки карты, которая сейчас отвечает, — байты JSON: по каждому ключу файла настроек значение карты (из
+        снимка), значение своего config.toml, раздел, тег и пояснение из комментариев файла; описание снимка."""
+        if not self._settings:
+            # Чтение настроек — под замком смены карты, в очередь с рисунками и фоновой сверкой: значения настроек в
+            # системном слое общие на весь процесс (settings.overridden), и два потока, читающие их разом, сбили бы
+            # друг другу и «своё» значение, и счёт рисунка.
+            with self._switch:
+                damp, own = self._now, Damp(log_file=False)
+                rows = []
+                for name, note in ConfigNotes.read(own.settings.path).items():
+                    try:
+                        value, mine = damp.settings[name], own.settings[name]
+                    except KeyError:
+                        continue
+                    rows.append({"name": name, "value": value, "own": mine, "local": name.startswith(self.LOCAL), **note})
+            snapshot = None
+            if self._root is not None:
+                report = next((item for item in damp.cycle.snapshots(str(self._root)) if Path(item.path).name == self._current), None)
+                if report is not None:
+                    snapshot = {"name": self._current, "label": report.label, "version": report.version, "commit": report.commit,
+                                "created": report.created, "pictures": report.train_pictures, "levels": report.levels,
+                                "megabytes": report.megabytes, "folder": str(self._root)}
+            payload = {"ok": True, "snapshot": snapshot, "config": own.settings.path.name, "version": damp.version, "settings": rows}
+            self._settings = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
+        return self._settings
 
     @property
     def ladder(self) -> TrainedLadder | None:
@@ -652,14 +720,24 @@ class DashboardServer:
                  f", а код — {self._damp.version}; " if version and version != self._damp.version else "")
         return f"снимок {name} {other}прочитать не удалось: {type(error).__name__}: {error}"
 
-    def example(self) -> dict:
-        """Случайная пятёрка MNIST t10k — каждый раз другая — и её номер в MNIST."""
+    def example(self, digit: int | None = None, mnist: int | None = None) -> dict:
+        """Пример MNIST t10k и его номер в MNIST. По умолчанию — случайная пятёрка (цифра рисунков проекта,
+        LADDER_FIGURE_DIGIT) из первых DASHBOARD_EXAMPLES картинок, каждый раз другая; digit — другая цифра; mnist —
+        картинка с этим номером (любая из набора)."""
         self._load_examples()  # обычно уже загружены фоном
-        if not self._fives:
-            raise ValueError("среди примеров нет нужной цифры")
-        picture = self._examples.picture(random.choice(self._fives))
-        image = np.asarray(picture.image, dtype=np.uint8)
-        return {"image": packed(image, "u1"), "mnist": picture.mnist, "digit": picture.digit}
+        images, digits = self._examples
+        if mnist is not None:
+            index = int(mnist)
+            if not 0 <= index < int(images.shape[0]):
+                raise ValueError(f"в MNIST t10k картинки № 0…{int(images.shape[0]) - 1}, а не {index}")
+        else:
+            wanted = self._example_digit if digit is None else int(digit)
+            pool = np.flatnonzero(np.asarray(digits[: self._example_count]) == wanted)
+            if not pool.size:
+                raise ValueError(f"среди примеров нет цифры {wanted}")
+            index = int(random.choice(pool.tolist()))
+        image = np.asarray(images[index], dtype=np.uint8)
+        return {"image": packed(image, "u1"), "mnist": index, "digit": int(digits[index]), "pictures": int(images.shape[0])}
 
     @staticmethod
     def _image(body: dict) -> bytes:
@@ -796,9 +874,20 @@ class DashboardServer:
                 if path == "/api/snapshots":
                     self._json({"ok": True, **server.snapshots()})
                     return
+                if path == "/api/settings":
+                    try:
+                        self._send(200, server.settings(), "application/json; charset=utf-8")
+                    except Exception as error:  # noqa: BLE001
+                        self._json({"ok": False, "error": f"{type(error).__name__}: {error}"}, 500)
+                    return
                 if path == "/api/example":
                     try:
-                        self._json({"ok": True, **server.example()})
+                        query = parse_qs(urlparse(self.path).query)
+                        digit, mnist = query.get("digit", [None])[0], query.get("mnist", [None])[0]
+                        self._json({"ok": True, **server.example(None if digit is None else int(digit),
+                                                                 None if mnist is None else int(mnist))})
+                    except ValueError as error:
+                        self._json({"ok": False, "error": str(error)}, 400)
                     except Exception as error:  # noqa: BLE001
                         self._json({"ok": False, "error": f"{type(error).__name__}: {error}"}, 500)
                     return

@@ -10,6 +10,7 @@
 <header>
   <h1>DAMP <span>живой дашборд</span></h1>
   <label id="snapBox" class="snap" hidden>карта <select id="snapshot" title="Снимок обученного цикла из той же папки, что и загруженный"></select></label>
+  <button id="infoButton" title="Что за карта загружена, её настройки, чем она отличается от прежней, обозначения">ⓘ карта и настройки</button>
   <span id="status" class="muted">загружаю обученный цикл…</span>
   <span class="grow"></span>
   <span id="legend"></span>
@@ -20,34 +21,79 @@
       <h2>Рисунок <span class="muted">кисть как штрих MNIST</span></h2>
       <canvas id="pad" width="560" height="560"></canvas>
       <div class="tools">
-        <button id="undo" title="Убрать последний штрих">↶ штрих</button>
-        <button id="clear" title="Очистить холст">очистить</button>
-        <button id="example" title="Случайная пятёрка MNIST t10k, каждый раз другая">пример: 5</button>
+        <button id="drawTool" class="on" title="Кисть: рисовать">✎ кисть</button>
+        <button id="eraseTool" title="Ластик: стирает нарисованное кистью">◌ ластик</button>
         <button id="moveTool" title="Двигать рисунок мышью или пером; ещё — правой кнопкой, Shift + мышь или стрелками">✋ двигать</button>
-        <button id="home" title="Вернуть рисунок на место">↺ на место</button>
+        <button id="undo" title="Отменить действие (Ctrl+Z)">↶</button>
+        <button id="redo" title="Вернуть отменённое (Ctrl+Y)">↷</button>
+        <button id="clear" title="Очистить холст">очистить</button>
+        <button id="home" title="Вернуть рисунок на место (сдвиг — в ноль)">↺ на место</button>
+      </div>
+      <div class="knob" title="Толщина кисти в пикселях поля 28×28. По умолчанию — как у штриха MNIST (DASHBOARD_BRUSH_WIDTH)">
+        <span>толщина</span><input id="brush" type="range" min="1" max="6" step="0.02" value="2.48">
+        <b id="brushValue"></b><span class="mini"><button id="brushReset" title="Толщина как у штриха MNIST">↺</button></span>
+      </div>
+      <div class="knob" title="Поворот рисунка вокруг его середины, градусы по часовой стрелке">
+        <span>поворот</span><input id="turn" type="range" min="-180" max="180" step="1" value="0">
+        <b id="turnValue">0°</b><span class="mini"><button id="turnLeft" title="На 5° против часовой">−5°</button><button id="turnRight" title="На 5° по часовой">+5°</button><button id="turnReset" title="Без поворота">↺</button></span>
+      </div>
+      <div class="knob" title="Размер рисунка вокруг его середины; толщина линии не меняется">
+        <span>размер</span><input id="scale" type="range" min="50" max="160" step="1" value="100">
+        <b id="scaleValue">100 %</b><span class="mini"><button id="scaleReset" title="Размер как нарисовано">↺</button></span>
+      </div>
+      <div class="tools examples">
+        <button id="example" title="Случайная картинка выбранной цифры из MNIST t10k, каждый раз другая">пример</button>
+        <label title="Цифра примера">цифра <select id="exampleDigit"><option>0</option><option>1</option><option>2</option><option>3</option><option>4</option><option selected>5</option><option>6</option><option>7</option><option>8</option><option>9</option></select></label>
+        <label title="Картинка MNIST t10k по номеру: 0…9999">№ <input id="exampleNumber" type="number" min="0" max="9999" placeholder="MNIST"></label>
       </div>
       <label class="check"><input id="centre" type="checkbox" checked> ставить по центру масс, как MNIST</label>
+      <div class="seenrow" title="Картинка 28×28, которая ушла в сеть: после кисти, поворота, размера, сдвига и центра масс">
+        <canvas id="seen" width="28" height="28"></canvas>
+        <span class="note">что видит сеть: 28×28 после кисти, поворота, размера и центра масс</span>
+      </div>
       <p id="moveNote" class="note"></p>
       <p id="padNote" class="note"></p>
     </section>
     <section class="card" id="answerCard">
-      <h2>Ответ <span class="muted">память: среднее голосов уровней, §7.1.13.3</span></h2>
+      <h2 title="Память: каждый кусочек рисунка голосует цифрой самой похожей точки карты своего уровня; ответ — цифра с наибольшей средней долей голосов по уровням, уверенность — согласие уровней (§2.2.5, §7.1.13.3).">Ответ <span class="muted">память: среднее голосов уровней, §7.1.13.3</span></h2>
       <div id="memory">
         <div id="memoryDigit">—</div>
         <div><div id="memoryKind"></div><div id="memoryWhy" class="note"></div></div>
       </div>
       <div id="voteRows"></div>
-      <h2 class="second">Читатель <span class="muted">линейный слой, §9.3 — мерка для целых цифр</span></h2>
+      <p id="clash" class="note"></p>
+      <h2 class="second" title="Читатель: один линейный слой (softmax) над самыми сильными срабатываниями детекторов всех уровней, обученный на целых цифрах (§9.3). Штраф L2 — DASHBOARD_LINEAR_DECAY.">Читатель <span class="muted">линейный слой, §9.3 — мерка для целых цифр</span></h2>
       <div id="answer"><div id="digit">—</div><div id="bars"></div></div>
       <p id="answerNote" class="note"></p>
     </section>
   </aside>
-  <section id="levels"></section>
+  <section id="right">
+    <div id="mapBar" class="mapbar">
+      <label title="Чем раскрашены точки карт уровней. Цифра — цифра обучающей картинки окна; отклик — только то, что зажёг рисунок; энергия — энергия точки Ê (§5.7); слой — самый узкий слой детекторов, в чьё поле входит точка (§6.4)">раскраска
+        <select id="viewColour"><option value="digit">цифра</option><option value="response">отклик на рисунок</option><option value="energy">энергия точки</option><option value="layer">слой детектора</option></select></label>
+      <label title="Показать точки только одной цифры (остальные приглушены)">цифра
+        <select id="viewDigit"><option value="-1">все</option><option>0</option><option>1</option><option>2</option><option>3</option><option>4</option><option>5</option><option>6</option><option>7</option><option>8</option><option>9</option></select></label>
+      <label title="Показать кластеры только одного слоя детекторов: 0 — самые широкие поля (§7.1.10)">слой
+        <select id="viewLayer"><option value="-1">все</option></select></label>
+      <label class="check" title="Без фона: только точки, которые зажёг рисунок, цветом своей цифры"><input id="viewLit" type="checkbox"> только зажжённое</label>
+      <label class="check" title="Цифра в середине каждого пятна точек одной цифры"><input id="viewLabels" type="checkbox" checked> подписи цифр</label>
+      <label class="slide" title="С какой доли диапазона «порог λ_a … сильнейшая активация» зажжённая точка светится. По умолчанию — DASHBOARD_LIT_FLOOR">яркость от
+        <input id="viewFloor" type="range" min="0" max="0.95" step="0.01"><b id="viewFloorValue"></b></label>
+      <label class="slide" title="Сколько самых набитых кластеров уровня рисуется жирно. По умолчанию — DASHBOARD_TOP_CLUSTERS">жирных кластеров
+        <input id="viewTop" type="range" min="0" max="200" step="1"><b id="viewTopValue"></b></label>
+      <button id="viewReset" title="Вид карт по умолчанию">↺ вид</button>
+    </div>
+    <section id="levels"></section>
+  </section>
 </main>
 <footer id="trace">
   <h2>Путь <span class="muted">щёлкните по точке на карте уровня (или по кусочку на рисунке) — какие кусочки рисунка её зажгли и из каких кусочков они собраны, по уровням</span></h2>
   <div id="traceBody"></div>
 </footer>
+<aside id="info" hidden>
+  <div class="infohead"><b>Карта и настройки</b><button id="infoClose" title="Закрыть">✕</button></div>
+  <div id="infoBody"></div>
+</aside>
 <div id="tip" hidden></div>
 <script src="/static/dashboard.js"></script>
 </body>

@@ -163,6 +163,82 @@ class DashboardSnapshotsTest(unittest.TestCase):
         server.see(other)  # другой рисунок, сразу последним кадром: считается с записью в журнал
         self.assertEqual((seen, len(logged)), ([False, True], 1))
 
+    def test_examples_of_any_digit_and_by_number(self) -> None:
+        """Пример — любая цифра и картинка MNIST t10k по номеру; без уточнений — цифра рисунков проекта."""
+        from torchvision.datasets import MNIST
+
+        server = self._server("a")
+        server.prepare()
+        self.assertTrue(server.wait_background(120))
+        plain = server.example()
+        self.assertEqual(plain["digit"], int(Damp(log_file=False).settings["LADDER_FIGURE_DIGIT"]))
+        self.assertEqual(plain["pictures"], 10000)
+        for digit in (0, 7, 9):
+            found = server.example(digit=digit)
+            self.assertEqual(found["digit"], digit)
+            self.assertLess(found["mnist"], int(Damp(log_file=False).settings["DASHBOARD_EXAMPLES"]))
+        numbered = server.example(mnist=1234)
+        data = MNIST(root="./data", train=False, download=True)
+        self.assertEqual((numbered["mnist"], numbered["digit"]), (1234, int(data.targets[1234])))
+        self.assertEqual(base64.b64decode(numbered["image"]), data.data[1234].numpy().astype(np.uint8).tobytes())
+        with self.assertRaises(ValueError):
+            server.example(mnist=10000)
+        images, digits = Damp(log_file=False).stimuli.pictures("test")
+        self.assertEqual((images.shape, digits.shape, int(digits[1234])), ((10000, 28, 28), (10000,), numbered["digit"]))
+        with self.assertRaises(ValueError):
+            Damp(log_file=False).stimuli.pictures("validation")
+
+    def test_settings_of_the_map_with_notes_from_the_config_file(self) -> None:
+        """/api/settings: значение карты (из снимка), значение своего файла настроек, раздел, тег и пояснение."""
+        from dashboard.server import DashboardServer
+
+        own = bool(Damp(log_file=False).settings["LADDER_SAVE_MAPS"])
+        with tempfile.TemporaryDirectory() as folder:
+            # Снимок, у которого одна настройка счёта не та, что в своём файле настроек (на путь рисунка она не влияет).
+            path = Path(folder) / "other"
+            shutil.copytree(self.root / "a", path)
+            meta = json.loads((path / "snapshot.json").read_text(encoding="utf-8"))
+            meta["settings"]["LADDER_SAVE_MAPS"] = not own
+            (path / "snapshot.json").write_text(json.dumps(meta, ensure_ascii=False), encoding="utf-8")
+            damp = Damp.from_snapshot(str(path), log_file=False, changes={"CACHE_ENABLED": False})
+            server = DashboardServer(damp, load=str(path), workers=0)
+            server.prepare()
+            payload = json.loads(server.settings().decode("utf-8"))  # сверка ещё идёт в фоне: запрос встаёт в очередь
+            self.assertTrue(server.wait_background(120))
+            self.assertEqual(json.loads(server.settings().decode("utf-8")), payload)  # второй запрос — тот же ответ
+            server.ladder.release()
+        self.assertEqual(payload["snapshot"]["name"], "other")
+        self.assertEqual(payload["snapshot"]["pictures"], self.TRAIN)
+        rows = {row["name"]: row for row in payload["settings"]}
+        self.assertGreater(len(rows), 300)
+        growth = rows["LADDER_KEYHOLE_GROWTH"]
+        self.assertEqual(growth["value"], growth["own"])
+        self.assertIn(growth["tag"], ("КАНОН", "РАСШИРЕНИЕ", "НЕ КАНОН"))
+        self.assertTrue(growth["section"] and growth["note"])
+        self.assertFalse(growth["local"])
+        maps = rows["LADDER_SAVE_MAPS"]  # значение карты — из снимка, «своё» — из файла настроек, даже пока идёт сверка
+        self.assertEqual((maps["value"], maps["own"]), (not own, own))
+        self.assertTrue(rows["DASHBOARD_PORT"]["local"])
+
+    def test_config_notes_read_sections_tags_and_shared_comments(self) -> None:
+        from dashboard.server import ConfigNotes
+
+        lines = (
+            "# Шапка файла.", "", "# ====", "# 1. Первый раздел: что мерить", "# ====", "[run]", "# Пояснение к первой", "# настройке.",
+            "FIRST_KEY = 600  # [РАСШИРЕНИЕ]", 'SECOND_KEY = "none"  # [КАНОН]', "", "LONELY_KEY = [1, 2]",
+            "# ====", "# 2. Второй раздел", "# ====", "# Про третью.", "THIRD_KEY = { smooth = 1, article = 2 }  # [НЕ КАНОН] хвост",
+        )
+        text = chr(10).join(lines) + chr(10)
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "config.toml"
+            path.write_text(text, encoding="utf-8")
+            notes = ConfigNotes.read(path)
+        self.assertEqual(list(notes), ["FIRST_KEY", "SECOND_KEY", "LONELY_KEY", "THIRD_KEY"])
+        self.assertEqual(notes["FIRST_KEY"], {"section": "1. Первый раздел: что мерить", "tag": "РАСШИРЕНИЕ", "note": "Пояснение к первой настройке."})
+        self.assertEqual((notes["SECOND_KEY"]["tag"], notes["SECOND_KEY"]["note"]), ("КАНОН", "Пояснение к первой настройке."))
+        self.assertEqual(notes["LONELY_KEY"], {"section": "1. Первый раздел: что мерить", "tag": "", "note": ""})
+        self.assertEqual(notes["THIRD_KEY"], {"section": "2. Второй раздел", "tag": "НЕ КАНОН", "note": "Про третью."})
+
     def test_switch_is_off_with_workers_and_without_snapshot(self) -> None:
         from dashboard.server import DashboardServer
 

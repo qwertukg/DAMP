@@ -124,6 +124,26 @@ class Stimuli(_Stage):
                                    train_views=views)
         return Digits(self._session, groups)
 
+    def pictures(self, split: str = "test") -> tuple[object, object]:
+        """Прогон. Все картинки набора MNIST как есть — без разбора на штрихи (вне статьи: данные).
+
+        Быстро: файл набора читается за доли секунды. Так дашборд берёт пример любой цифры и по номеру MNIST; для
+        цикла нужны цифры со штрихами — `digits`.
+
+        Args:
+            split: набор MNIST: `"test"` (t10k, 10 000 картинок) или `"train"` (60 000).
+
+        Returns:
+            (картинки, цифры): массивы numpy — uint8 формы (N, 28, 28), 0…255, белая цифра на чёрном, и цифра каждой
+            картинки, (N,); номер картинки в массиве — её номер в MNIST.
+
+        Example:
+            >>> images, digits = damp.stimuli.pictures("test")
+            >>> images.shape, int(digits[0])
+            ((10000, 28, 28), 7)
+        """
+        return system.pictures(str(split))
+
     def of_image(self, image, label: int = 0) -> list[Stimulus]:  # noqa: ANN001
         """Прогон. Углопозиции одной картинки.
 

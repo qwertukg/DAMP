@@ -89,6 +89,15 @@ class System:
 
         return _build_extractor(patch_size, contour_only=contour_only, upscale=upscale)
 
+    def pictures(self, split: str):  # noqa: ANN201
+        """Все картинки набора MNIST как есть: (картинки uint8 N × 28 × 28, цифры N) — без разбора на штрихи."""
+        from torchvision.datasets import MNIST
+
+        if split not in ("train", "test"):
+            raise ValueError("набор MNIST: train либо test")
+        data = MNIST(root="./data", train=split == "train", download=True)
+        return data.data.numpy(), data.targets.numpy()
+
     def digits(self, *, train: int, test: int, split: str, shifts, shift_pictures: int, train_views=()):  # noqa: ANN001, ANN201
         """Цифры MNIST с углопозициями: обучающие и их виды (§7.1.4), проверочные и их сдвиги одним набором (DigitGroups)."""
         from damp.stimuli.digits import DigitGroups, MnistDigits

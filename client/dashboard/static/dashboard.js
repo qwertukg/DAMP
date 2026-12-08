@@ -108,7 +108,7 @@ function prepareSight(raw) {
     for (let d = 0; d < M.count; d++) if (V.detCount[d]) ranked.push(d);
     ranked.sort((a, b) => V.detCount[b] - V.detCount[a] || V.detLevel[b] - V.detLevel[a]);
     V.ranked = ranked;
-    V.top = new Set(ranked.slice(0, S.model.topClusters));
+    V.top = new Set(ranked.slice(0, topCount()));
     V.best = new Int32Array(K).fill(-1);
     V.bestLevel = new Float32Array(K);
     for (let k = 0; k < K; k++) {
@@ -143,7 +143,7 @@ function prepareSight(raw) {
     for (let d = 0; d < M.count; d++) if (primary.detCount[d]) ranked.push(d);
     ranked.sort((a, b) => primary.detCount[b] - primary.detCount[a] || primary.detLevel[b] - primary.detLevel[a]);
     primary.ranked = ranked;
-    primary.top = new Set(ranked.slice(0, S.model.topClusters));
+    primary.top = new Set(ranked.slice(0, topCount()));
   }
   return {sticks, levels, primary, digit: raw.digit, probabilities: raw.probabilities, ms: raw.ms, memory: raw.memory || null, votes: raw.votes || []};
 }
@@ -293,22 +293,33 @@ function glyphCanvas(M, i, size, frame) {
 
 // ================================================================== холст и кисть
 const pad = $("pad"), padCtx = pad.getContext("2d");
-// strokes — штрихи в пикселях поля 28×28; move — точка, за которую тянут рисунок; tool — кисть или «двигать»;
-// shift — на сколько рисунок сдвинут с места, где его нарисовали.
-const DRAW = {side: 28, sample: 8, frame: 20, strokes: [], stroke: null, move: null, tool: "draw", shift: [0, 0]};
+// strokes — штрихи в пикселях поля 28×28 (у штриха ластика — признак erase); move — точка, за которую тянут рисунок;
+// tool — кисть, ластик или «двигать»; shift — на сколько рисунок сдвинут с места, где его нарисовали; angle, scale — на
+// сколько он повёрнут (градусы, по часовой стрелке) и во сколько раз увеличен; width — толщина кисти (null — как у
+// штриха MNIST, DASHBOARD_BRUSH_WIDTH); history, future — состояния редактора для отмены и возврата.
+const DRAW = {side: 28, sample: 8, frame: 20, strokes: [], stroke: null, move: null, tool: "draw", shift: [0, 0],
+  angle: 0, scale: 1, width: null, history: [], future: [], layer: null};
+const ERASER = 2.4;  // ластик шире кисти во столько раз
 const ink = document.createElement("canvas");
 ink.width = ink.height = DRAW.side * DRAW.sample;
 const inkCtx = ink.getContext("2d", {willReadFrequently: true});
 
+function brushWidth() { return DRAW.width ?? S.model.brush.width; }
+
+// Штрихи по порядку: кисть рисует, ластик стирает нарисованное до него (холст под штрихи должен быть прозрачным).
 function strokePath(ctx, width) {
-  ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.lineWidth = width; ctx.strokeStyle = "#fff"; ctx.fillStyle = "#fff";
+  ctx.lineCap = "round"; ctx.lineJoin = "round"; ctx.strokeStyle = "#fff"; ctx.fillStyle = "#fff";
   for (const s of DRAW.strokes) {
+    const w = s.erase ? width * ERASER : width;
+    ctx.globalCompositeOperation = s.erase ? "destination-out" : "source-over";
+    ctx.lineWidth = w;
     ctx.beginPath();
-    if (s.length === 2) { ctx.arc(s[0], s[1], width / 2, 0, 2 * Math.PI); ctx.fill(); continue; }
+    if (s.length === 2) { ctx.arc(s[0], s[1], w / 2, 0, 2 * Math.PI); ctx.fill(); continue; }
     ctx.moveTo(s[0], s[1]);
     for (let k = 2; k < s.length; k += 2) ctx.lineTo(s[k], s[k + 1]);
     ctx.stroke();
   }
+  ctx.globalCompositeOperation = "source-over";
 }
 
 // Покрытие клеток 28×28 штрихами (сдвиг dx, dy пикселей): доля каждой клетки, суперсэмплинг ×8.
@@ -316,7 +327,7 @@ function coverage(dx, dy) {
   const n = DRAW.side, q = DRAW.sample, size = n * q;
   inkCtx.setTransform(1, 0, 0, 1, 0, 0); inkCtx.clearRect(0, 0, size, size);
   inkCtx.setTransform(q, 0, 0, q, dx * q, dy * q);
-  strokePath(inkCtx, S.model.brush.width);
+  strokePath(inkCtx, brushWidth());
   const alpha = inkCtx.getImageData(0, 0, size, size).data, cover = new Float32Array(n * n);
   for (let y = 0; y < size; y++) {
     const row = Math.floor(y / q) * n;
@@ -361,6 +372,13 @@ function padPicture() {
   return bytesOf(coverage(c - mx / mass, c - my / mass));
 }
 
+// Окошко «что видит сеть»: картинка 28×28, которая ушла на сервер, — после кисти, поворота, размера и центра масс.
+function showSeen(image) {
+  const canvas = $("seen"), ctx = canvas.getContext("2d"), n = DRAW.side, data = ctx.createImageData(n, n);
+  for (let i = 0; i < n * n; i++) { const v = image ? image[i] : 0; data.data.set([v, v, v, 255], 4 * i); }
+  ctx.putImageData(data, 0, 0);
+}
+
 function drawPad() {
   const size = pad.width, k = size / DRAW.side, edge = (DRAW.side - DRAW.frame) / 2;
   padCtx.setTransform(1, 0, 0, 1, 0, 0); padCtx.fillStyle = "#000"; padCtx.fillRect(0, 0, size, size);
@@ -381,10 +399,142 @@ function drawPad() {
     return;
   }
   if (DRAW.strokes.length) {
+    // Штрихи — в свой прозрачный слой (ластик стирает только их, а не фон холста), слой — на холст с размытием.
+    const layer = DRAW.layer || (DRAW.layer = document.createElement("canvas"));
+    if (layer.width !== size) layer.width = layer.height = size;
+    const l = layer.getContext("2d");
+    l.setTransform(1, 0, 0, 1, 0, 0); l.clearRect(0, 0, size, size);
+    l.setTransform(k, 0, 0, k, 0, 0);
+    strokePath(l, brushWidth());
+    padCtx.setTransform(1, 0, 0, 1, 0, 0);
     padCtx.filter = `blur(${(S.model.brush.sigma * k).toFixed(2)}px)`;
-    strokePath(padCtx, S.model.brush.width);
+    padCtx.drawImage(layer, 0, 0);
     padCtx.filter = "none";
   }
+}
+
+// ------------------------------------------------------------------ редактор: история, поворот, размер, толщина
+function copyStrokes(strokes) {
+  return strokes.map(s => { const copy = s.slice(); if (s.erase) copy.erase = true; return copy; });
+}
+
+function editorState() {
+  return {
+    strokes: copyStrokes(DRAW.strokes), shift: DRAW.shift.slice(), angle: DRAW.angle, scale: DRAW.scale, width: DRAW.width,
+    centre: $("centre").checked, note: $("padNote").innerHTML,
+    example: S.example ? {...S.example, offset: S.example.offset.slice(), shift: S.example.shift.slice()} : null,
+  };
+}
+
+// Законченное действие (штрих, сдвиг, поворот, пример, очистка) — в историю: Ctrl+Z отменяет, Ctrl+Y возвращает.
+function commit() {
+  DRAW.history.push(editorState());
+  if (DRAW.history.length > 200) DRAW.history.shift();
+  DRAW.future = [];
+  syncEditor();
+}
+
+function restore(state) {
+  DRAW.strokes = copyStrokes(state.strokes); DRAW.stroke = null; DRAW.move = null;
+  DRAW.shift = state.shift.slice(); DRAW.angle = state.angle; DRAW.scale = state.scale; DRAW.width = state.width;
+  $("centre").checked = state.centre;
+  $("padNote").innerHTML = state.note;
+  S.example = state.example ? {...state.example, offset: state.example.offset.slice(), shift: state.example.shift.slice()} : null;
+  showShift();
+  syncEditor();
+  changed(true);
+}
+
+function undo() {
+  if (DRAW.history.length < 2) return;
+  DRAW.future.push(DRAW.history.pop());
+  restore(DRAW.history[DRAW.history.length - 1]);
+}
+
+function redo() {
+  const state = DRAW.future.pop();
+  if (!state) return;
+  DRAW.history.push(state);
+  restore(state);
+}
+
+// Ползунки и кнопки редактора — по состоянию рисунка.
+function syncEditor() {
+  if (!S.model) return;
+  const base = S.model.brush.width, width = brushWidth(), own = Math.abs(width - base) >= 0.005;
+  $("brush").value = width;
+  $("brushValue").textContent = `${width.toFixed(2)} px`;
+  $("brushValue").classList.toggle("changed", own);
+  $("brushValue").title = own ? `не как у MNIST: штрих MNIST — ${base} px (DASHBOARD_BRUSH_WIDTH)` : "как у штриха MNIST (DASHBOARD_BRUSH_WIDTH)";
+  $("brush").disabled = $("eraseTool").disabled = Boolean(S.example);  // пример — готовая картинка: кисть и ластик её не меняют
+  $("turn").value = DRAW.angle;
+  $("turnValue").textContent = `${DRAW.angle > 0 ? "+" : ""}${Math.round(DRAW.angle)}°`;
+  $("turnValue").classList.toggle("changed", Math.round(DRAW.angle) !== 0);
+  $("scale").value = Math.round(DRAW.scale * 100);
+  $("scaleValue").textContent = `${Math.round(DRAW.scale * 100)} %`;
+  $("scaleValue").classList.toggle("changed", Math.round(DRAW.scale * 100) !== 100);
+  $("undo").disabled = DRAW.history.length < 2;
+  $("redo").disabled = !DRAW.future.length;
+  for (const [id, tool] of [["drawTool", "draw"], ["eraseTool", "erase"], ["moveTool", "move"]]) $(id).classList.toggle("on", DRAW.tool === tool);
+  pad.classList.toggle("moving", DRAW.tool === "move");
+  pad.classList.toggle("erasing", DRAW.tool === "erase");
+}
+
+// Точка, вокруг которой рисунок поворачивается и меняет размер: середина нарисованного кистью.
+function pivot() {
+  let count = 0, x = 0, y = 0;
+  for (const s of DRAW.strokes) {
+    if (s.erase) continue;
+    for (let k = 0; k < s.length; k += 2) { x += s[k]; y += s[k + 1]; count++; }
+  }
+  return count ? [x / count, y / count] : [DRAW.side / 2, DRAW.side / 2];
+}
+
+// Картинка 28×28, повёрнутая на angle градусов по часовой стрелке и увеличенная в scale раз вокруг своего центра масс.
+function turned(source, angle, scale) {
+  const n = DRAW.side;
+  let mass = 0, mx = 0, my = 0;
+  for (let y = 0; y < n; y++) for (let x = 0; x < n; x++) { const v = source[y * n + x]; mass += v; mx += v * (x + 0.5); my += v * (y + 0.5); }
+  const cx = mass ? mx / mass : n / 2, cy = mass ? my / mass : n / 2;
+  const tile = document.createElement("canvas"); tile.width = tile.height = n;
+  const t = tile.getContext("2d"), data = t.createImageData(n, n);
+  for (let i = 0; i < n * n; i++) { const v = source[i]; data.data.set([v, v, v, 255], 4 * i); }
+  t.putImageData(data, 0, 0);
+  const out = document.createElement("canvas"); out.width = out.height = n;
+  const o = out.getContext("2d", {willReadFrequently: true});
+  o.fillStyle = "#000"; o.fillRect(0, 0, n, n);
+  o.imageSmoothingEnabled = true; o.imageSmoothingQuality = "high";
+  o.translate(cx, cy); o.rotate(angle * Math.PI / 180); o.scale(scale, scale); o.translate(-cx, -cy);
+  o.drawImage(tile, 0, 0);
+  const pixels = o.getImageData(0, 0, n, n).data, result = new Uint8Array(n * n);
+  for (let i = 0; i < n * n; i++) result[i] = pixels[4 * i];
+  return result;
+}
+
+// Пример MNIST после поворота, размера и сдвига (сама картинка MNIST — S.example.original — не меняется).
+function exampleImage() {
+  const e = S.example, plain = !DRAW.angle && DRAW.scale === 1;
+  e.image = shifted(plain ? e.original : turned(e.original, DRAW.angle, DRAW.scale), e.shift[0], e.shift[1]);
+}
+
+// Повернуть рисунок до angle градусов (по часовой стрелке) и привести к размеру scale: штрихи — вокруг середины
+// нарисованного, пример MNIST — вокруг центра масс картинки.
+function reshape(angle, scale) {
+  angle = ((angle + 180) % 360 + 360) % 360 - 180;
+  scale = Math.min(1.6, Math.max(0.5, scale));
+  if (S.example) {
+    DRAW.angle = angle; DRAW.scale = scale;
+    exampleImage();
+  } else if (DRAW.strokes.length) {
+    const turn = (angle - DRAW.angle) * Math.PI / 180, factor = scale / DRAW.scale, [cx, cy] = pivot();
+    const cos = Math.cos(turn), sin = Math.sin(turn);
+    for (const s of DRAW.strokes) for (let k = 0; k < s.length; k += 2) {
+      const dx = s[k] - cx, dy = s[k + 1] - cy;
+      s[k] = cx + factor * (dx * cos - dy * sin); s[k + 1] = cy + factor * (dx * sin + dy * cos);
+    }
+    DRAW.angle = angle; DRAW.scale = scale;
+  }
+  syncEditor();
 }
 
 function padPoint(event) {
@@ -399,8 +549,14 @@ pad.addEventListener("pointerdown", event => {
   event.preventDefault();
   pad.setPointerCapture?.(event.pointerId);
   if (moving) { DRAW.move = padPoint(event); pad.classList.add("grabbing"); return; }
-  if (S.example) { S.example = null; $("padNote").textContent = ""; DRAW.shift = [0, 0]; showShift(); }
-  DRAW.stroke = padPoint(event); DRAW.strokes.push(DRAW.stroke);
+  const erase = DRAW.tool === "erase";
+  if (erase && (S.example || !DRAW.strokes.length)) return;  // стирать нечего: ластик трогает только нарисованное кистью
+  if (S.example) {
+    S.example = null; $("padNote").textContent = ""; DRAW.shift = [0, 0]; DRAW.angle = 0; DRAW.scale = 1; showShift(); syncEditor();
+  }
+  DRAW.stroke = padPoint(event);
+  if (erase) DRAW.stroke.erase = true;
+  DRAW.strokes.push(DRAW.stroke);
   changed(false);
 });
 pad.addEventListener("pointermove", event => {
@@ -420,28 +576,66 @@ pad.addEventListener("pointermove", event => {
   changed(false);
 });
 for (const type of ["pointerup", "pointercancel"]) pad.addEventListener(type, () => {
-  if (DRAW.move) { DRAW.move = null; pad.classList.remove("grabbing"); changed(true); return; }
-  if (DRAW.stroke) { DRAW.stroke = null; changed(true); }
+  if (DRAW.move) { DRAW.move = null; pad.classList.remove("grabbing"); changed(true); commit(); return; }
+  if (DRAW.stroke) { DRAW.stroke = null; changed(true); commit(); }
 });
 $("clear").addEventListener("click", () => {
-  DRAW.strokes = []; DRAW.stroke = null; DRAW.shift = [0, 0]; S.example = null; S.pin = null; $("padNote").textContent = ""; showShift(); changed(true);
+  DRAW.strokes = []; DRAW.stroke = null; DRAW.shift = [0, 0]; DRAW.angle = 0; DRAW.scale = 1;
+  S.example = null; S.pin = null; $("padNote").textContent = ""; showShift(); changed(true); commit();
 });
-$("undo").addEventListener("click", () => { DRAW.strokes.pop(); DRAW.stroke = null; changed(true); });
-$("centre").addEventListener("change", () => { showShift(); changed(true); });
-$("example").addEventListener("click", loadExample);
-$("moveTool").addEventListener("click", () => {
-  DRAW.tool = DRAW.tool === "move" ? "draw" : "move";
-  $("moveTool").classList.toggle("on", DRAW.tool === "move");
-  pad.classList.toggle("moving", DRAW.tool === "move");
+$("undo").addEventListener("click", undo);
+$("redo").addEventListener("click", redo);
+$("centre").addEventListener("change", () => { showShift(); changed(true); commit(); });
+$("example").addEventListener("click", () => loadExample());
+$("exampleDigit").addEventListener("change", () => loadExample());
+$("exampleNumber").addEventListener("change", () => {
+  const number = parseInt($("exampleNumber").value, 10);
+  if (Number.isInteger(number)) loadExample(number);
+});
+for (const [id, tool] of [["drawTool", "draw"], ["eraseTool", "erase"], ["moveTool", "move"]]) $(id).addEventListener("click", () => {
+  DRAW.tool = DRAW.tool === tool ? "draw" : tool;  // повторное нажатие ластика или «двигать» — снова кисть
+  syncEditor();
 });
 $("home").addEventListener("click", home);
+// Толщина кисти: пока ползунок ведут — рисунок пересчитывается на лету, отпустили — действие в историю.
+$("brush").addEventListener("input", () => {
+  const value = +$("brush").value;
+  DRAW.width = Math.abs(value - S.model.brush.width) < 0.005 ? null : value;
+  syncEditor(); changed(false);
+});
+$("brush").addEventListener("change", () => { changed(true); commit(); });
+$("brushReset").addEventListener("click", () => { DRAW.width = null; syncEditor(); changed(true); commit(); });
+$("turn").addEventListener("input", () => { reshape(+$("turn").value, DRAW.scale); changed(false); });
+$("turn").addEventListener("change", () => { changed(true); commit(); });
+$("turnLeft").addEventListener("click", () => { reshape(DRAW.angle - 5, DRAW.scale); changed(true); commit(); });
+$("turnRight").addEventListener("click", () => { reshape(DRAW.angle + 5, DRAW.scale); changed(true); commit(); });
+$("turnReset").addEventListener("click", () => { reshape(0, DRAW.scale); changed(true); commit(); });
+$("scale").addEventListener("input", () => { reshape(DRAW.angle, +$("scale").value / 100); changed(false); });
+$("scale").addEventListener("change", () => { changed(true); commit(); });
+$("scaleReset").addEventListener("click", () => { reshape(DRAW.angle, 1); changed(true); commit(); });
 window.addEventListener("keydown", event => {
   // Стрелки — сдвиг рисунка на 1 пиксель поля 28×28 (если фокус не в поле ввода).
-  if (!S.model || event.target.closest?.("input, textarea, select")) return;
+  if (!S.model || event.target.closest?.("input[type=number], input[type=text], textarea, select")) return;
+  if ((event.ctrlKey || event.metaKey) && !event.altKey) {
+    // Ctrl+Z — отменить действие редактора, Ctrl+Y или Ctrl+Shift+Z — вернуть (по клавише, а не по букве раскладки).
+    if (event.code === "KeyZ" && !event.shiftKey) { event.preventDefault(); undo(); return; }
+    if (event.code === "KeyY" || (event.code === "KeyZ" && event.shiftKey)) { event.preventDefault(); redo(); return; }
+  }
+  if (!event.ctrlKey && !event.altKey && !event.metaKey) {
+    // Цифра — развернуть колонку этого уровня на всё поле (ещё раз — вернуть), Esc — все колонки поровну.
+    if (/^[0-9]$/.test(event.key)) {
+      const column = allCards().findIndex(item => (item.M.number ?? 0) === +event.key);
+      if (column >= 0) { event.preventDefault(); focusColumn(column); }
+      return;
+    }
+    if (event.key === "Escape") { resetColumns(); return; }
+  }
+  if (event.target.closest?.("input[type=range]")) return;  // стрелки на ползунке двигают ползунок
   const step = {ArrowLeft: [-1, 0], ArrowRight: [1, 0], ArrowUp: [0, -1], ArrowDown: [0, 1]}[event.key];
   if (!step) return;
   event.preventDefault();
   moveBy(step[0], step[1], true);
+  commit();
 });
 
 // Сдвиг рисунка по холсту на (dx, dy) пикселей поля 28×28. Штрихи двигаются как есть (дробно); пример MNIST —
@@ -455,7 +649,7 @@ function moveBy(dx, dy, final) {
     const ix = Math.round(e.offset[0]), iy = Math.round(e.offset[1]);
     if (ix === e.shift[0] && iy === e.shift[1]) return;
     e.shift = [ix, iy];
-    e.image = shifted(e.original, ix, iy);
+    exampleImage();
   } else if (DRAW.strokes.length) {
     for (const s of DRAW.strokes) for (let k = 0; k < s.length; k += 2) { s[k] += dx; s[k + 1] += dy; }
     DRAW.shift[0] += dx; DRAW.shift[1] += dy;
@@ -479,7 +673,8 @@ function shifted(source, dx, dy) {
 // Вернуть рисунок туда, где его нарисовали (пример — на место в MNIST).
 function home() {
   if (S.example) {
-    S.example.offset = [0, 0]; S.example.shift = [0, 0]; S.example.image = S.example.original;
+    S.example.offset = [0, 0]; S.example.shift = [0, 0];
+    exampleImage();
   } else {
     const [sx, sy] = DRAW.shift;
     for (const s of DRAW.strokes) for (let k = 0; k < s.length; k += 2) { s[k] -= sx; s[k + 1] -= sy; }
@@ -487,6 +682,7 @@ function home() {
   }
   showShift();
   changed(true);
+  commit();
 }
 
 function showShift() {
@@ -501,15 +697,23 @@ function showShift() {
   $("moveNote").textContent = text;
 }
 
-async function loadExample() {
-  const answer = await (await fetch("/api/example")).json();
+// Пример MNIST t10k: случайная картинка выбранной цифры (каждый раз другая) либо картинка с номером mnist.
+async function loadExample(mnist) {
+  const query = Number.isInteger(mnist) ? `mnist=${mnist}` : `digit=${$("exampleDigit").value}`;
+  const answer = await (await fetch(`/api/example?${query}`)).json();
   if (!answer.ok) { $("padNote").textContent = answer.error; return; }
-  DRAW.strokes = []; DRAW.stroke = null; DRAW.shift = [0, 0]; S.pin = null;
+  DRAW.strokes = []; DRAW.stroke = null; DRAW.shift = [0, 0]; DRAW.angle = 0; DRAW.scale = 1; S.pin = null;
   const image = dec(answer.image, Uint8Array);
-  S.example = {image, original: image, mnist: answer.mnist, offset: [0, 0], shift: [0, 0]};
+  S.example = {image, original: image, mnist: answer.mnist, digit: answer.digit, offset: [0, 0], shift: [0, 0]};
   showShift();
-  $("padNote").innerHTML = `Пример: цифра «${answer.digit}», MNIST t10k № <b>${answer.mnist}</b> (каждый раз другая).`;
+  $("exampleNumber").value = answer.mnist;
+  $("exampleNumber").max = answer.pictures - 1;
+  $("exampleNumber").blur();  // фокус — с поля номера: дальше Ctrl+Z и цифры относятся к рисунку и колонкам
+  $("exampleDigit").value = String(answer.digit);
+  $("padNote").innerHTML = `Пример: цифра «${answer.digit}», MNIST t10k № <b>${answer.mnist}</b>` +
+    (Number.isInteger(mnist) ? "." : " (каждый раз другая).");
   changed(true);
+  commit();
 }
 
 function changed(final) { drawPad(); schedule(final); }
@@ -537,9 +741,10 @@ async function send() {
   S.dirty = false;
   if (!DRAW.strokes.length && !S.example) {
     // Холст пуст: ответы на прежние рисунки, которые ещё в пути, больше не нужны.
-    S.final = false; S.sight = null; S.image = null; S.applied = ++S.sequence; render(); return;
+    S.final = false; S.sight = null; S.image = null; S.applied = ++S.sequence; showSeen(null); render(); return;
   }
   const number = ++S.sequence, final = S.final, image = padPicture(), sent = performance.now();
+  showSeen(image);
   S.final = false;
   S.inflight++;
   S.lastSend = sent;
@@ -615,14 +820,13 @@ function remember() {
 function buildCards() {
   const box = $("levels");
   box.innerHTML = "";
-  box.style.gridTemplateColumns = `repeat(${S.model.levels.length + (S.model.primary ? 1 : 0)}, minmax(0, 1fr))`;
   S.primaryCard = S.model.primary ? buildPrimaryCard(box) : null;
   S.cards = S.model.levels.map((M, n) => {
     const card = document.createElement("article");
     card.className = "level";
     card.innerHTML = `<div class="head"><span class="badge">${M.number}</span><b>Уровень ${M.number}</b><span class="chips"></span></div>
       <div class="top"><canvas class="pieces"></canvas><div class="stats"></div></div>
-      <div class="mapwrap"><canvas class="map"></canvas><div class="zoom"><button data-z="1.4">+</button><button data-z="0.7">−</button><button data-z="0">⤢</button></div></div>`;
+      <div class="mapwrap"><canvas class="map"></canvas><div class="zoom"><button data-z="1.4">+</button><button data-z="0.7">−</button><button data-z="0">⤢</button></div><div class="mapnote"></div></div>`;
     box.appendChild(card);
     const item = {card, n, M, pieces: card.querySelector(".pieces"), map: card.querySelector(".map"), chips: card.querySelector(".chips"),
       stats: card.querySelector(".stats"), view: null, keep: {}};
@@ -634,11 +838,14 @@ function buildCards() {
     }));
     return item;
   });
+  setupColumns();
+  syncView();
   resize();
 }
 
 function resize() {
-  for (const item of (S.primaryCard ? [S.primaryCard] : []).concat(S.cards)) {
+  for (const item of allCards()) {
+    if (item.narrow) continue;  // свёрнутая колонка: полоска с номером уровня, рисовать нечего
     const wrap = item.map.parentElement, side = Math.max(120, Math.min(wrap.clientWidth, wrap.clientHeight));
     item.map.style.width = item.map.style.height = side + "px";
     item.map.width = item.map.height = Math.round(side * DPR);
@@ -650,7 +857,148 @@ function resize() {
   }
   render();
 }
-window.addEventListener("resize", () => { clearTimeout(S.resizeTimer); S.resizeTimer = setTimeout(resize, 120); });
+window.addEventListener("resize", () => {
+  clearTimeout(S.resizeTimer);
+  S.resizeTimer = setTimeout(() => {
+    if (!S.model) return;
+    COLS.widths = fitColumns(COLS.widths, columnsRoom());
+    applyColumns();
+  }, 120);
+});
+
+// ================================================================== колонки уровней: ширина, сворачивание, разворот
+// Границу между колонками тянут мышью в обе стороны: колонка растёт, соседние по очереди сжимаются до узкой полоски с
+// номером уровня. Двойной щелчок по заголовку (или цифра уровня на клавиатуре) разворачивает уровень на всё поле,
+// повторный возвращает прежние ширины; Esc или двойной щелчок по границе — все поровну. Широкая колонка отдаёт карте
+// всю высоту, числа уходят вбок. Ширины помнятся в браузере (по числу колонок).
+const COLS = {narrow: 34, snap: 46, wide: 620, widths: [], before: null, focus: -1, drag: null, timer: 0};
+
+function allCards() { return (S.primaryCard ? [S.primaryCard] : []).concat(S.cards); }
+
+function columnsRoom() {
+  const box = $("levels"), n = allCards().length, gap = parseFloat(getComputedStyle(box).columnGap) || 0;
+  return Math.max(n * COLS.narrow, box.clientWidth - gap * (n - 1));
+}
+
+function equalColumns() {
+  const n = allCards().length, room = columnsRoom();
+  return Array.from({length: n}, () => room / n);
+}
+
+// Ширины под ширину поля: свёрнутые остаются полосками, остальные делят остаток в прежних долях.
+function fitColumns(widths, room) {
+  const narrow = widths.map(w => w <= COLS.narrow + 0.5);
+  if (!widths.length || narrow.every(Boolean)) return equalColumns();
+  const fixed = narrow.filter(Boolean).length * COLS.narrow;
+  const free = widths.reduce((sum, w, i) => sum + (narrow[i] ? 0 : w), 0);
+  return widths.map((w, i) => narrow[i] ? COLS.narrow : Math.max(COLS.narrow + 1, w * (room - fixed) / free));
+}
+
+function columnsKey() { return `damp.dashboard.columns.${allCards().length}`; }
+
+function loadColumns() {
+  const n = allCards().length, room = columnsRoom();
+  COLS.before = null; COLS.focus = -1;
+  let shares = null;
+  try { shares = JSON.parse(localStorage.getItem(columnsKey()) || "null"); } catch (error) { shares = null; }
+  const known = Array.isArray(shares) && shares.length === n && shares.every(v => typeof v === "number" && v >= 0);
+  COLS.widths = known ? fitColumns(shares.map(v => v * room), room) : equalColumns();
+}
+
+function saveColumns() {
+  const room = columnsRoom();
+  try { localStorage.setItem(columnsKey(), JSON.stringify(COLS.widths.map(w => +(w / room).toFixed(5)))); } catch (error) { /* без памяти */ }
+}
+
+function applyColumns(redraw = true) {
+  const cards = allCards();
+  $("levels").style.gridTemplateColumns = COLS.widths.map(w => `${w.toFixed(1)}px`).join(" ");
+  cards.forEach((item, i) => {
+    item.narrow = COLS.widths[i] <= COLS.narrow + 0.5;
+    item.card.classList.toggle("narrow", item.narrow);
+    item.card.classList.toggle("wide", COLS.widths[i] >= COLS.wide);
+    item.card.classList.toggle("focus", COLS.focus === i);
+  });
+  if (redraw) resize();
+}
+
+// Граница между колонками i и i + 1 сдвинута на dx от места, где её взяли: растёт колонка, в чью сторону от границы
+// не тянут, а сжимаются по очереди те, на кого границу ведут; колонка уже COLS.snap сверх полоски сворачивается совсем.
+function dragColumn(start, i, dx) {
+  const widths = start.slice(), grow = dx > 0 ? i : i + 1, step = dx > 0 ? 1 : -1;
+  let need = Math.abs(dx), taken = 0;
+  for (let j = dx > 0 ? i + 1 : i; j >= 0 && j < widths.length && need > 0; j += step) {
+    let give = Math.min(need, widths[j] - COLS.narrow);
+    if (give <= 0) continue;
+    if (widths[j] - give < COLS.narrow + COLS.snap) give = widths[j] - COLS.narrow;
+    widths[j] -= give; taken += give; need -= Math.min(need, give);
+  }
+  widths[grow] += taken;
+  return widths;
+}
+
+// Развернуть колонку на всё поле (остальные — полоски); повторно по той же — вернуть прежние ширины.
+function focusColumn(i) {
+  const n = allCards().length, room = columnsRoom();
+  if (i < 0 || i >= n) return;
+  if (COLS.focus === i && COLS.before) {
+    COLS.widths = fitColumns(COLS.before, room); COLS.before = null; COLS.focus = -1;
+  } else {
+    if (COLS.focus < 0) COLS.before = COLS.widths.slice();
+    COLS.focus = i;
+    COLS.widths = Array.from({length: n}, (_, j) => j === i ? room - (n - 1) * COLS.narrow : COLS.narrow);
+  }
+  applyColumns();
+  saveColumns();
+}
+
+function resetColumns() {
+  COLS.before = null; COLS.focus = -1; COLS.widths = equalColumns();
+  applyColumns();
+  saveColumns();
+}
+
+function setupColumns() {
+  const cards = allCards();
+  cards.forEach((item, i) => {
+    const head = item.card.querySelector(".head");
+    head.title = "Двойной щелчок — развернуть уровень на всё поле (ещё раз — вернуть). Границу колонки можно тянуть; Esc — все поровну.";
+    head.addEventListener("dblclick", event => { event.preventDefault(); focusColumn(i); });
+    item.card.addEventListener("click", () => { if (item.narrow) focusColumn(i); });
+    if (i === cards.length - 1) return;
+    const grip = document.createElement("div");
+    grip.className = "grip";
+    grip.title = "Тяните — шире эта колонка или соседняя; двойной щелчок — все колонки поровну";
+    item.card.appendChild(grip);
+    grip.addEventListener("click", event => event.stopPropagation());
+    grip.addEventListener("dblclick", event => { event.stopPropagation(); resetColumns(); });
+    grip.addEventListener("pointerdown", event => {
+      event.preventDefault(); event.stopPropagation();
+      grip.setPointerCapture?.(event.pointerId);
+      COLS.drag = {i, x: event.clientX, start: COLS.widths.slice()};
+      document.body.classList.add("resizing");
+    });
+    grip.addEventListener("pointermove", event => {
+      const drag = COLS.drag;
+      if (!drag || drag.i !== i) return;
+      COLS.widths = dragColumn(drag.start, i, event.clientX - drag.x);
+      COLS.before = null; COLS.focus = -1;
+      applyColumns(false);
+      clearTimeout(COLS.timer);
+      COLS.timer = setTimeout(resize, 60);  // карты перерисовываются, когда границу придержали
+    });
+    for (const type of ["pointerup", "pointercancel"]) grip.addEventListener(type, () => {
+      if (!COLS.drag || COLS.drag.i !== i) return;
+      COLS.drag = null;
+      document.body.classList.remove("resizing");
+      clearTimeout(COLS.timer);
+      applyColumns();
+      saveColumns();
+    });
+  });
+  loadColumns();
+  applyColumns(false);
+}
 
 function fit(item) {
   const M = item.M, size = item.map.width, s = size / (Math.max(M.width, M.height) * 1.02);
@@ -673,7 +1021,7 @@ function buildPrimaryCard(box) {
   card.className = "level";
   card.innerHTML = `<div class="head"><span class="badge">0</span><b>Уровень 0</b><span class="chips"></span></div>
     <div class="top"><canvas class="pieces"></canvas><div class="stats"></div></div>
-    <div class="mapwrap"><canvas class="map"></canvas><div class="zoom"><button data-z="1.4">+</button><button data-z="0.7">−</button><button data-z="0">⤢</button></div></div>`;
+    <div class="mapwrap"><canvas class="map"></canvas><div class="zoom"><button data-z="1.4">+</button><button data-z="0.7">−</button><button data-z="0">⤢</button></div><div class="mapnote"></div></div>`;
   box.appendChild(card);
   const item = {card, M: S.model.primary, pieces: card.querySelector(".pieces"), map: card.querySelector(".map"),
     chips: card.querySelector(".chips"), stats: card.querySelector(".stats"), view: null, keep: {}, under: -1};
@@ -738,7 +1086,7 @@ function drawPrimaryMap(item) {
   const size = Math.max(1, s);
   // Точки карты (десятки тысяч клеток) от наведения не зависят: они рисуются один раз на рисунок и вид карты в свой
   // слой, дальше слой копируется (как у карт уровней, drawMap) — 17 мс из 25–40 мс отрисовки ответа (замер 2026-12-08).
-  const key = [W, H, s.toFixed(4), view.ox.toFixed(2), view.oy.toFixed(2), V ? S.sightId : "нет"].join("|");
+  const key = [W, H, s.toFixed(4), view.ox.toFixed(2), view.oy.toFixed(2), V ? S.sightId : "нет", litFloor().toFixed(3)].join("|");
   if (!item.base || item.base.key !== key) {
     const layer = (item.base && item.base.canvas) || document.createElement("canvas");
     layer.width = W; layer.height = H;
@@ -746,7 +1094,7 @@ function drawPrimaryMap(item) {
     b.setTransform(1, 0, 0, 1, 0, 0); b.globalAlpha = 1; b.fillStyle = "#000"; b.fillRect(0, 0, W, H);
     // Без рисунка карта видна целиком; с рисунком точки приглушены, а зажжённые горят: яркость растёт от доли
     // DASHBOARD_LIT_FLOOR диапазона «λ_a … сильнейшая активация» до его верха (как у карт уровней).
-    const low = M.activation, span = V ? Math.max(1e-6, V.actHigh - low) : 1, floor = S.model.litFloor, dim = V ? 0.24 : 0.9;
+    const low = M.activation, span = V ? Math.max(1e-6, V.actHigh - low) : 1, floor = litFloor(), dim = V ? 0.24 : 0.9;
     const x0 = Math.max(0, Math.floor(-view.ox / s)), x1 = Math.min(M.width - 1, Math.floor((W - view.ox) / s));
     const y0 = Math.max(0, Math.floor(-view.oy / s)), y1 = Math.min(M.height - 1, Math.floor((H - view.oy) / s));
     const marks = s >= 12 * DPR;
@@ -796,16 +1144,16 @@ function renderPrimaryStats(item) {
     ? `точка: угол ${M.angle[item.under].toFixed(0)}° · место x ${M.x[item.under].toFixed(1)}, y ${M.y[item.under].toFixed(1)} · из цифры «${M.labels[item.under]}»` : "";
   item.chips.textContent = under || (V ? `штрихов ${V.sticks} · точек ${V.litPoints} · кластеров ${V.ranked.length}` : "первичная карта: цвет — угол штриха");
   const rows = [
-    `<div class="row"><span>точек на карте</span><b>${M.points}</b></div>`,
-    `<div class="row"><span>сетка карты</span><b>${M.width} × ${M.height}</b></div>`,
-    `<div class="row"><span>период угла</span><b>${M.period.toFixed(0)}°</b></div>`,
+    statRow("точек на карте", M.points, HINTS.mapPoints),
+    statRow("сетка карты", `${M.width} × ${M.height}`, HINTS.grid),
+    statRow("период угла", `${M.period.toFixed(0)}°`, HINTS.period),
   ];
   if (V) rows.push(
-    `<div class="row"><span>штрихов рисунка</span><b>${V.sticks}</b></div>`,
-    `<div class="row"><span>зажжено точек</span><b>${V.litPoints} из ${M.points}</b></div>`,
-    `<div class="row"><span>пар «штрих → точка»</span><b>${V.litPairs}</b></div>`,
-    `<div class="row"><span>срабатываний</span><b>${V.firedTotal}</b></div>`,
-    `<div class="row"><span>кластеров набито</span><b>${V.ranked.length}</b></div>`);
+    statRow("штрихов рисунка", V.sticks, HINTS.sticks),
+    statRow("зажжено точек", `${V.litPoints} из ${M.points}`, HINTS.lit),
+    statRow("пар «штрих → точка»", V.litPairs, HINTS.pairs),
+    statRow("срабатываний", V.firedTotal, HINTS.fired),
+    statRow("кластеров набито", V.ranked.length, HINTS.clusters));
   rows.push(`<div class="clusters"><div class="cl">точка — штрих: угол и место</div><div class="cl">цвет — угол штриха</div></div>`);
   item.stats.innerHTML = rows.join("");
 }
@@ -995,7 +1343,7 @@ function pieceAt(item, event) {
 function drawMap(item) {
   const canvas = item.map, ctx = canvas.getContext("2d"), M = item.M, view = item.view, W = canvas.width, H = canvas.height, s = view.s;
   // Фон карты от рисунка не зависит: один раз на положение и масштаб.
-  const key = [W, H, s.toFixed(4), view.ox.toFixed(2), view.oy.toFixed(2)].join("|");
+  const key = [W, H, s.toFixed(4), view.ox.toFixed(2), view.oy.toFixed(2), viewKey()].join("|");
   if (item.keep.key !== key) {
     const back = item.keep.canvas || document.createElement("canvas");
     back.width = W; back.height = H;
@@ -1008,11 +1356,39 @@ function drawMap(item) {
       if (i < 0) continue;
       const left = view.ox + x * s, top = view.oy + y * s;
       if (s >= 16 * DPR) {
-        b.strokeStyle = CLASS[M.labels[i]]; b.globalAlpha = 0.35; b.lineWidth = 1; b.strokeRect(left + 0.5, top + 0.5, s - 1, s - 1); b.globalAlpha = 1;
-        glyph(b, M, i, left, top, s);
-      } else {
-        b.fillStyle = CLASS[M.labels[i]]; b.globalAlpha = 0.2; b.fillRect(left, top, Math.max(1, s), Math.max(1, s)); b.globalAlpha = 1;
+        // Крупно: в клетке — содержимое окна точки; фильтр цифры приглушает чужие.
+        if (VIEW.litOnly) continue;
+        b.strokeStyle = CLASS[M.labels[i]]; b.globalAlpha = hiddenDigit(M, i) ? 0.08 : 0.35; b.lineWidth = 1;
+        b.strokeRect(left + 0.5, top + 0.5, s - 1, s - 1); b.globalAlpha = 1;
+        if (!hiddenDigit(M, i)) glyph(b, M, i, left, top, s);
+        continue;
       }
+      if (VIEW.litOnly) continue;  // только зажжённое: фон не рисуется, зажжённые точки — своим цветом (drawResponse)
+      // Раскраска точки: цифра обучающей картинки (как раньше), нейтральная (виден только отклик на рисунок),
+      // энергия точки Ê либо самый узкий слой детекторов, в чьё поле она входит.
+      let colour = CLASS[M.labels[i]], alpha = 0.2;
+      if (VIEW.colour === "response") { colour = "#8a93a3"; alpha = 0.1; }
+      else if (VIEW.colour === "energy") { colour = energyColour(M.energies[i]); alpha = 0.9; }
+      else if (VIEW.colour === "layer") {
+        const bits = pointLayers(M)[i], deepest = bits ? 31 - Math.clz32(bits) : -1;
+        const layer = VIEW.layer >= 0 ? ((bits >> VIEW.layer) & 1 ? VIEW.layer : -1) : deepest;
+        colour = layer >= 0 ? LAYER[layer % LAYER.length] : "#6b7280"; alpha = layer >= 0 ? 0.5 : 0.1;
+      }
+      if (hiddenDigit(M, i)) alpha *= 0.15;
+      b.fillStyle = colour; b.globalAlpha = alpha; b.fillRect(left, top, Math.max(1, s), Math.max(1, s)); b.globalAlpha = 1;
+    }
+    if (VIEW.labels && !VIEW.litOnly && s < 16 * DPR) {
+      // Подписи островов: цифра в середине каждого связного пятна точек одной цифры.
+      b.textAlign = "center"; b.textBaseline = "middle"; b.lineJoin = "round";
+      for (const island of islands(M)) {
+        if (VIEW.digit >= 0 && island.digit !== VIEW.digit) continue;
+        const px = view.ox + island.x * s, py = view.oy + island.y * s, size = Math.min(30, Math.max(10, Math.sqrt(island.size) * s * 0.42));
+        if (px < 0 || py < 0 || px > W || py > H) continue;
+        b.font = `700 ${Math.round(size)}px Segoe UI, Arial`;
+        b.lineWidth = Math.max(2.5, size / 5); b.strokeStyle = "rgba(0,0,0,0.85)"; b.strokeText(String(island.digit), px, py);
+        b.fillStyle = VIEW.colour === "digit" ? CLASS[island.digit] : "#fff"; b.fillText(String(island.digit), px, py);
+      }
+      b.textBaseline = "alphabetic";
     }
     item.keep = {key, canvas: back};
   }
@@ -1047,14 +1423,16 @@ function drawResponse(ctx, item, V, glow) {
   const cx = d => view.ox + (M.det[5 * d + 1] + 0.5) * s, cy = d => view.oy + (M.det[5 * d] + 0.5) * s;
   // Зажжённые точки (§6.1). Рисунок зажигает почти всю карту (порог λ_a уровня низкий), поэтому светятся только
   // сильные совпадения: яркость растёт от доли DASHBOARD_LIT_FLOOR диапазона «λ_a … сильнейшая активация» до его верха.
-  const low = M.activation, span = Math.max(1e-6, V.actHigh - low), floor = S.model.litFloor;
+  const low = M.activation, span = Math.max(1e-6, V.actHigh - low), floor = litFloor();
   ctx.fillStyle = "#fff"; ctx.strokeStyle = "#fff";
   for (let p = 0; p < M.points; p++) {
     const a = V.pointAct[p];
-    if (a <= 0) continue;
+    if (a <= 0 || hiddenDigit(M, p)) continue;
     const t = (a - low) / span;
     if (t < floor) continue;
     const left = view.ox + M.cells[2 * p + 1] * s, top = view.oy + M.cells[2 * p] * s;
+    // «Только зажжённое»: фона нет, зажжённая точка светится цветом своей цифры — видно, чьи окна узнал рисунок.
+    if (VIEW.litOnly) { ctx.fillStyle = CLASS[M.labels[p]]; ctx.strokeStyle = CLASS[M.labels[p]]; }
     ctx.globalAlpha = Math.pow(Math.min(1, (t - floor) / Math.max(1e-6, 1 - floor)), 1.4);
     if (s >= 16 * DPR) { ctx.lineWidth = Math.max(1.5, s / 10); ctx.strokeRect(left + 1, top + 1, s - 2, s - 2); }
     else ctx.fillRect(left, top, Math.max(1.5, s), Math.max(1.5, s));
@@ -1065,12 +1443,12 @@ function drawResponse(ctx, item, V, glow) {
   const fresh = S.previous[item.n];
   ctx.lineWidth = DPR;
   for (const d of V.ranked) {
-    if (V.top.has(d)) continue;
+    if (V.top.has(d) || (VIEW.layer >= 0 && M.layer[d] !== VIEW.layer)) continue;
     ctx.strokeStyle = LAYER[M.layer[d] % LAYER.length]; ctx.globalAlpha = 0.13;
     ctx.beginPath(); ctx.arc(cx(d), cy(d), Math.max(2, M.det[5 * d + 2] * s), 0, 2 * Math.PI); ctx.stroke();
   }
   for (const d of V.ranked) {
-    if (!V.top.has(d)) continue;
+    if (!V.top.has(d) || (VIEW.layer >= 0 && M.layer[d] !== VIEW.layer)) continue;
     const count = V.detCount[d], isNew = glow > 0 && (!fresh || !fresh[d]);
     ctx.strokeStyle = LAYER[M.layer[d] % LAYER.length];
     ctx.globalAlpha = 0.55 + 0.45 * Math.min(1, V.detLevel[d]);
@@ -1153,7 +1531,7 @@ function mapAt(item, event) {
     // Кластер под курсором — самый узкий из сработавших, в поле которого курсор.
     let best = -1, radius = Infinity;
     for (let d = 0; d < M.count; d++) {
-      if (!V.detCount[d]) continue;
+      if (!V.detCount[d] || (VIEW.layer >= 0 && M.layer[d] !== VIEW.layer)) continue;
       const r = M.det[5 * d + 2], dist = Math.hypot(fy - 0.5 - M.det[5 * d], fx - 0.5 - M.det[5 * d + 1]);
       if (dist <= Math.max(r, 0.8) && r < radius) { radius = r; best = d; }
     }
@@ -1249,7 +1627,8 @@ function showTip(target, event) {
     const lit = V ? V.pointAct[i] : 0;
     text.innerHTML = `<b>Точка карты уровня ${M.number}</b><br>окно обучающей цифры <b>«${M.labels[i]}»</b>, MNIST train № ${sticks.index[p]}${view}<br>` +
       `энергия Ê = ${M.energies[i].toFixed(2)}<br>` +
-      (lit > 0 ? `рисунок зажёг: a = <b>${lit.toFixed(2)}</b>, кусочков: ${V.pointCount[i]}` : "рисунок её не зажёг");
+      (lit > 0 ? `рисунок зажёг: a = <b>${lit.toFixed(2)}</b>, кусочков: ${V.pointCount[i]}` : "рисунок её не зажёг") +
+      pointContext(M, V, i);
   } else if (target.kind === "cluster") {
     const d = target.index, inside = members(M, d), parts = composition(M, d).filter(c => c.share > 0).slice(0, 3);
     text.innerHTML = `<b>Кластер — детектор ${d}</b> (§6.5)<br>слой ${M.layer[d]} из ${M.thresholds.length}: λ_d = ${M.det[5 * d + 3].toFixed(3)}, ` +
@@ -1279,6 +1658,31 @@ function showTip(target, event) {
   placeTip(event);
 }
 
+// Окружение точки карты для подсказки: соседи той же цифры и сработавшие кластеры, в чьё поле она входит.
+function pointContext(M, V, i) {
+  const y = M.cells[2 * i], x = M.cells[2 * i + 1];
+  let near = 0, same = 0;
+  for (let dy = -1; dy <= 1; dy++) for (let dx = -1; dx <= 1; dx++) {
+    if (!dy && !dx) continue;
+    const yy = y + dy, xx = x + dx;
+    if (yy < 0 || xx < 0 || yy >= M.height || xx >= M.width) continue;
+    const j = M.index[yy * M.width + xx];
+    if (j >= 0) { near++; if (M.labels[j] === M.labels[i]) same++; }
+  }
+  let text = `<br>соседей на карте: ${near}, той же цифры: <b>${same}</b>`;
+  if (V) {
+    let fired = 0, best = -1;
+    for (const d of V.ranked) {
+      if (Math.hypot(y - M.det[5 * d], x - M.det[5 * d + 1]) > M.det[5 * d + 2]) continue;
+      fired++;
+      if (best < 0 || V.detLevel[d] > V.detLevel[best]) best = d;
+    }
+    text += fired ? `<br>в поле сработавших кластеров: <b>${fired}</b>, сильнейший — слой ${M.layer[best]}, E = ${V.detLevel[best].toFixed(2)}`
+      : "<br>в поля сработавших кластеров не входит";
+  }
+  return text;
+}
+
 function placeTip(event) {
   const w = 300, h = tip.offsetHeight || 160, vw = window.innerWidth, vh = window.innerHeight;
   tip.style.left = (event.clientX + 14 + w > vw ? event.clientX - w - 14 : event.clientX + 14) + "px";
@@ -1286,6 +1690,26 @@ function placeTip(event) {
 }
 
 // ================================================================== сводки
+// Пояснения к числам карточки уровня: что это, параграф статьи или продолжения и от какой настройки зависит.
+const HINTS = {
+  pieces: "Кусочки — окна внимания уровня на рисунке (П.2): по одному на элемент уровня. Размер окон задают LADDER_KEYHOLE_CIRCLES_FROM и LADDER_KEYHOLE_GROWTH.",
+  lit: "Точки карты, которые зажёг хотя бы один кусочек: сходство кода кусочка с кодом точки не ниже порога λ_a (§6.1; ACTIVATION_LAMBDA_THRESHOLD). На карте светятся только сильные совпадения (DASHBOARD_LIT_FLOOR).",
+  pairs: "Сколько всего пар «кусочек зажёг точку карты» (§6.1): один кусочек зажигает сотни точек, одну точку — многие кусочки.",
+  fired: "Сколько раз сработали детекторы карты на кусочках: уровень активации детектора E(d) не ниже порога μ_d (§6.5; LADDER_DETECTOR_THRESHOLD).",
+  clusters: "Сколько разных детекторов (кластеров карты) сработало хотя бы на одном кусочке (§6.5). Оранжевое «+N» — новых после последнего штриха.",
+  silent: "Кусочки, на которых не сработал ни один детектор: уровень их не узнал, детали у них нет.",
+  strength: "Средний уровень активации детали кусочка — сильнейшего сработавшего на нём детектора (П.1). Ближе к 1 — уровень узнаёт кусочки уверенно.",
+  top: "Самые набитые кластеры уровня: слой детектора (0 — самые широкие поля, §7.1.10), сколько кусочков рисунка в него попало, какая цифра преобладает среди точек его поля и её доля.",
+  sticks: "Штрихи рисунка — элементы уровня 0: место и угол линии (этап 1).",
+  mapPoints: "Сколько точек на карте: каждая хранит код окна (у уровня 0 — штриха) обучающей картинки (§5).",
+  grid: "Размер сетки карты в клетках; пустых клеток — LAYOUT_EMPTY_RATIO на точку.",
+  period: "Период угла штриха: 180° — у линии нет направления (0° и 180° — одно и то же).",
+};
+
+function statRow(label, value, hint) {
+  return `<div class="row" title="${hint}"><span>${label}</span><b>${value}</b></div>`;
+}
+
 function renderStats(item) {
   const M = item.M, V = S.sight?.levels[item.n];
   if (!V) { item.chips.textContent = S.sight ? "рисунок до уровня не дошёл" : "нарисуйте цифру"; item.stats.innerHTML = ""; return; }
@@ -1298,14 +1722,14 @@ function renderStats(item) {
   item.chips.textContent = `кусочков ${V.K} · точек ${V.litPoints} · кластеров ${V.clusters}`;
   const top = V.ranked;
   item.stats.innerHTML =
-    `<div class="row"><span>кусочков (окон)</span><b>${V.K}</b></div>` +
-    `<div class="row"><span>зажжено точек</span><b>${V.litPoints} из ${M.points}</b></div>` +
-    `<div class="row"><span>пар «кусочек → точка»</span><b>${V.litPairs}</b></div>` +
-    `<div class="row"><span>срабатываний</span><b>${V.firedTotal}</b></div>` +
-    `<div class="row"><span>кластеров набито</span><b>${V.clusters}${added && fresh ? ` <span style="color:${PIN}">+${added}</span>` : ""}</b></div>` +
-    `<div class="row"><span>кусочков без отклика</span><b>${silent}</b></div>` +
-    `<div class="row"><span>сила деталей, средняя</span><b>${mean.toFixed(2)}</b></div>` +
-    `<div class="clusters">${top.slice(0, 5).map(d => {
+    statRow("кусочков (окон)", V.K, HINTS.pieces) +
+    statRow("зажжено точек", `${V.litPoints} из ${M.points}`, HINTS.lit + ` Порог этой карты λ_a = ${(+M.activation).toFixed(3)}.`) +
+    statRow("пар «кусочек → точка»", V.litPairs, HINTS.pairs) +
+    statRow("срабатываний", V.firedTotal, HINTS.fired) +
+    statRow("кластеров набито", `${V.clusters}${added && fresh ? ` <span style="color:${PIN}">+${added}</span>` : ""}`, HINTS.clusters) +
+    statRow("кусочков без отклика", silent, HINTS.silent) +
+    statRow("сила деталей, средняя", mean.toFixed(2), HINTS.strength) +
+    `<div class="clusters" title="${HINTS.top}">${top.slice(0, 5).map(d => {
       const c = composition(M, d)[0];
       return `<div class="cl"><i style="border-color:${LAYER[M.layer[d] % LAYER.length]}"></i>слой ${M.layer[d]} · кусочков <b>${V.detCount[d]}</b> · «${c.digit}» ${(100 * c.share).toFixed(0)} %</div>`;
     }).join("")}</div>`;
@@ -1320,8 +1744,15 @@ function renderMemory() {
   box.className = memory ? memory.kind : "unknown";
   if (!memory) {
     $("memoryDigit").textContent = "—"; $("memoryKind").textContent = ""; $("memoryWhy").textContent = ""; $("voteRows").innerHTML = "";
+    $("memoryKind").title = "";
     return;
   }
+  $("memoryKind").title = {
+    agree: "Все уровни называют эту цифру — самый уверенный ответ памяти (§7.1.13.3).",
+    mostly: "Два верхних уровня называют эту цифру, нижние — другие. Верхние уровни видят цифру целиком, поэтому ответ скорее верный.",
+    split: "Уровни называют разные цифры. Ответ — цифра с наибольшей средней долей голосов, но уверенности нет.",
+    unknown: "Ни одна точка памяти не зажглась: такого рисунка память не знает.",
+  }[memory.kind] || "";
   const percent = value => `${(100 * value).toFixed(0)} %`;
   $("memoryDigit").textContent = memory.digit >= 0 ? String(memory.digit) : "?";
   $("memoryKind").textContent = memory.kind === "agree" ? "все уровни согласны" : memory.kind === "mostly" ? "два верхних уровня согласны"
@@ -1345,6 +1776,15 @@ function renderAnswer() {
   $("digit").textContent = best >= 0 ? String(best) : "—";
   bars.innerHTML = p.map((value, digit) => `<span class="${digit === best ? "top" : ""}">${digit}</span><div class="bar"><span style="width:${(100 * value).toFixed(1)}%"></span></div><span>${(100 * value).toFixed(1)} %</span>`).join("");
   $("answerNote").textContent = sight ? (best >= 0 ? `ответ за ${Math.round(sight.ms)} мс; ${sight.sticks.count} углопозиций` : "ни один детектор не сработал — ответа нет") : "";
+  // Память и читатель — два разных ответа: когда они называют разные цифры, это видно явно.
+  const memory = sight && sight.memory, clash = $("clash");
+  if (!memory || memory.digit < 0 || best < 0) { clash.textContent = ""; clash.className = "note"; }
+  else if (memory.digit === best) { clash.textContent = `Память и читатель согласны: «${best}».`; clash.className = "note"; }
+  else {
+    clash.textContent = `Память называет «${memory.digit}», читатель — «${best}»: ответы расходятся. Память — голоса кусочков по уровням ` +
+      `(кусочек голосует цифрой самой похожей точки карты); читатель — линейный слой над срабатываниями всех уровней, обученный на целых цифрах.`;
+    clash.className = "note clash";
+  }
 }
 
 function renderTrace() {
@@ -1555,15 +1995,15 @@ function stepEvents(entry) {
 
 function renderStatus() {
   if (S.switching) return;  // идёт смена карты: в строке состояния — её ход
-  const m = S.model, levels = m.levels.length;
-  const views = m.train > m.originals ? ` и их виды — ${m.train} обучающих картинок` : " без видов";
-  $("status").textContent = snapshotNote() + `цикл: ${m.originals} цифр MNIST${views} · уровней ${levels} · ` +
-    `карты ${m.levels.map(L => L.points).join(" / ")} точек · детекторов ${m.levels.map(L => L.count).join(" / ")} · читатель λ = ${m.decay}` +
-    (S.sight ? ` · путь рисунка ${Math.round(S.sight.ms)} мс` : "") + rateNote();
+  // В шапке — коротко: сверка карты, время рисунка, кадры в секунду. Остальное — в панели «Карта и настройки».
+  const m = S.model;
+  $("status").textContent = snapshotNote() + (S.sight ? `рисунок ${Math.round(S.sight.ms)} мс` : "нарисуйте цифру или нажмите «пример»") + rateNote();
+  $("status").title = (S.snapError ? `карта не сменилась: ${S.snapError}\n` : "") + `цикл: ${cycleLine().join(" · ")}`;
   const maxLayers = Math.max(...m.levels.map(L => L.thresholds.length));
-  $("legend").innerHTML = Array.from({length: maxLayers}, (_, k) => `<span><i style="border-color:${LAYER[k % LAYER.length]}"></i>слой ${k}</span>`).join("") +
-    `<span>□ зажжённая точка</span><span style="color:${PIN}">● выбранное (кусочек, кластер, точка)</span><span style="color:${MEMBER}">● его путь</span>` +
-    `<span>цветные штрихи на уровне ${m.primary && m.primary.inCycle ? "1+" : "2+"} — детали уровня ниже, цвет — цифра</span>`;
+  $("legend").innerHTML = `<span title="Цвет точки карты уровня — цифра обучающей картинки">цифры ` +
+    CLASS.map((c, d) => `<b style="color:${c}">${d}</b>`).join(" ") + `</span>` +
+    `<span title="Кольцо на карте — сработавший детектор (кластер); цвет — слой: 0 — самые широкие поля">слои ` +
+    Array.from({length: maxLayers}, (_, k) => `<i style="border-color:${LAYER[k % LAYER.length]}"></i>${k}`).join(" ") + `</span>`;
 }
 
 // Частота обновления за последнюю секунду и рабочие процессы сервера.
@@ -1571,15 +2011,15 @@ function rateNote() {
   const now = performance.now();
   S.updates = S.updates.filter(t => now - t < 1000);
   const workers = S.workers && S.workers.workers ? ` · процессов ${S.workers.ready} из ${S.workers.workers}` : "";
-  return (S.updates.length > 1 ? ` · ${S.updates.length} обновлений/с` : "") + workers;
+  return (S.updates.length > 1 ? ` · ${S.updates.length} кадров/с` : "") + workers;
 }
 
 function render() {
   if (!S.model) return;
   renderStatus();
   renderAnswer();
-  if (S.primaryCard) { drawPrimaryPicture(S.primaryCard); drawPrimaryMap(S.primaryCard); renderPrimaryStats(S.primaryCard); }
-  for (const item of S.cards) { drawPieces(item); drawMap(item); renderStats(item); }
+  if (S.primaryCard && !S.primaryCard.narrow) { drawPrimaryPicture(S.primaryCard); drawPrimaryMap(S.primaryCard); renderPrimaryStats(S.primaryCard); }
+  for (const item of S.cards) { if (!item.narrow) { drawPieces(item); drawMap(item); renderStats(item); } }
   renderTrace();
   if (S.flashAt && performance.now() - S.flashAt < 900) {
     cancelAnimationFrame(S.glow);
@@ -1589,8 +2029,288 @@ function render() {
 
 // Вспышка новых кластеров гаснет за 0.9 с: карты перерисовываются по кадрам, пока она видна.
 function glowFrame() {
-  for (const item of S.cards) drawMap(item);
+  for (const item of S.cards) if (!item.narrow) drawMap(item);
   if (performance.now() - S.flashAt < 900) S.glow = requestAnimationFrame(glowFrame);
+}
+
+// ================================================================== вид карт: раскраска, фильтры, подписи, качество
+// Панель над картами меняет только показ, счёт тот же: чем раскрашены точки (цифра, отклик на рисунок, энергия точки,
+// слой детектора), что показано (одна цифра, один слой детекторов, только зажжённое), с какой яркости точка светится
+// (по умолчанию DASHBOARD_LIT_FLOOR) и сколько самых набитых кластеров рисуется жирно (DASHBOARD_TOP_CLUSTERS).
+// Выбор помнится в браузере.
+const VIEW = {colour: "digit", digit: -1, layer: -1, litOnly: false, labels: true, floor: null, top: null};
+
+function litFloor() { return VIEW.floor ?? S.model.litFloor; }
+function topCount() { return VIEW.top ?? S.model.topClusters; }
+function viewKey() { return [VIEW.colour, VIEW.digit, VIEW.layer, VIEW.litOnly ? 1 : 0, VIEW.labels ? 1 : 0, litFloor().toFixed(3)].join(","); }
+
+function loadView() {
+  try { Object.assign(VIEW, JSON.parse(localStorage.getItem("damp.dashboard.view") || "{}")); } catch (error) { /* вид по умолчанию */ }
+}
+function saveView() {
+  try { localStorage.setItem("damp.dashboard.view", JSON.stringify(VIEW)); } catch (error) { /* без памяти */ }
+}
+
+// Цвет энергии точки Ê (0…1): от тёмно-синего к жёлтому.
+function energyColour(e) {
+  const t = Math.min(1, Math.max(0, e));
+  return `hsl(${(240 - 190 * t).toFixed(0)},85%,${(22 + 38 * t).toFixed(0)}%)`;
+}
+
+// Слои детекторов, в чьи поля входит каждая точка карты: биты слоёв (детекторы — все, не только сработавшие).
+function pointLayers(M) {
+  if (M.cover) return M.cover;
+  const cover = new Uint8Array(M.points);
+  for (let d = 0; d < M.count; d++) {
+    const cy = M.det[5 * d], cx = M.det[5 * d + 1], r = M.det[5 * d + 2], bit = 1 << Math.min(7, M.layer[d]);
+    const y0 = Math.max(0, Math.floor(cy - r)), y1 = Math.min(M.height - 1, Math.ceil(cy + r));
+    const x0 = Math.max(0, Math.floor(cx - r)), x1 = Math.min(M.width - 1, Math.ceil(cx + r));
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const i = M.index[y * M.width + x];
+      if (i >= 0 && Math.hypot(y - cy, x - cx) <= r) cover[i] |= bit;
+    }
+  }
+  return (M.cover = cover);
+}
+
+// Острова карты: связные пятна точек одной цифры (соседи по стороне клетки) — место подписи и размер пятна.
+function islands(M) {
+  if (M.islands) return M.islands;
+  const seen = new Uint8Array(M.points), found = [], queue = new Int32Array(M.points);
+  for (let start = 0; start < M.points; start++) {
+    if (seen[start]) continue;
+    const digit = M.labels[start];
+    let head = 0, tail = 0, sy = 0, sx = 0;
+    queue[tail++] = start; seen[start] = 1;
+    while (head < tail) {
+      const i = queue[head++], y = M.cells[2 * i], x = M.cells[2 * i + 1];
+      sy += y; sx += x;
+      for (const [dy, dx] of [[1, 0], [-1, 0], [0, 1], [0, -1]]) {
+        const yy = y + dy, xx = x + dx;
+        if (yy < 0 || xx < 0 || yy >= M.height || xx >= M.width) continue;
+        const j = M.index[yy * M.width + xx];
+        if (j >= 0 && !seen[j] && M.labels[j] === digit) { seen[j] = 1; queue[tail++] = j; }
+      }
+    }
+    if (tail >= Math.max(12, M.points * 0.004)) found.push({digit, size: tail, y: sy / tail + 0.5, x: sx / tail + 0.5});
+  }
+  return (M.islands = found);
+}
+
+// Качество карты: доля соседних (по стороне клетки) пар точек с одной цифрой и число таких пар.
+function mapQuality(M) {
+  if (M.quality) return M.quality;
+  let pairs = 0, same = 0;
+  for (let i = 0; i < M.points; i++) {
+    const y = M.cells[2 * i], x = M.cells[2 * i + 1];
+    for (const [dy, dx] of [[1, 0], [0, 1]]) {
+      const yy = y + dy, xx = x + dx;
+      if (yy >= M.height || xx >= M.width) continue;
+      const j = M.index[yy * M.width + xx];
+      if (j >= 0) { pairs++; if (M.labels[j] === M.labels[i]) same++; }
+    }
+  }
+  return (M.quality = {pairs, same, share: pairs ? same / pairs : 0, filled: M.points / (M.width * M.height)});
+}
+
+// Точка карты под фильтром цифры не показывается ярко.
+function hiddenDigit(M, i) { return VIEW.digit >= 0 && M.labels[i] !== VIEW.digit; }
+
+// Самые набитые кластеры рисуются жирно: их число — ползунок панели (по умолчанию DASHBOARD_TOP_CLUSTERS).
+function retop() {
+  if (!S.sight) return;
+  for (const V of S.sight.levels) V.top = new Set(V.ranked.slice(0, topCount()));
+  if (S.sight.primary) S.sight.primary.top = new Set(S.sight.primary.ranked.slice(0, topCount()));
+}
+
+function redrawMaps() {
+  for (const item of allCards()) { item.layer = null; item.keep = {}; item.base = null; }
+  render();
+}
+
+function syncView() {
+  const m = S.model, layers = Math.max(...m.levels.map(L => L.thresholds.length));
+  const layerBox = $("viewLayer");
+  if (layerBox.options.length !== layers + 1) {
+    layerBox.innerHTML = `<option value="-1">все</option>` + Array.from({length: layers}, (_, k) => `<option value="${k}">${k}</option>`).join("");
+  }
+  if (VIEW.layer >= layers) VIEW.layer = -1;
+  $("viewColour").value = VIEW.colour; $("viewDigit").value = String(VIEW.digit); layerBox.value = String(VIEW.layer);
+  $("viewLit").checked = VIEW.litOnly; $("viewLabels").checked = VIEW.labels;
+  $("viewFloor").value = litFloor(); $("viewFloorValue").textContent = `${Math.round(litFloor() * 100)} %`;
+  $("viewFloorValue").classList.toggle("changed", Math.abs(litFloor() - m.litFloor) > 0.005);
+  $("viewTop").value = topCount(); $("viewTopValue").textContent = String(topCount());
+  $("viewTopValue").classList.toggle("changed", topCount() !== m.topClusters);
+  for (const item of S.cards) {
+    const q = mapQuality(item.M), note = item.card.querySelector(".mapnote");
+    if (note) {
+      note.textContent = `${item.M.points} точек · сетка ${item.M.width}×${item.M.height} · соседи одной цифры ${(100 * q.share).toFixed(0)} %`;
+      note.title = `Карта уровня ${item.M.number}: ${item.M.points} точек на сетке ${item.M.width} × ${item.M.height} (занято ${(100 * q.filled).toFixed(0)} % клеток). ` +
+        `Соседи одной цифры: из ${q.pairs} пар соседних по стороне точек у ${q.same} одна и та же цифра — насколько карта собрана по цифрам.`;
+    }
+  }
+  if (S.primaryCard) {
+    const P = S.primaryCard.M, note = S.primaryCard.card.querySelector(".mapnote");
+    if (note) note.textContent = `${P.points} точек · сетка ${P.width}×${P.height} · цвет — угол штриха`;
+  }
+}
+
+function setupView() {
+  loadView();
+  const change = (id, event, apply) => $(id).addEventListener(event, () => { apply(); saveView(); syncView(); redrawMaps(); });
+  change("viewColour", "change", () => { VIEW.colour = $("viewColour").value; });
+  change("viewDigit", "change", () => { VIEW.digit = +$("viewDigit").value; });
+  change("viewLayer", "change", () => { VIEW.layer = +$("viewLayer").value; });
+  change("viewLit", "change", () => { VIEW.litOnly = $("viewLit").checked; });
+  change("viewLabels", "change", () => { VIEW.labels = $("viewLabels").checked; });
+  change("viewFloor", "input", () => { const v = +$("viewFloor").value; VIEW.floor = Math.abs(v - S.model.litFloor) < 0.005 ? null : v; });
+  change("viewTop", "input", () => { const v = +$("viewTop").value; VIEW.top = v === S.model.topClusters ? null : v; retop(); });
+  change("viewReset", "click", () => { Object.assign(VIEW, {colour: "digit", digit: -1, layer: -1, litOnly: false, labels: true, floor: null, top: null}); retop(); });
+  syncView();
+}
+
+// ================================================================== панель «Карта и настройки»
+// Что за карта загружена и с какими настройками она посчитана: описание снимка, главные настройки простыми словами,
+// чем эта карта отличается от прежней, обозначения и все настройки с пояснениями из файла настроек (поиск по имени и
+// тексту). Значения — из снимка (/api/settings); рядом видно, где они расходятся со своим config.toml.
+const MAIN_SETTINGS = [
+  ["LADDER_LEVEL0_ENCODER", "Кодер уровня 0 (чем кодируется штрих)"],
+  ["LADDER_KEYHOLE_CIRCLES_FROM", "Окна: с какого круга кодера начинаются"],
+  ["LADDER_KEYHOLE_GROWTH", "Окна: во сколько раз растут за уровень"],
+  ["LADDER_LAYOUT_SMOOTH_START_MAPS", "Гладкий старт раскладки: на каких картах"],
+  ["LADDER_LAYOUT_SMOOTH_START_SNAP", "Гладкий старт: расстановка по клеткам"],
+  ["LADDER_LAYOUT_SMOOTH_START_RADIUS", "Гладкий старт: радиус доводки (доля карты)"],
+  ["LADDER_INHIBITION_RADIUS", "Торможение соседних деталей («пятна»)"],
+  ["LAYOUT_SMOOTH_PINWHEELS", "Раскладка: режим сглаживания"],
+  ["LAYOUT_EMPTY_RATIO", "Раскладка: пустых ячеек на точку"],
+  ["ACTIVATION_DETECTOR_LAYER_SPECS", "Слои детекторов карты"],
+  ["ACTIVATION_LAMBDA_THRESHOLD", "Порог зажигания точки λ_a"],
+  ["ACTIVATION_SATURATION_LIMIT", "Насыщение детекторов"],
+  ["LADDER_DETECTOR_THRESHOLD", "Порог срабатывания детектора μ_d"],
+  ["MNIST_ANGLE_OVERLAP", "Перекрытие детекторов угла"],
+  ["LADDER_TRAIN_VIEWS", "Виды обучающих цифр (сдвиги)"],
+  ["ENCODER_RANDOM_SEED", "Зерно случайных бит"],
+  ["LAYOUT_RANDOM_SEED", "Зерно раскладки"],
+  ["DASHBOARD_LINEAR_DECAY", "Читатель: штраф L2 (λ)"],
+];
+
+const esc = text => String(text).replace(/[&<>"]/g, c => ({"&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;"}[c]));
+
+function shown(value) {
+  if (value === null || value === undefined) return "нет";
+  if (value === true) return "да";
+  if (value === false) return "нет";
+  if (typeof value === "number") return String(+value.toPrecision(10));
+  if (typeof value === "string") return value;
+  return JSON.stringify(value).replace(/,/g, ", ");
+}
+
+function sameValue(a, b) { return JSON.stringify(a) === JSON.stringify(b); }
+
+async function loadSettings() {
+  try {
+    const answer = await (await fetch("/api/settings")).json();
+    if (answer.ok) { S.settings = answer; renderInfo(); }
+  } catch (error) { /* панель останется без настроек */ }
+}
+
+function cycleLine() {
+  const m = S.model, views = m.train > m.originals ? ` и их виды — ${m.train} обучающих картинок` : " без видов";
+  return [`${m.originals} цифр MNIST${views}`, `уровней ${m.levels.length}` + (m.primary ? " и уровень 0" : ""),
+    `точек на картах: ${(m.primary ? [m.primary.points] : []).concat(m.levels.map(L => L.points)).join(" / ")}`,
+    `детекторов: ${(m.primary ? [m.primary.count] : []).concat(m.levels.map(L => L.count)).join(" / ")}`, `читатель λ = ${m.decay}`];
+}
+
+function infoSnapshot() {
+  const data = S.settings, snap = data && data.snapshot, rows = [];
+  if (snap) {
+    rows.push(["снимок", `<b>${esc(snap.name)}</b>`], ["подпись", esc(snap.label || "—")],
+      ["версия", esc(snap.version) + (snap.version !== data.version ? ` <span class="warn">— код версии ${esc(data.version)}</span>` : "")],
+      ["коммит", esc(snap.commit || "—")], ["записан", esc(snap.created)], ["размер", `${snap.megabytes} МБ`], ["папка", esc(snap.folder)]);
+  } else rows.push(["цикл", "обучен при запуске (не из снимка)"]);
+  for (const line of cycleLine()) { const [head, ...rest] = line.split(": "); rows.push(rest.length ? [head, esc(rest.join(": "))] : ["", esc(head)]); }
+  const check = snapshotNote().replace(/ · $/, "");
+  if (check) rows.push(["сверка", esc(check)]);
+  return `<table class="kv">${rows.map(([k, v]) => `<tr><td>${k}</td><td>${v}</td></tr>`).join("")}</table>`;
+}
+
+function infoMain() {
+  const data = S.settings;
+  if (!data) return `<p class="note">настройки не загружены</p>`;
+  const byName = new Map(data.settings.map(row => [row.name, row]));
+  const rows = MAIN_SETTINGS.filter(([name]) => byName.has(name)).map(([name, label]) => {
+    const row = byName.get(name), differs = !sameValue(row.value, row.own);
+    return `<tr title="${esc(name)} [${esc(row.tag)}]\n${esc(row.note)}"><td>${esc(label)}<div class="key">${esc(name)}</div></td>` +
+      `<td><b class="${differs ? "changed" : ""}">${esc(shown(row.value))}</b>` +
+      (differs ? `<div class="key">в ${esc(data.config)}: ${esc(shown(row.own))}</div>` : "") + `</td></tr>`;
+  });
+  return `<table class="kv main">${rows.join("")}</table>` +
+    `<p class="note">Оранжевым — значение карты отличается от своего ${esc(data.config)} (счёт идёт со значением карты). Наведите на строку — пояснение.</p>`;
+}
+
+function infoDiff() {
+  const before = S.settingsBefore, data = S.settings;
+  if (!before || !data) return "";
+  const rows = data.settings.filter(row => !row.local && before.values.has(row.name) && before.values.get(row.name) !== JSON.stringify(row.value));
+  const body = rows.length
+    ? `<table class="kv diff"><tr><th>настройка</th><th>${esc(data.snapshot ? data.snapshot.name : "эта карта")}</th><th>${esc(before.name)}</th></tr>` +
+      rows.map(row => `<tr title="${esc(row.note)}"><td>${esc(row.name)}</td><td><b>${esc(shown(row.value))}</b></td>` +
+        `<td>${esc(shown(JSON.parse(before.values.get(row.name))))}</td></tr>`).join("") + `</table>`
+    : `<p class="note">настройки счёта те же, что у карты ${esc(before.name)}</p>`;
+  return `<h3>Чем эта карта отличается от прежней <span class="muted">${rows.length ? `настроек: ${rows.length}` : ""}</span></h3>${body}`;
+}
+
+function infoLegend() {
+  const m = S.model, layers = Math.max(...m.levels.map(L => L.thresholds.length));
+  return `<div class="marks">` +
+    `<div><span class="swatch">${CLASS.map((c, d) => `<b style="color:${c}">${d}</b>`).join(" ")}</span>цвет точки карты уровня — цифра обучающей картинки, с которой взято окно</div>` +
+    `<div><span class="swatch">${Array.from({length: layers}, (_, k) => `<i style="border-color:${LAYER[k % LAYER.length]}"></i>`).join("")}</span>кольцо — сработавший детектор (кластер карты, §6.5); цвет — слой: 0 — самые широкие поля</div>` +
+    `<div><span class="swatch">□</span>белая точка — зажжённая рисунком точка карты (§6.1); яркость — сила совпадения</div>` +
+    `<div><span class="swatch" style="color:${PIN}">●</span>выбранное: кусочек, кластер или точка (щелчок); <span style="color:${MEMBER}">●</span> — его путь по уровням</div>` +
+    `<div><span class="swatch">≋</span>цветные штрихи на картинке уровня ${m.primary && m.primary.inCycle ? "1 и выше" : "2 и выше"} — детали уровня ниже; цвет — цифра</div>` +
+    `<div><span class="swatch">◐</span>карта уровня 0: цвет точки — угол её штриха</div></div>`;
+}
+
+function renderSettingRows() {
+  const data = S.settings, box = $("settingRows");
+  if (!data || !box) return;
+  const query = $("settingSearch").value.trim().toLowerCase(), onlyChanged = $("settingChanged").checked;
+  let section = null, count = 0;
+  const html = [];
+  for (const row of data.settings) {
+    const differs = !sameValue(row.value, row.own);
+    if (onlyChanged && !differs) continue;
+    if (query && !(row.name.toLowerCase().includes(query) || row.note.toLowerCase().includes(query) || shown(row.value).toLowerCase().includes(query))) continue;
+    if (row.section !== section) { section = row.section; html.push(`<h4>${esc(section)}</h4>`); }
+    count++;
+    html.push(`<details class="setting${differs ? " differs" : ""}"><summary><code>${esc(row.name)}</code><b>${esc(shown(row.value))}</b>` +
+      `<span class="tag t${row.tag === "КАНОН" ? "1" : row.tag === "НЕ КАНОН" ? "3" : "2"}">${esc(row.tag.toLowerCase())}</span></summary>` +
+      (differs ? `<p class="own">в ${esc(data.config)}: <b>${esc(shown(row.own))}</b>` + (row.local ? " — настройка этой машины" : " — карта посчитана со своим значением") + `</p>` : "") +
+      `<p>${esc(row.note || "пояснения в файле настроек нет")}</p></details>`);
+  }
+  $("settingCount").textContent = `показано ${count} из ${data.settings.length}`;
+  box.innerHTML = html.join("") || `<p class="note">ничего не найдено</p>`;
+}
+
+function renderInfo() {
+  if (!S.model) return;
+  const keep = $("settingSearch") ? [$("settingSearch").value, $("settingChanged").checked] : ["", false];
+  $("infoBody").innerHTML = `<h3>Карта</h3><div id="infoSnap">${infoSnapshot()}</div><h3>Главные настройки</h3>${infoMain()}${infoDiff()}` +
+    `<h3>Обозначения</h3>${infoLegend()}` +
+    `<h3>Все настройки <span class="muted" id="settingCount"></span></h3>` +
+    `<div class="search"><input id="settingSearch" type="text" placeholder="поиск: имя, значение или слово из пояснения">` +
+    `<label class="check"><input id="settingChanged" type="checkbox"> только отличия от своего файла</label></div><div id="settingRows"></div>`;
+  $("settingSearch").value = keep[0]; $("settingChanged").checked = keep[1];
+  $("settingSearch").addEventListener("input", renderSettingRows);
+  $("settingChanged").addEventListener("change", renderSettingRows);
+  renderSettingRows();
+}
+
+function toggleInfo(open) {
+  const panel = $("info"), want = open === undefined ? panel.hidden : open;
+  panel.hidden = !want;
+  $("infoButton").classList.toggle("on", want);
+  if (want) renderInfo();
 }
 
 // ================================================================== выбор карты: снимки обученного цикла
@@ -1602,7 +2322,10 @@ async function loadSnapshots() {
   if (S.switching) return;
   try {
     const answer = await (await fetch("/api/snapshots")).json();
-    if (answer.ok && !S.switching) { S.snapshots = answer; renderSnapshots(); render(); watchCheck(); }
+    if (answer.ok && !S.switching) {
+      S.snapshots = answer; renderSnapshots(); render(); watchCheck();
+      if (!$("info").hidden && $("infoSnap")) $("infoSnap").innerHTML = infoSnapshot();  // ход сверки — и в панели
+    }
   } catch (error) { /* без выбора карты */ }
 }
 
@@ -1666,6 +2389,11 @@ async function switchSnapshot(name) {
     const answer = await (await fetch("/api/load", {method: "POST", body: JSON.stringify({name})})).json();
     if (!answer.ok) throw new Error(answer.error);
     const raw = await (await fetch("/api/model")).json();
+    if (S.settings) {
+      // Настройки прежней карты — для раздела «чем эта карта отличается от прежней».
+      S.settingsBefore = {name: S.settings.snapshot ? S.settings.snapshot.name : "прежняя карта",
+        values: new Map(S.settings.settings.map(row => [row.name, JSON.stringify(row.value)]))};
+    }
     S.snapshots = answer;
     S.snapError = null;
     $("status").title = "";
@@ -1676,6 +2404,7 @@ async function switchSnapshot(name) {
     renderSnapshots();
     render();
     watchCheck();
+    loadSettings();
     if (DRAW.strokes.length || S.example) changed(true);  // нарисованное — через новую карту
   } catch (error) {
     S.switching = null;
@@ -1700,10 +2429,18 @@ async function start() {
   }
   buildCards();
   drawPad();
+  DRAW.history = [editorState()];  // пустой холст — первое состояние редактора
+  $("brush").min = (S.model.brush.width / 2.5).toFixed(2); $("brush").max = (S.model.brush.width * 2.5).toFixed(2);
+  setupView();
+  syncEditor();
+  showSeen(null);
   render();
   watchWorkers();
   $("snapshot").addEventListener("change", event => switchSnapshot(event.target.value));
+  $("infoButton").addEventListener("click", () => toggleInfo());
+  $("infoClose").addEventListener("click", () => toggleInfo(false));
   loadSnapshots();
+  loadSettings();
   const asked = new URLSearchParams(location.search);
   S.wishPin = asked.get("pin");
   if (asked.has("example")) loadExample();
