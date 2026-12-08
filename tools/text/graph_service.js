@@ -6,7 +6,12 @@
 // (client/browser-graph, режим «граф на сервере») — пульт: «Под завязку», «проверить», сохранить / загрузить, графики по
 // потоку сводок /api/graph/events.
 //
-//   node tools/text/graph_service.js [--port 8772] [--workers N]
+//   node tools/text/graph_service.js [--port 8772] [--workers N] [--autosave минут] [--resume]
+//
+// Копия на диске (автор 2026-12-07 после аварийной перезагрузки: «сделай чтобы писался сразу на диск»): раз в --autosave
+// минут (по умолчанию 10; 0 — без копии) граф целиком — таблицы связей, иерархия, что прочитано, «Под завязку» — пишется
+// в data/text/graph/autosave/last (новая копия пишется рядом и подменяет прежнюю только готовой: сбой посреди записи
+// оставляет прежнюю). --resume — при запуске поднять последнюю копию и продолжить «Под завязку» с прочитанного места.
 //
 // API (127.0.0.1, JSON; разрешён доступ со страницы на 8770):
 //   GET  /api/graph/ping            → {ok, started, options, memoryGB}
@@ -22,6 +27,7 @@
 //   POST /api/graph/save  {name}    → data/text/graph/<name>.dgraph (частями — файл может быть больше 4 ГБ;
 //                                     {whole: true} — одним куском, как прежде, до 4 ГБ)
 //   POST /api/graph/load  {name}    → граф из data/text/graph
+//   POST /api/graph/autosave {}     → копия на диске сейчас (иначе — раз в --autosave минут)
 // Журнал — data/text/graph/log/journal.jsonl (src «service»), как у страницы.
 'use strict';
 const http = require('http');
@@ -43,6 +49,9 @@ const JOURNAL = path.join(GRAPHS, 'log', PORT === 8772 ? 'journal.jsonl' : `jour
 const WORKERS = Number(option('--workers', Math.max(1, os.cpus().length - 2)));
 const PYTHON = fs.existsSync(path.join(ROOT, '.venv', 'Scripts', 'python.exe')) ? path.join(ROOT, '.venv', 'Scripts', 'python.exe') : 'python';
 const LANES = 3, CHUNK = 1 << 20;
+const AUTOSAVE_MINUTES = Number(option('--autosave', 10));
+const RESUME = args.includes('--resume');
+const AUTOSAVE = path.join(GRAPHS, PORT === 8772 ? 'autosave' : `autosave-${PORT}`);
 // Символов с датасета за круг — по размеру таблиц (0 … 5). Огромные и сверхбольшие — тоже по 50 млн, а не 100 / 200:
 // при заполненных таблицах граф помнит лучше то, что читал последним (прогон 2026-12-06: FineWeb-2 67 → 65 %, пока
 // подряд шли 600 млн энциклопедий), — мельче шаг, ровнее смесь.
@@ -192,6 +201,58 @@ async function load(name, overrides) {
   await sendTestset();
   setStatus(`граф «${name}» загружен: ${(answer.stats.symbols / 1e6).toFixed(0)} млн символов — можно проверять и доливать`);
   return {options: answer.options, sources: state.positions};
+}
+
+// Копия на диске: потоки пишут свои таблицы в autosave/next, затем head.json (копия готова), затем next → last
+// (прежняя last — в prev и удаляется). Пока пишется, чтение не льёт куски (state.hold), как при сохранении.
+const fillView = (fill) => (fill ? Object.assign({}, fill, {skip: [...fill.skip]}) : null);
+async function autosave() {
+  if (!state.started || state.hold) return null;
+  const symbols = state.stats ? state.stats.symbols : 0;
+  if (symbols === state.savedSymbols) return null;  // нового нет
+  const next = path.join(AUTOSAVE, 'next'), last = path.join(AUTOSAVE, 'last'), prev = path.join(AUTOSAVE, 'prev'), started = Date.now();
+  let release = null;
+  state.hold = new Promise((resolve) => { release = resolve; });
+  try {
+    fs.rmSync(next, {recursive: true, force: true});
+    fs.mkdirSync(next, {recursive: true});
+    const answer = await call({type: 'snapshot', dir: next, sources: state.positions, chars: state.chars});
+    fs.writeFileSync(path.join(next, 'head.json'), JSON.stringify({head: answer.head, subs: answer.subs, workers: WORKERS, saved: new Date().toISOString(),
+      service: {options: state.options, positions: state.positions, chars: state.chars, fill: fillView(state.fill)}}));
+    fs.rmSync(prev, {recursive: true, force: true});
+    if (fs.existsSync(last)) fs.renameSync(last, prev);
+    fs.renameSync(next, last);
+    fs.rmSync(prev, {recursive: true, force: true});
+    state.savedSymbols = symbols;
+    const bytes = fs.readdirSync(last).reduce((sum, name) => sum + fs.statSync(path.join(last, name)).size, 0), seconds = (Date.now() - started) / 1000;
+    note('autosave', {symbols, bytes, seconds});
+    return {symbols, bytes, seconds};
+  } catch (error) {
+    note('error', {message: `копия на диске не записана: ${error.message}`});
+    return null;
+  } finally {
+    state.hold = null;
+    release();
+  }
+}
+// Подъём с последней готовой копии: last, иначе next или prev, если в них уже есть head.json.
+async function resume() {
+  const dir = ['last', 'next', 'prev'].map((name) => path.join(AUTOSAVE, name)).find((d) => fs.existsSync(path.join(d, 'head.json')));
+  if (!dir) { console.log('копии на диске нет — граф не поднят'); return; }
+  const saved = JSON.parse(fs.readFileSync(path.join(dir, 'head.json'), 'utf8'));
+  if (saved.workers !== WORKERS) throw new Error(`копия записана при ${saved.workers} потоках, сейчас ${WORKERS}: запустите с --workers ${saved.workers}`);
+  setStatus(`поднимаю граф с копии на диске (${saved.saved})…`);
+  const answer = await call({type: 'restore', head: saved.head, subs: saved.subs, dir, subSource: SUB_SOURCE, workers: WORKERS});
+  state.started = true; state.options = answer.options; state.positions = saved.service.positions || {}; state.chars = saved.service.chars || {};
+  state.savedSymbols = answer.stats.symbols;
+  note('resume', {dir: path.basename(dir), saved: saved.saved, symbols: answer.stats.symbols, fill: Boolean(saved.service.fill)});
+  showStats(answer.stats);
+  await sendTestset();
+  if (saved.service.fill) {
+    state.fill = Object.assign({}, saved.service.fill, {skip: new Set(saved.service.fill.skip || [])});
+    fillRound();  // «Под завязку» — дальше, каждый датасет с прочитанного
+  }
+  setStatus(`граф поднят с копии: ${(answer.stats.symbols / 1e6).toFixed(0)} млн символов${saved.service.fill ? ' — «Под завязку» продолжается' : ''}`);
 }
 
 // ------------------------------------------------------------------ датасеты: очередь, чтение, «Под завязку»
@@ -379,7 +440,13 @@ const server = http.createServer(async (request, response) => {
       const answer = await call({type: 'word', text: String(data.text || ''), leftText: typeof data.leftText === 'string' ? data.leftText : undefined, share: Number(data.share ?? 0.03), top: Number(data.top ?? 5), depth: Number(data.depth ?? 8), nodes: Number(data.nodes ?? 40), whole: Boolean(data.whole)});
       return send(response, 200, answer.result);
     }
+    if (url.pathname === '/api/graph/hier') {  // иерархия (уровень 3): куски по слоям — для карточки страницы
+      if (!state.started) throw new Error('графа нет');
+      const answer = await call({type: 'hier', top: data.top || 12});
+      return send(response, 200, {layers: answer.layers, symbols: answer.symbols});
+    }
     if (url.pathname === '/api/graph/save') return send(response, 200, await save(data.name, Boolean(data.whole)));
+    if (url.pathname === '/api/graph/autosave') return send(response, 200, (await autosave()) || {skipped: true});  // копия на диске — сейчас
     if (url.pathname === '/api/graph/load') return send(response, 200, await load(data.name, data.options));
     return send(response, 404, {error: 'нет такого'});
   } catch (error) {
@@ -388,6 +455,8 @@ const server = http.createServer(async (request, response) => {
   }
 });
 server.listen(PORT, '127.0.0.1', () => {
-  journal('service_start', {port: PORT, workers: WORKERS, memoryGB: Math.round(os.totalmem() / 2 ** 30)});
-  console.log(`сервис графа: http://127.0.0.1:${PORT}/api/graph/ping (потоков ${WORKERS}, памяти ${Math.round(os.totalmem() / 2 ** 30)} ГБ)`);
+  journal('service_start', {port: PORT, workers: WORKERS, memoryGB: Math.round(os.totalmem() / 2 ** 30), autosave: AUTOSAVE_MINUTES, resume: RESUME});
+  console.log(`сервис графа: http://127.0.0.1:${PORT}/api/graph/ping (потоков ${WORKERS}, памяти ${Math.round(os.totalmem() / 2 ** 30)} ГБ, копия на диске ${AUTOSAVE_MINUTES ? `раз в ${AUTOSAVE_MINUTES} мин` : 'выключена'})`);
+  if (RESUME) resume().catch((error) => { console.error('подъём с копии не удался:', error.message); note('error', {message: `подъём с копии: ${error.message}`}); });
 });
+if (AUTOSAVE_MINUTES > 0) setInterval(() => { autosave().catch(() => {}); }, AUTOSAVE_MINUTES * 60000);

@@ -1,0 +1,399 @@
+<!doctype html>
+<html lang="ru">
+<title>Граф взвешенных детекторов</title>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#232c39;--faint:#cad1d8;--accent:#325c93;--mono:"IBM Plex Mono",Consolas,monospace;--font:Inter,"Segoe UI",system-ui,sans-serif}
+body{margin:0;background:white;color:var(--ink);font:13px var(--font)}
+main{width:100%;padding:0}
+#viewport{direction:ltr;overflow:auto;max-height:100vh;max-height:100dvh;overscroll-behavior:contain}
+#aligned{padding-top:5px}
+#aligned{position:relative;min-width:100%;isolation:isolate}
+#aligned::before{content:"";position:absolute;z-index:-1;top:0;bottom:0;left:var(--axis-x);width:1px;background:#c4d3e4;pointer-events:none}
+section{direction:ltr}
+button{font:inherit;color:inherit;padding:0;border:0;background:none;cursor:pointer}
+button:focus-visible,g:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+.family-row{display:grid;grid-template-columns:var(--gutter) repeat(var(--letter-count),var(--track));grid-auto-rows:clamp(16px,2.4vh,18px)}
+.family-row:nth-child(3n+1):not(:first-child){margin-top:clamp(1px,.45vh,4px)}
+.family-label,.position-rail{font:10px/18px var(--mono);color:#647181;direction:ltr}
+.family-label{grid-column:1;grid-row:1;justify-self:start;padding-left:6px}
+.det{align-self:start;position:relative;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);height:16px;margin:0 1px;line-height:13px;border-bottom:1px solid #bac3cc;font:11px/13px var(--mono);white-space:nowrap}
+.det::before,.det::after{content:"";position:absolute;bottom:0;width:1px;height:4px;background:#8e9aa6}
+.det::before{left:0}.det::after{right:0}
+.det span,.det strong{direction:ltr;overflow:hidden;text-overflow:ellipsis}
+.det .origin{font-weight:600;color:var(--accent)}
+.det:hover,.det[aria-pressed=true]{border-color:var(--accent);background:#edf2f8}
+#editor{position:relative;margin:5px 0 3px;isolation:isolate}
+#editor::before{content:'';position:absolute;inset:0 3px 0 var(--gutter);z-index:-1;border:1px solid #899caf;border-radius:4px;background:#f5f8fb;pointer-events:none}
+#editor:focus-within::before{border-color:#476d9c;box-shadow:inset 0 0 0 1px #476d9c}
+#input{position:absolute;width:1px;height:20px;left:var(--ime-x,var(--gutter));top:8px;padding:0;border:0;resize:none;opacity:0;pointer-events:none;font-size:16px}
+#positions{display:flex;align-items:center;min-height:38px;cursor:text}
+.position-rail{flex:0 0 var(--gutter);text-align:left;padding-left:6px;font:600 12px var(--font);color:#36475b;cursor:text}
+.position-cell{width:var(--track);flex:none;display:grid;place-items:center;height:32px}
+.pos{position:relative;min-width:27px;height:27px;border-radius:4px;direction:ltr;font:500 17px var(--mono)}
+.selected .pos{background:#dce8f3;color:#1c385c}
+#positions .pos{cursor:text}
+.pos.text-selected{outline:1px solid var(--accent)}
+.caret-before::before,.caret-after::after,.empty-caret::before{content:"";position:absolute;top:3px;bottom:3px;width:2px;border-radius:1px;background:#174b91;pointer-events:none}
+.caret-before::before{left:calc(50% - .5ch - 3px)}.caret-after::after{left:calc(50% + .5ch + 1px)}
+.input-empty{position:relative;min-height:27px;padding:0 12px;color:#566a80;font:14px var(--font);cursor:text}
+.empty-caret::before{left:9px}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#graph svg{direction:ltr;display:block;overflow:hidden}
+#graph .tier{font:10px var(--mono);fill:#647181}
+.node-label,.weight{font:11px var(--mono);fill:var(--ink)}
+.node-label.inverse{fill:white}
+.weight{paint-order:stroke;stroke:white;stroke-width:3px}
+g[role=button]{cursor:pointer}
+</style>
+<main>
+<div id="viewport"><div id="aligned">
+<section aria-label="Детекторы">
+  <div id="matrix" aria-label="Детекторы над буквами"></div>
+</section>
+<section aria-label="Поле ввода">
+  <div id="editor">
+    <textarea id="input" rows="1" dir="ltr" aria-label="Текст">мама</textarea>
+    <div id="positions" aria-label="Поле ввода по клеткам"></div>
+    <output id="cos" class="sr-only" aria-live="polite"></output>
+  </div>
+</section>
+<section aria-label="Граф">
+  <output id="detail" class="sr-only" aria-live="polite"></output>
+  <div id="graph"></div>
+</section>
+</div></div>
+</main>
+<script>
+'use strict';
+const groups=['L1','L2','L3','C1','C2','C3','R1','R2','R3'];
+// L looks left, R looks right. C2 includes the preceding letter.
+const ranges=[[0,0],[-1,0],[-2,0],[0,0],[-1,0],[-1,1],[0,0],[0,1],[0,2]];
+const feature=(i,c)=>c.codePointAt(0)*9+i;
+const symbol=id=>String.fromCodePoint(Math.floor(id/9));
+const key=map=>JSON.stringify([...map].sort((a,b)=>a[0]-b[0]));
+const glyph=c=>({' ':'␣','\n':'↵','\r':'␍','\t':'⇥'})[c]??c;
+
+function build(input){
+  const text=Array.from(input),letters=new Map(),detectors=new Map(),codes=new Map(),deltas=new Map();
+  function letter(c){
+    if(!letters.has(c))letters.set(c,{label:glyph(c),c,kind:'letter',links:[]});
+    return letters.get(c);
+  }
+  const positions=text.map((c,i)=>{
+    const weights=new Map();
+    const windows=ranges.map(([l,r],j)=>{
+      const start=Math.max(0,i+l),end=Math.min(text.length,i+r+1);
+      const raw=text.slice(start,end);
+      const counts=new Map();
+      for(const char of raw)counts.set(char,1+(counts.get(char)||0));
+      const values=new Map([...counts].map(([char,n])=>[feature(j,char),n]));
+      for(const [id,n] of values)weights.set(id,n);
+      const tag=key(values);
+      if(!detectors.has(tag))detectors.set(tag,{kind:'detector',family:j,label:groups[j],values,links:[...counts.keys()].map(letter)});
+      return {raw,counts,start,end,node:detectors.get(tag)};
+    });
+    const signature=key(weights);
+    if(!codes.has(signature)){
+      let best;
+      for(const candidate of codes.values()){
+        if(candidate.node.depth===5||Math.abs(weights.size-candidate.weights.size)>5)continue;
+        const changes=new Map();
+        for(const id of new Set([...weights.keys(),...candidate.weights.keys()])){
+          const difference=(weights.get(id)||0)-(candidate.weights.get(id)||0);
+          if(difference)changes.set(id,difference);
+          if(changes.size>5)break;
+        }
+        if(changes.size>5)continue;
+        const tag=key(changes),cost=8+(deltas.has(tag)?0:changes.size*5);
+        if(!best||cost<best.cost||(cost===best.cost&&candidate.node.depth<best.parent.depth))
+          best={tag,cost,changes,parent:candidate.node};
+        if(best.cost===8&&best.parent.depth===0)break;
+      }
+      const node={kind:'code',label:'K'+(codes.size+1),depth:0,links:windows.map(w=>w.node)};
+      if(best){
+        if(!deltas.has(best.tag))deltas.set(best.tag,{kind:'delta',label:'Δ'+(deltas.size+1),values:best.changes,links:[...new Set([...best.changes.keys()].map(symbol))].map(letter)});
+        node.depth=best.parent.depth+1;
+        node.links=[best.parent,deltas.get(best.tag)];
+      }
+      codes.set(signature,{node,weights});
+    }
+    return {kind:'position',label:(i+1)+' · '+glyph(c),c,i,windows,links:[codes.get(signature).node,...windows.map(w=>w.node)]};
+  });
+  return {positions,codes:[...codes.values()].map(x=>x.node),deltas:[...deltas.values()],detectors:[...detectors.values()],letters:[...letters.values()]};
+}
+function decode(code){
+  if(!code.depth)return new Map(code.links.flatMap(node=>[...node.values]));
+  const [parent,delta]=code.links, result=decode(parent);
+  for(const [id,n] of delta.values){
+    const count=(result.get(id)||0)+n;
+    if(count)result.set(id,count);else result.delete(id);
+  }
+  return result;
+}
+function cosine(a,b){
+  const x=decode(a),y=decode(b),square=m=>[...m.values()].reduce((s,n)=>s+n*n,0);
+  const dot=[...x].reduce((s,[id,n])=>s+n*(y.get(id)||0),0);
+  return dot/Math.sqrt(square(x)*square(y));
+}
+function descendants(node){
+  const nodes=new Set(),pending=node?[node]:[];
+  while(pending.length){
+    const item=pending.pop();
+    if(nodes.has(item))continue;
+    nodes.add(item);pending.push(...item.links);
+  }
+  return nodes;
+}
+
+const el=id=>document.getElementById(id);
+const input=el('input'),matrix=el('matrix'),positions=el('positions'),graph=el('graph');
+const viewport=el('viewport'),aligned=el('aligned');
+const gutter=52,track=40;
+let width=0;
+
+function layout() {
+  const count=Math.max(1,model.positions.length);
+  width=Math.max(viewport.clientWidth,gutter+track*count);
+  aligned.style.width=width+'px';
+  aligned.style.setProperty('--track',track+'px');
+  aligned.style.setProperty('--gutter',gutter+'px');
+  aligned.style.setProperty('--letter-count',String(count));
+}
+const formatter=new Intl.NumberFormat('ru',{maximumFractionDigits:9});
+let model,selected=0,active=null;
+function control(text,style){
+  const b=document.createElement('button');
+  b.type='button';b.className=style;b.textContent=text;return b;
+}
+const cellX=i=>gutter+(i+.5)*track;
+let offsets=[];
+function select(p,compare){
+  if(compare){
+    const score=cosine(model.positions[selected].links[0],p.links[0]);
+    el('cos').textContent='Косинус позиций '+(selected+1)+' и '+(p.i+1)+' · '+formatter.format(score);
+    return;
+  }
+  selected=p.i;active=null;el('cos').textContent='';update();
+}
+function rebuild(followCaret=false){
+  model=build(input.value);
+  offsets=[0];
+  for(const p of model.positions)offsets.push(offsets.at(-1)+p.c.length);
+  if(followCaret)selected=Array.from(input.value.slice(0,input.selectionStart)).length-1;
+  selected=Math.max(0,Math.min(selected,model.positions.length-1));active=null;
+  el('cos').textContent='';matrix.replaceChildren();positions.replaceChildren();layout();
+
+  const label=document.createElement('label');label.className='position-rail';label.htmlFor='input';
+  label.textContent='Ввод';positions.append(label);
+  for(const p of model.positions){
+    const b=control(glyph(p.c),'pos');
+    b.setAttribute('aria-label','Позиция '+p.label);
+    b.title='Щелчок ставит курсор. Shift + щелчок сравнивает позиции.';
+    b.onclick=e=>{
+      select(p,e.shiftKey);
+      if(e.shiftKey)return;
+      input.focus({preventScroll:true});
+      const box=b.getBoundingClientRect();
+      const boundary=e.detail&&e.clientX<box.left+box.width/2?p.i:p.i+1;
+      input.setSelectionRange(offsets[boundary],offsets[boundary]);
+      showCaret();
+    };
+    const cell=document.createElement('div');cell.className='position-cell';cell.append(b);positions.append(cell);
+  }
+  if(!model.positions.length){
+    const empty=control('Введите текст…','input-empty empty-caret');
+    empty.onclick=()=>input.focus({preventScroll:true});positions.append(empty);
+  }
+  update();
+  if(followCaret)reveal(selected);
+}
+
+function reveal(index){
+  const cell=positions.querySelectorAll('.position-cell')[index];
+  if(!cell)return;
+  const visible=viewport.getBoundingClientRect(),box=cell.getBoundingClientRect();
+  if(box.left<visible.left)viewport.scrollLeft+=box.left-visible.left;
+  else if(box.right>visible.left+viewport.clientWidth)viewport.scrollLeft+=box.right-visible.left-viewport.clientWidth;
+}
+
+function showCaret(){
+  const start=input.selectionStart,end=input.selectionEnd;
+  const caretIndex=input.selectionDirection==='backward'?start:end;
+  const index=Math.max(0,offsets.indexOf(caretIndex)-1);
+  el('editor').style.setProperty('--ime-x',(cellX(index)+(caretIndex?6:-6))+'px');
+  positions.querySelectorAll('.pos').forEach((b,i)=>{
+    b.classList.toggle('caret-before',start===end&&i===0&&start===0);
+    b.classList.toggle('caret-after',start===end&&offsets[i+1]===start);
+    b.classList.toggle('text-selected',start<offsets[i+1]&&end>offsets[i]);
+  });
+}
+function update(){
+  const p=model.positions[selected];
+  aligned.style.setProperty('--axis-x',cellX(selected)+'px');
+  matrix.replaceChildren();
+  if(p){
+    groups.forEach((name,j)=>{
+      const row=document.createElement('div');row.className='family-row';
+      row.dataset.family=name;
+      const label=document.createElement('div');label.className='family-label';
+      label.textContent=name;row.append(label);
+      {
+        const {raw,counts,node,start,end}=p.windows[j];
+        const owner=p.i;
+        const b=control('','det');b.dataset.side=name[0];b.dataset.owner=owner;
+        b.dataset.family=name;b.dataset.span=end-start;
+        b.style.gridColumn=(start+2)+' / '+(end+2);
+        b.style.gridRow=1;
+        b.title=name+' · «'+raw.map(glyph).join('')+'» · ширина '+name[1];
+        b.setAttribute('aria-pressed',String(active===node));
+        b.setAttribute('aria-label','Позиция '+(owner+1)+' · '+b.title);
+        const seen=new Set();
+        raw.forEach((char,k)=>{
+          const first=!seen.has(char),multiplicity=counts.get(char);
+          const token=document.createElement(first&&multiplicity>1?'strong':'span');
+          token.textContent=glyph(char)+(first&&multiplicity>1?'×'+multiplicity:'');
+          if(start+k===owner)token.className='origin';
+          seen.add(char);b.append(token);
+        });
+        b.onclick=()=>{active=selected===owner&&active===node?null:node;selected=owner;el('cos').textContent='';update()};
+        row.append(b);
+      }
+      matrix.append(row);
+    });
+  }
+
+  positions.querySelectorAll('.position-cell').forEach((cell,i)=>{
+    cell.classList.toggle('selected',i===selected);
+    cell.lastElementChild.setAttribute('aria-pressed',i===selected);
+  });
+  let detail=p?'Позиция '+p.label:'Введите текст, чтобы построить граф.';
+  const window=p?.windows.find(w=>w.node===active);
+  if(window)detail+=' · '+active.label+' · окно «'+window.raw.map(glyph).join('')+'»';
+  if(active?.kind==='detector') detail+=' · '+[...active.values].map(([id,n])=>glyph(symbol(id))+'×'+n).join(', ');
+  if(active?.kind==='delta') detail+=' · '+active.label+' · '+[...active.values].map(([id,n])=>groups[id%9]+' '+glyph(symbol(id))+' '+(n>0?'+':'−')+Math.abs(n)).join(', ');
+  el('detail').textContent=detail;
+  showCaret();
+  draw(p);
+}
+function draw(p){
+  graph.replaceChildren();if(!p)return;
+  const current=descendants(p),focus=descendants(active);
+  const anchors=new Map();
+  const lettersByChar=new Map(model.letters.map(letter=>[letter.c,letter]));
+  const bind=(node,index)=>{if(!anchors.has(node))anchors.set(node,index)};
+  for(const q of [p,...model.positions.filter(q=>q!==p)]){
+    const code=q.links[0];
+    bind(q,q.i);bind(code,q.i);bind(lettersByChar.get(q.c),q.i);
+    if(code.depth)bind(code.links[1],q.i);
+    for(const window of q.windows)bind(window.node,q.i);
+  }
+  const root=document.createElementNS('http://www.w3.org/2000/svg','svg');root.setAttribute('width',width);
+  root.setAttribute('role','group');root.setAttribute('aria-label','Взвешенный DAG');
+  function svg(tag,attrs,parent=root){
+    const item=document.createElementNS(root.namespaceURI,tag);
+    for(const [name,value] of Object.entries(attrs))item.setAttribute(name,value);
+    parent.append(item);return item;
+  }
+  const rows=[
+    ['Буквы',model.positions],['Коды',model.codes],['Δ',model.deltas],
+    ...groups.map((name,i)=>[name,model.detectors.filter(n=>n.family===i)]),
+    ['Символы',model.letters]
+  ].filter(([,nodes])=>nodes.length);
+  const coords=new Map();
+  const available=window.innerHeight-graph.getBoundingClientRect().top-viewport.scrollTop;
+  const rowHeight=Math.max(20,Math.min(23,Math.floor((available-6)/rows.length)));
+  const height=rows.length*rowHeight+6;
+  root.setAttribute('height',height);
+  rows.forEach(([name,nodes],row)=>{
+    const y=15+row*rowHeight;
+    svg('text',{x:6,y:y+3,class:'tier'},root).textContent=name;
+    for(const n of nodes)coords.set(n,{x:cellX(anchors.get(n)),y});
+  });
+  const defs=svg('defs',{}),marker=svg('marker',{id:'arrow',markerWidth:4,markerHeight:4,refX:6,refY:3,orient:'auto'},defs);
+  svg('path',{d:'M0 0L6 3L0 6Z',fill:'#76877c'},marker);
+  const edges=svg('g',{}),captions=svg('g',{}),vertices=svg('g',{});
+  for(const [node,a] of coords)for(const target of node.links){
+    const b=coords.get(target),mid=(a.y+b.y)/2;
+    const weight=node.kind==='detector'?node.values.get(feature(node.family,target.c)):0;
+    const trace=node.kind==='position'&&target.kind==='detector',sign=a.y<b.y?1:-1;
+    const bend=a.x===b.x?(trace?-19:15):0;
+    const d=a.y===b.y?'M'+a.x+','+(a.y-6)+' Q'+((a.x+b.x)/2)+','+(a.y-19)+' '+b.x+','+(b.y-6)
+      :'M'+a.x+','+(a.y+sign*6)+' C'+(a.x+bend)+','+mid+' '+(b.x+bend)+','+mid+' '+b.x+','+(b.y-sign*6);
+    const opacity=focus.has(node) ? .72 : current.has(node) ? (trace ? .22 : .44) : .11;
+    const stroke=focus.has(node)?'#3767aa':current.has(node)?'#60738b':'#858b96';
+    svg('path',{d,fill:'none',stroke,'stroke-width':weight?0.9+weight*.35:0.9,opacity,'stroke-dasharray':trace?'3 4':'none','marker-end':'url(#arrow)'},edges);
+    if(weight&&node===active)svg('text',{x:(a.x+b.x)/2,y:mid-2,class:'weight','text-anchor':'middle'},captions).textContent=weight;
+  }
+  for(const [node,{x,y}] of coords){
+    const name=node.kind==='detector'?node.label+' · '+node.links.map(n=>n.label).join(''):node.label;
+    const relevant=current.has(node)||focus.has(node);
+    const chosen=node===active||node===p;
+    const g=svg('g',{role:'button',tabindex:0,'aria-label':name,'data-kind':node.kind,opacity:relevant?1:.3},vertices);
+    svg('title',{},g).textContent=name;
+    svg('rect',{x:x-15,y:y-10,width:30,height:20,fill:'transparent'},g);
+    if(node.kind==='detector'){
+      svg('circle',{cx:x,cy:y,r:chosen?4.6:3,fill:chosen?'#3261a0':relevant?'#52677e':'#7d8690',stroke:'white','stroke-width':1},g);
+    }else{
+      const label=node.kind==='position'?glyph(node.c):name;
+      const size=Math.max(18,label.length*7+8);
+      svg('rect',{x:x-size/2,y:y-8,width:size,height:16,rx:node.kind==='letter'?8:3,fill:chosen?'#243e61':'#fff',stroke:chosen?'#243e61':'#c5cdd4'},g);
+      svg('text',{x,y:y+3.5,'text-anchor':'middle',class:chosen?'node-label inverse':'node-label'},g).textContent=label;
+    }
+    function activate(e){if(node.kind==='position')select(node,e.shiftKey);else{active=active===node?null:node;update()}}
+    g.addEventListener('click',activate);g.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();activate(e)}});
+  }
+  graph.append(root);
+}
+positions.addEventListener('click',event=>{
+  if(event.target!==positions&&!event.target.classList.contains('position-cell'))return;
+  const cell=event.target.closest('.position-cell');
+  const index=cell?[...positions.querySelectorAll('.position-cell')].indexOf(cell):model.positions.length;
+  const boundary=cell&&event.clientX>cell.getBoundingClientRect().left+track/2?index+1:index;
+  if(model.positions.length)select(model.positions[Math.min(index,model.positions.length-1)],false);
+  input.focus({preventScroll:true});
+  input.setSelectionRange(offsets[boundary],offsets[boundary]);
+  showCaret();
+});
+input.addEventListener('input',()=>rebuild(true));
+input.addEventListener('selectionchange',showCaret);
+input.addEventListener('keyup',showCaret);
+input.addEventListener('click',showCaret);
+input.addEventListener('select',showCaret);
+input.addEventListener('focus',showCaret);
+input.addEventListener('keydown',event=>{
+  if(!['ArrowLeft','ArrowRight'].includes(event.key)||event.ctrlKey||event.metaKey||event.altKey||event.isComposing)return;
+  if(offsets.at(-1)!==input.value.length)return;
+  event.preventDefault();
+  const start=input.selectionStart,end=input.selectionEnd,backward=input.selectionDirection==='backward';
+  const endOfSelection=backward?start:end;
+  const moveLeft=event.key==='ArrowLeft';
+  const direction=moveLeft?-1:1;
+  const edge=offsets.indexOf(endOfSelection);
+  const next=offsets[Math.max(0,Math.min(offsets.length-1,edge+direction))];
+  const target=(!event.shiftKey&&start!==end)?(moveLeft?start:end):next;
+  if(event.shiftKey){
+    const anchor=backward?end:start;
+    input.setSelectionRange(Math.min(anchor,target),Math.max(anchor,target),target<anchor?'backward':'forward');
+  }else input.setSelectionRange(target,target);
+  if(model.positions.length){
+    selected=Math.max(0,Math.min(model.positions.length-1,offsets.indexOf(target)-1));
+    active=null;update();reveal(selected);
+  }
+});
+input.setSelectionRange(input.value.length,input.value.length);
+rebuild(true);
+input.focus({preventScroll:true});
+let lastWidth=viewport.clientWidth,lastHeight=window.innerHeight;
+function resize(){
+  if(lastWidth===viewport.clientWidth&&lastHeight===window.innerHeight)return;
+  lastWidth=viewport.clientWidth;lastHeight=window.innerHeight;
+  layout();
+  draw(model.positions[selected]);
+  if(document.activeElement===input)reveal(selected);
+}
+new ResizeObserver(resize).observe(viewport);
+window.addEventListener('resize',resize);
+</script>
+</html>

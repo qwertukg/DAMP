@@ -32,10 +32,14 @@ if (!isMainThread) {
   const tails = new Map();
   parentPort.on('message', (message) => {
     if (message.type === 'chunk') {
-      g.tail = message.reset ? new Uint8Array(0) : tails.get(message.source) || new Uint8Array(0);
+      const saved = message.reset ? null : tails.get(message.source);  // хвост окон и растущие куски иерархии — у источника свои
+      g.tail = saved ? saved.tail : new Uint8Array(0);
+      g.unitState = saved ? saved.units : null;
       E.train(g, new Uint8Array(message.buffer));
-      tails.set(message.source, g.tail);
+      tails.set(message.source, {tail: g.tail, units: g.unitState});
       parentPort.postMessage({type: 'done'});
+    } else if (message.type === 'hier') {
+      parentPort.postMessage({type: 'hier', layers: E.topUnits(g, 15), stats: E.hierarchyStats(g)});
     } else if (message.type === 'dump') {
       const tables = [], transfer = [];
       for (const id of workerData.owned) {
@@ -69,6 +73,7 @@ function parse(argv) {
     else if (value === '--code') args.code = true;
     else if (value === '--fill') args.fill = Number(argv[++k]);  // доля мест до забывания (по умолчанию 0.6)  // код: без нормализации текста, свой проверочный набор
     else if (value === '--testset') args.testset = argv[++k];
+    else if (value === '--coder') args.coder = argv[++k];  // sides (по умолчанию), detectors или windows (прежние окна)
     else args.sources.push(value);
   }
   if (!args.out || !args.sources.length) {
@@ -156,6 +161,9 @@ async function main() {
   if (args.code) options.text = 'code';
   if (args.fill) options.fill = args.fill;
   if (args.testset) options.testset = args.testset;
+  // кодировщик: «стороны» по умолчанию (автор 2026-12-06: L, M, R у буквы на каждом слое, без узла места); --coder detectors
+  // — прежний узел места; --coder windows — прежние окна (граф бит в бит прежний)
+  if (args.coder !== 'windows') options.coder = args.coder || 'sides';
   const g = E.create(options, []);  // главный: алфавит, отложенное, итоги; таблицы — у рабочих
   g.owned = null;
   g.sources = {};  // что прочитано из датасетов (hf:…) — в файл графа: до какой строки и сколько символов
@@ -164,7 +172,7 @@ async function main() {
   // слоёв поуже; самая дорогая — потоку, у которого пока меньше всего.
   const L = g.radii.length, ids = Array.from({length: 2 * L}, (_, id) => id).filter((id) => id % 2 === 0 || E.hasNodes(options));
   const count = Math.max(1, Math.min(ids.length, args.workers || Math.min(ids.length, os.cpus().length - 2)));  // потоков не больше, чем таблиц
-  const cost = (id) => { const j = Math.floor(id / 2), r = g.radii[j]; return (r === 0 ? 0.2 : r === 1 ? 0.6 : 1 + (id % 2 ? 0 : 0.3)) + 0.15 * j; };
+  const cost = (id) => E.layerCost(options, g.radii, id);
   const owned = Array.from({length: count}, () => []), load = new Float64Array(count);
   for (const id of ids.sort((x, y) => cost(y) - cost(x))) { const k = load.indexOf(Math.min(...load)); owned[k].push(id); load[k] += cost(id); }
   const workers = owned.map((tables) => new Worker(__filename, {workerData: {options, owned: tables.sort((a, b) => a - b)}}));
@@ -217,6 +225,18 @@ async function main() {
   await gate;
   await inFlight;
   const seconds = (Date.now() - started) / 1000;
+  // Иерархия (уровень 3, куски по слоям) — сводка и самые сильные куски буквами.
+  if (options.coder === 'detectors' || options.coder === 'sides') {
+    const letter = (s) => (s === E.OTHER ? '¤' : g.alphabet[s] === '\n' ? '⏎' : g.alphabet[s]);
+    for (let n = 0; n < count; n++) {
+      const {layers, stats: hier} = await ask(n, {type: 'hier'});
+      for (const layer of layers) {
+        const h = hier.find((x) => x.j === layer.j) || {};
+        console.log(`куски, ширина ${2 * g.radii[layer.j] + 1}: прошло ${(h.closed / 1e6).toFixed(2)} млн, средняя длина ${(h.letters / Math.max(1, h.closed)).toFixed(1)}, ` +
+          `разных ${(h.units / 1e3).toFixed(0)} тыс.; сильнейшие от 3 букв: ${layer.long.slice(0, 12).map((u) => `«${u.letters.map(letter).join('')}${u.length > u.letters.length ? '…' : ''}» ${u.count}`).join(' · ')}`);
+      }
+    }
+  }
   // Таблицы рабочих → один граф.
   for (let n = 0; n < count; n++) {
     const {tables} = await ask(n, {type: 'dump'});

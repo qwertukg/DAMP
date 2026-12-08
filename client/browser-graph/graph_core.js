@@ -199,6 +199,84 @@ function graphEngine() {
     }
     get bytes() { return this.hi.byteLength + this.lo.byteLength + this.counts.byteLength; }
   }
+  // Развилки узлов мест (иерархия, уровень 3; автор 2026-12-06: «сначала будет склеиваться, потом ветвиться, потом
+  // склеиваться в других местах — и так будет расти иерархия»; «на новом графе можно склеивать во время обучения — там же
+  // можно расклеить всегда и в том месте создать ветвление»). У узла — главное продолжение (буква), его счёт и счёт всех
+  // продолжений; развилка — главное продолжение меньше 0.9 всех (сильная связь — как в замере цепочек); продолжения снова
+  // сошлись в одно — узел снова склейка. При заполнении забывает редкие узлы, как CountTable.
+  // В обе стороны (автор: «разве тут в обе стороны не лучше будет?»): узел помнит и главного предшественника — узел места
+  // буквой раньше; слияние — разные прошлые сходятся в этот узел (главный предшественник меньше 0.9) — кусок начинается
+  // здесь: так общие части разных слов («ный» у «прекрасный» и «ужасный») становятся своими кусками.
+  // Записи узлов — подряд по 8 чисел на место (ключ — две половины, всего, главное продолжение и его счёт, всего назад,
+  // главный предшественник и его счёт): одно место — одно обращение к памяти, а не семь массивов (замер 2026-12-06:
+  // у «сторон» три такие таблицы на слой). wide — продолжение не буква, а узел (отпечаток 32 бита; «стороны»).
+  class ForkTable {
+    constructor(bits, fill = 0.6, wide = false) {
+      this.bits = bits; this.capacity = 1 << bits; this.mask = this.capacity - 1; this.wide = wide;
+      this.data = new Uint32Array(this.capacity * 8);
+      this.used = 0; this.limit = Math.floor(this.capacity * fill); this.threshold = 1; this.prunes = 0; this.forgotten = 0;
+    }
+    // узел key прошёл в букву next, пришёл из узла prev (отпечаток; −1 — не известно): 1 — развилка вперёд, 2 — слияние назад
+    see(key, hash, next, prev) {
+      const d = this.data, mask = this.mask, lo = key >>> 0, hi = Math.floor(key / 4294967296);
+      let i = hash & mask, b = i << 3;
+      while ((d[b] !== 0 || d[b + 1] !== 0) && (d[b] !== lo || d[b + 1] !== hi)) { i = (i + 1) & mask; b = i << 3; }
+      if (d[b] === 0 && d[b + 1] === 0) {
+        d[b] = lo; d[b + 1] = hi; this.used++; d[b + 2] = 1; d[b + 3] = next; d[b + 4] = 1;
+        if (prev >= 0) { d[b + 5] = 1; d[b + 6] = prev; d[b + 7] = 1; }
+        if (this.used > this.limit) this.prune();
+        return 0;
+      }
+      const total = ++d[b + 2];
+      if (d[b + 3] === next) d[b + 4]++;
+      else if (d[b + 4] * 2 < total) { d[b + 3] = next; d[b + 4] = 1; }  // главное продолжение сменилось
+      let flags = d[b + 4] < 0.9 * total ? 1 : 0;
+      if (prev >= 0) {
+        const back = ++d[b + 5];
+        if (d[b + 7] === 0 || d[b + 6] === prev) { d[b + 6] = prev; d[b + 7]++; }
+        else if (d[b + 7] * 2 < back) { d[b + 6] = prev; d[b + 7] = 1; }  // главный предшественник сменился
+        if (d[b + 7] < 0.9 * back) flags |= 2;
+      }
+      return flags;
+    }
+    prune() {
+      this.prunes++;
+      const CAP = 4096, histogram = new Float64Array(CAP + 1), target = this.limit * 0.8, d = this.data, capacity = this.capacity;
+      for (let i = 0; i < capacity; i++) { const b = i << 3; if (d[b] !== 0 || d[b + 1] !== 0) histogram[Math.min(CAP, d[b + 2])]++; }
+      let above = 0, threshold = CAP + 1;
+      for (let t = CAP; t >= 2; t--) { if (above + histogram[t] > target) break; above += histogram[t]; threshold = t; }
+      this.threshold = Math.max(2, threshold);
+      // оставшиеся — по порядку мест и обратно в том же порядке (таблица та же, что прежде)
+      let n = 0;
+      for (let i = 0; i < capacity; i++) { const b = i << 3; if ((d[b] !== 0 || d[b + 1] !== 0) && d[b + 2] >= this.threshold) n++; }
+      const kept = new Uint32Array(n * 8);
+      for (let i = 0, k = 0; i < capacity; i++) {
+        const b = i << 3;
+        if ((d[b] === 0 && d[b + 1] === 0) || d[b + 2] < this.threshold) continue;
+        kept.set(d.subarray(b, b + 8), k << 3);
+        k++;
+      }
+      this.forgotten += this.used - n;
+      d.fill(0);
+      this.used = 0;
+      for (let k = 0; k < n; k++) {
+        const from = k << 3, key = kept[from + 1] * 4294967296 + kept[from];
+        let i = Math.floor(key / 2097152) & this.mask;
+        while (d[i << 3] !== 0 || d[(i << 3) + 1] !== 0) i = (i + 1) & this.mask;
+        d.set(kept.subarray(from, from + 8), i << 3);
+        this.used++;
+      }
+    }
+    get bytes() { return this.data.byteLength; }
+  }
+  // Иерархия — у кодировщика «детекторы», у слоёв от ширины 5 (отвечающих), если не выключена (options.hierarchy === false).
+  // У кодировщика «стороны» — у каждого слоя-цепочки (ширины от 2).
+  const hierarchyOn = (options, r) => options.hierarchy !== false && ((options.coder === 'detectors' && r >= 2) || options.coder === 'sides');
+  // Принудительной резки нет (автор: «убери принудительную резку» — длинный кусок нового текста расклеится сам, когда у его
+  // узлов появятся другие продолжения): отпечаток куска — по всем буквам, для показа помнятся первые UNIT_MAX букв.
+  const UNIT_MAX = 48;
+  const UNIT_EXAMPLES = 20000;  // сколько кусков слоя помнить буквами (для показа)
+
   // Какая таблица у слоя: связи слоёв шире 3 — упакованные, если options.packed; узлов нет, если options.nodeTables
   // === false (они нужны только графику «Слияние»: ответ строится по связям, а узлы занимали ~треть памяти).
   const packedEdges = (options, r) => Boolean(options.packed) && r >= 2;
@@ -212,8 +290,10 @@ function graphEngine() {
   const emptyPart = () => ({info: {bits: 0, threshold: 1, prunes: 0, forgotten: 0}, keys: new Float64Array(0), counts: new Uint32Array(0)});
 
   // Размер таблиц: scale 0 — малые, 1 — средние, 2 — большие, 3 — очень большие, 4 — огромные.
-  const edgeBits = (r, scale) => (r === 0 ? 16 : r === 1 ? 20 + scale : 22 + scale);
-  const nodeBits = (r, scale) => (r === 0 ? 12 : r === 1 ? 19 + scale : 21 + scale);
+  // У кодировщика «детекторы» узел слоя 1 — буква и её левая соседка (а не одна буква): его таблица — как у слоя 3
+  // (замер 2026-12-06 на 2ch: таблица 2^16 переполнялась и забывала постоянно, порог 42; автор: «сделать сейчас»).
+  const edgeBits = (r, scale, coder) => (r === 0 && coder !== 'detectors' ? 16 : r <= 1 ? 20 + scale : 22 + scale);
+  const nodeBits = (r, scale, coder) => (r === 0 && coder !== 'detectors' ? 12 : r <= 1 ? 19 + scale : 21 + scale);
 
   // Сито (опыт 2026-12-06, автор: «перенести сито в ветку»; настройка options.sieve — бит, 0 — нет): у слоёв шире 3 связь,
   // встреченная впервые, в таблицу не пишется — только 16-битный отпечаток в массиве 2^sieve мест; при второй встрече
@@ -227,22 +307,82 @@ function graphEngine() {
 
   // owned — какие таблицы ведёт этот поток (сборка на нескольких ядрах): номера 2j (связи слоя j) и 2j + 1 (узлы слоя
   // j); null — все.
+  // Слои графа по ширинам настройки. Окна и «детекторы» — радиусы r (ширина 2r + 1: чётные ширины — до нечётной). «Стороны»
+  // (автор 2026-12-06: «слои располагай как надо») — ширины как есть: r = (w − 1) / 2, у чётных дробный (ширина 2r + 1 = w
+  // везде, где она считается); слой ширины 1 — только основание вложения, своей цепочки у него нет (автор: «первый слой
+  // убери, если он не нужен вообще»: при ширине 1 окна R(p) и L(p + 1) — одна и та же пара букв).
+  function sidesWidths(options) {
+    const all = [...new Set(options.widths.map(Number).filter((w) => w >= 1))].sort((a, b) => a - b);
+    return {all, skip: all.filter((w) => w < 2).length};
+  }
+  function layerRadii(options) {
+    if (options.coder === 'sides') { const {all, skip} = sidesWidths(options); return all.slice(skip).map((w) => (w - 1) / 2); }
+    return [...new Set(options.widths.map((w) => Math.floor(w / 2)))].sort((a, b) => a - b);
+  }
+
+  // Цена таблиц слоя для раздачи по потокам (самая дорогая — потоку, у которого пока меньше всего). «Стороны» — по замеру
+  // 2026-12-06 (мкс на букву у потока одного слоя, сверх общего счёта узлов): узкий слой дороже всех — куски там по
+  // букве, и на этажи иерархии идёт по два куска на букву (ширина 2 — 4.3, 3 — 3.0, 7 — 1.8, 13 — 1.3, 512 — 1.7).
+  function layerCost(options, radii, id) {
+    const j = Math.floor(id / 2), r = radii[j];
+    if (options.coder === 'sides') return id % 2 ? 0.5 : 1.2 + 3 / Math.max(1, 2 * r);
+    return (r === 0 ? 0.2 : r === 1 ? 0.6 : 1 + (id % 2 ? 0 : 0.3)) + 0.15 * j;
+  }
+
   function create(options, owned = null) {
-    const radii = [...new Set(options.widths.map((w) => Math.floor(w / 2)))].sort((a, b) => a - b);
+    const radii = layerRadii(options);
     const scale = options.tables;
     const random = seeded(20261206), table = () => Uint32Array.from({length: 256}, () => random());
     const mine = (id) => !owned || owned.includes(id);
-    return {
+    const g = {
       options, radii, rmax: radii[radii.length - 1], owned,
-      edges: radii.map((r, j) => (mine(2 * j) ? edgeTable(options, r, edgeBits(r, scale)) : null)),
+      edges: radii.map((r, j) => (mine(2 * j) ? edgeTable(options, r, edgeBits(r, scale, options.coder)) : null)),
       sieve: radii.map((r, j) => (mine(2 * j) ? sieveFor(options, r) : null)),
-      nodes: radii.map((r, j) => (mine(2 * j + 1) && hasNodes(options) ? new CountTable(nodeBits(r, scale)) : null)),
+      nodes: radii.map((r, j) => (mine(2 * j + 1) && hasNodes(options) ? new CountTable(nodeBits(r, scale, options.coder)) : null)),
       leftA: table(), leftB: table(), rightA: table(), rightB: table(), selfA: table(), selfB: table(),
       number: new Map(), alphabet: [], other: 0,
       symbols: 0, trained: 0, held: 0, chunks: 0, busy: 0,
       tail: new Uint8Array(0), source: null, decoder: null,
       probes: [], probeRandom: seeded(777), quality: null, sinceQuality: 0,
     };
+    // Кодировщик «детекторы» (options.coder === 'detectors'; data/text/graph/experiment-windows.md, План V4): у буквы на
+    // каждом слое три детектора; буква окна приходит в узел со своего самого узкого слоя — код пары «буква, слой входа»:
+    // левый детектор (detL) и известная у курсора часть центрального (detM). Без настройки — прежние окна, бит в бит.
+    // Слои вложения: границы левого детектора (окно [p − boundL, p]) и левой половины центрального ([p − boundM, p]); у
+    // «сторон» к ним — слой ширины 1 (основание, skip) впереди слоёв-цепочек.
+    if (options.coder === 'sides') {
+      const {all, skip} = sidesWidths(options);
+      Object.assign(g, {boundL: all, boundM: all.map((w) => Math.floor(w / 2)), skip});
+    } else Object.assign(g, {boundL: radii.map((r) => 2 * r + 1), boundM: radii.slice(), skip: 0});
+    if (options.coder === 'detectors' || options.coder === 'sides') {
+      const sides = options.coder === 'sides';
+      const n = 256 * g.boundL.length, more = () => Uint32Array.from({length: n}, () => random());
+      Object.assign(g, {detLA: more(), detLB: more(), detMA: more(), detMB: more()});
+      if (sides) Object.assign(g, {detRA: more(), detRB: more()});
+      // иерархия (уровень 3): развилки узлов мест и куски — у того потока, что ведёт связи слоя; у «сторон» — связи узлов
+      // L, M, R через буквы (forks — буква p − 1 → R(p), forkL — L(p) → буква p + 1, forkM — L(p) → M(p) → R(p))
+      const hier = (r, j) => mine(2 * j) && hierarchyOn(options, r);
+      g.forks = radii.map((r, j) => (hier(r, j) ? new ForkTable(17 + Math.min(5, scale || 0), options.fill) : null));
+      if (sides) {
+        g.forkL = radii.map((r, j) => (hier(r, j) ? new ForkTable(17 + Math.min(5, scale || 0), options.fill) : null));
+        g.forkM = radii.map((r, j) => (hier(r, j) ? new ForkTable(17 + Math.min(5, scale || 0), options.fill, true) : null));
+      }
+      g.units = radii.map((r, j) => (hier(r, j) ? new CountTable(17 + Math.min(5, scale || 0), options.fill) : null));
+      g.unitExamples = radii.map(() => new Map());
+      g.unitStats = radii.map(() => ({closed: 0, letters: 0}));
+      g.unitState = null;
+      // этап 2 иерархии («стороны»): этажи над кусками — у каждого слоя свои (floorsOf)
+      const floors = sides ? floorsOf(options) : 0;
+      if (floors) {
+        const bits = 15 + Math.min(4, scale || 0), each = (j, make) => (hier(radii[j], j) ? Array.from({length: floors}, make) : null);
+        g.floorFwd = radii.map((r, j) => each(j, () => new ForkTable(bits, options.fill, true)));
+        g.floorBwd = radii.map((r, j) => each(j, () => new ForkTable(bits, options.fill, true)));
+        g.floorUnits = radii.map((r, j) => each(j, () => new CountTable(bits, options.fill)));
+        g.floorExamples = radii.map((r, j) => each(j, () => new Map()));
+        g.floorStats = radii.map((r, j) => each(j, () => ({closed: 0, letters: 0, parts: 0, tokens: 0})));
+      }
+    }
+    return g;
   }
 
   // Символы (уже нормализованные, по одному) → номера; новые символы получают номера, пока их меньше 255.
@@ -260,7 +400,551 @@ function graphEngine() {
 
   // Узлы и связи слоёв у каждого конца окна p куска (с хвостом прошлого куска того же файла). Слои, которых этот поток
   // не ведёт (g.owned), только считаются по цепочке — их таблиц здесь нет.
+  // Кодировщик «детекторы»: узлы слоёв у буквы p текста X (автор 2026-12-06: «левый и другие узлы делай по слоям, от
+  // широкого и уже»). Левый детектор слоя j — окно [p − w, p] (w = 2r + 1, соседнее окно плюс сама буква), центральный —
+  // [p − r, p + r]; у курсора правее p ничего нет, поэтому в узел идут левый детектор и левая половина центрального.
+  // Буква окна приходит со своего самого узкого слоя (повтор — один раз); узел слоя j — все буквы, вошедшие на слоях 0 … j
+  // (узкие — чувствительность к малым изменениям, широкие — дальний порядок). Слой — только с полным левым окном.
+  // Уровни графа (автор 2026-12-06): 0 — по узлу на букву, его связь с узлом кода имеет силу — на скольких слоях буква вошла
+  // в окно (автор: «вместо узла буквы на каждый слой — сила связи»); здесь это код пары «буква, слой входа» (detL / detM), то
+  // же самое по смыслу; 1 — узлы кода по слоям (узкий вложен в широкий); 2 — узел графа на букве, у него связи на следующую
+  // букву со счётом.
+  function detectorState(g) {
+    if (g.det) return g.det;
+    const bL = g.boundL, bM = g.boundM, L = bL.length, far = bL[L - 1], farM = bM[L - 1];
+    const enterL = new Int8Array(far + 1).fill(-1), enterM = new Int8Array(farM + 1).fill(-1);
+    for (let d = 0; d <= far; d++) for (let j = 0; j < L; j++) if (bL[j] >= d) { enterL[d] = j; break; }
+    for (let d = 0; d <= farM; d++) for (let j = 0; j < L; j++) if (bM[j] >= d) { enterM[d] = j; break; }
+    g.det = {enterL, enterM, far, farM, seenL: new Uint32Array(256), seenM: new Uint32Array(256), stamp: 0,
+      addLA: new Uint32Array(L), addLB: new Uint32Array(L), addMA: new Uint32Array(L), addMB: new Uint32Array(L)};
+    return g.det;
+  }
+  // Узлы слоёв 0 … layers − 1 у буквы p: (a, b) в outA / outB; возвращает, сколько слоёв посчитано.
+  // У «сторон» это узел угадывания G — то, что у курсора известно: левый детектор и левая половина центрального; слои
+  // вложения k, слой-цепочка j = k − skip.
+  function detectorNodes(g, X, p, layers, outA, outB) {
+    const det = detectorState(g), {enterL, enterM, far, farM, seenL, seenM, addLA, addLB, addMA, addMB} = det, L = g.boundL.length, skip = g.skip;
+    det.stamp = (det.stamp + 1) >>> 0;
+    if (det.stamp === 0) { seenL.fill(0); seenM.fill(0); det.stamp = 1; }
+    const stamp = det.stamp;
+    addLA.fill(0); addLB.fill(0); addMA.fill(0); addMB.fill(0);
+    for (let d = 0; d <= far && p - d >= 0; d++) {
+      const s = X[p - d];
+      if (seenL[s] !== stamp) { seenL[s] = stamp; const j = enterL[d]; addLA[j] ^= g.detLA[s * L + j]; addLB[j] ^= g.detLB[s * L + j]; }
+    }
+    for (let d = 0; d <= farM && p - d >= 0; d++) {
+      const s = X[p - d];
+      if (seenM[s] !== stamp) { seenM[s] = stamp; const j = enterM[d]; addMA[j] ^= g.detMA[s * L + j]; addMB[j] ^= g.detMB[s * L + j]; }
+    }
+    const sides = g.options.coder === 'sides';
+    let a = 0x9e3779b9, b = 0x85ebca6b, la = 0, lb = 0, ma = 0, mb = 0, n = 0;
+    for (let k = 0; k < skip + layers && k < L; k++) {
+      if (p < g.boundL[k]) break;
+      la ^= addLA[k]; lb ^= addLB[k]; ma ^= addMA[k]; mb ^= addMB[k];
+      if (sides) { a = sideHash(la ^ ma, k, 0x27d4eb2d); b = sideHash(lb ^ mb, k, 0x165667b1); } else {
+        a = fmix(a ^ fmix(((la ^ ma) + Math.imul(k + 1, 0x27d4eb2d)) >>> 0));
+        b = fmix((b + fmix((lb ^ mb) ^ Math.imul(k, 0x165667b1))) >>> 0);
+      }
+      if (k >= skip) { outA[k - skip] = a; outB[k - skip] = b; n++; }
+    }
+    return n;
+  }
+  // Кусок слоя (уровень 3): отпечаток букв по порядку (две полосы) и сами буквы (для показа).
+  const freshUnit = () => ({a: 0x811c9dc5, b: 0x01000193, length: 0, letters: new Uint8Array(UNIT_MAX), prev: -1});  // prev — узел места буквой раньше
+  // Кусок кончился: его сила +1 (таблица кусков слоя), буквы частых — в примеры; растёт новый.
+  function closeUnit(g, j, unit) {
+    let key = unit.a * 2097152 + (unit.b & 0x1fffff);
+    if (key === 0) key = 1;
+    const table = g.units[j], examples = g.unitExamples[j], stats = g.unitStats[j];
+    table.add(key, unit.a);
+    stats.closed++; stats.letters += unit.length;
+    if (!examples.has(key) && table.get(key, unit.a) >= 2) {
+      if (examples.size >= UNIT_EXAMPLES && stats.closed - (stats.cleaned || 0) > 1e6) {  // место — частым (не чаще раза на миллион кусков)
+        stats.cleaned = stats.closed;
+        for (const [k, ex] of examples) if (table.get(k, ex.hash) < 3) examples.delete(k);
+      }
+      if (examples.size < UNIT_EXAMPLES) examples.set(key, {hash: unit.a, letters: unit.letters.slice(0, Math.min(unit.length, UNIT_MAX)), length: unit.length});
+    }
+    unit.a = 0x811c9dc5; unit.b = 0x01000193; unit.length = 0;  // буфер букв — тот же
+  }
+  // Этап 2 иерархии (автор 2026-12-06: «2 этап делай»; дальний порядок — связями между кусками, а не широкими окнами;
+  // «объединение символов в кусок тоже происходит по местам: левое верхнее с левым верхним и т. д.»). Кусок слоя — узел
+  // со своими местами: его левый узел — левые узлы его букв этого слоя по порядку (прошлое перед куском и сам кусок),
+  // правый — их правые узлы (кусок и будущее после него). Куски связываются, как буквы: левый узел куска u → следующий
+  // кусок v (что прошлое берёт из опыта как следующий кусок), прошлый кусок u → правый узел v (что было перед этим
+  // будущим), со счётом. Где опыт однозначен — куски склеиваются в составной (этаж 1; его места — места частей по
+  // порядку), из составных так же — этаж 2, и так до floorsOf этажей. Граница между u и v — у левого узла u разные
+  // следующие (развилка) или в правый узел v приходят разные прошлые (слияние; главный — реже 90 %). Уровень составного:
+  // наибольший у частей (не ниже 3), +1, если в нём не меньше 2 частей уровня 3 и выше; из одной части — это та же часть
+  // (идёт этажом выше как есть). Кусок из одной буквы — уровень 0, из нескольких — 3.
+  const floorsOf = (options) => (options.coder === 'sides' && options.hierarchy !== false ? (options.floors ?? 4) : 0);
+  const FLOOR_EXAMPLES = 5000;  // составных на этаж слоя помнится буквами (для показа)
+  const PART_MAX = 16;  // границ частей в составном — для показа
+  const PLACE = [0x3c6ef372, 0xa54ff53a, 0x510e527f, 0x9b05688c];  // начала мест: левый (две полосы), правый (две полосы)
+  // место куска: узлы частей по порядку
+  const joinPlace = (h, part, k) => fmix((h ^ part) + Math.imul(k + 1, 0x27d4eb2d));
+  const freshComposite = () => ({a: 0x811c9dc5, b: 0x01000193, la: PLACE[0], lb: PLACE[1], ra: PLACE[2], rb: PLACE[3], parts: 0, length: 0, levelMax: 0,
+    strong: 0, first: null, letters: new Uint8Array(UNIT_MAX), shown: 0, bounds: new Uint8Array(PART_MAX), prevHash: -1, prevLA: 0, prevLB: 0});
+  // кусок (или составное этажа ниже) пришёл на этаж f слоя j: token = {key, hash, level, la, lb, ra, rb}, буквы — для показа
+  function feedFloor(g, st, j, f, token, letters, shown, length) {
+    const comp = st.floors[j][f];
+    if (comp.prevHash >= 0) {
+      // левый узел прошлого куска → этот кусок; прошлый кусок → правый узел этого
+      const fork = g.floorFwd[j][f].see(nodeKey(comp.prevLA, comp.prevLB), comp.prevLA, token.hash, -1) & 1;
+      const join = g.floorBwd[j][f].see(nodeKey(token.ra, token.rb), token.ra, comp.prevHash, -1) & 1;
+      if ((fork || join) && comp.parts) closeComposite(g, st, j, f, comp);
+    }
+    comp.prevHash = token.hash; comp.prevLA = token.la; comp.prevLB = token.lb;
+    if (comp.parts === 0) comp.first = token;
+    if (comp.parts < PART_MAX) comp.bounds[comp.parts] = comp.shown;
+    const k = comp.parts;
+    comp.a = joinPlace(comp.a, token.hash, k); comp.b = fmix((comp.b + Math.imul((token.key % 2097152) + 1, 0x9e3779b1)) ^ k);
+    comp.la = joinPlace(comp.la, token.la, k); comp.lb = joinPlace(comp.lb, token.lb, k);
+    comp.ra = joinPlace(comp.ra, token.ra, k); comp.rb = joinPlace(comp.rb, token.rb, k);
+    comp.parts++; comp.length += length;
+    if (token.level > comp.levelMax) comp.levelMax = token.level;
+    if (token.level >= 3) comp.strong++;
+    for (let i = 0; i < shown && comp.shown < UNIT_MAX; i++) comp.letters[comp.shown++] = letters[i];
+  }
+  function closeComposite(g, st, j, f, comp) {
+    const single = comp.parts === 1, stats = g.floorStats[j][f];
+    let token = comp.first;
+    stats.tokens++;
+    if (!single) {
+      const level = Math.max(3, comp.levelMax) + (comp.strong >= 2 ? 1 : 0);
+      let key = comp.a * 2097152 + (comp.b & 0x1fffff);
+      if (key === 0) key = 1;
+      token = {key, hash: comp.a, level, la: comp.la, lb: comp.lb, ra: comp.ra, rb: comp.rb};
+      const table = g.floorUnits[j][f], examples = g.floorExamples[j][f];
+      table.add(key, comp.a);
+      stats.closed++; stats.letters += comp.length; stats.parts += comp.parts;
+      if (!examples.has(key) && table.get(key, comp.a) >= 2) {
+        if (examples.size >= FLOOR_EXAMPLES && stats.closed - (stats.cleaned || 0) > 1e6) {
+          stats.cleaned = stats.closed;
+          for (const [k, ex] of examples) if (table.get(k, ex.hash) < 3) examples.delete(k);
+        }
+        if (examples.size < FLOOR_EXAMPLES) {
+          examples.set(key, {hash: comp.a, letters: comp.letters.slice(0, comp.shown), length: comp.length, level, bounds: comp.bounds.slice(0, Math.min(comp.parts, PART_MAX))});
+        }
+      }
+    }
+    if (f + 1 < g.floorFwd[j].length) feedFloor(g, st, j, f + 1, token, comp.letters, comp.shown, comp.length);
+    comp.a = 0x811c9dc5; comp.b = 0x01000193; comp.la = PLACE[0]; comp.lb = PLACE[1]; comp.ra = PLACE[2]; comp.rb = PLACE[3];
+    comp.parts = 0; comp.length = 0; comp.levelMax = 0; comp.strong = 0; comp.shown = 0; comp.first = null;
+  }
+  // Кусок из одной буквы на этажи не идёт (автор 2026-12-07: «удешеви этажи»; на узких слоях куски почти все по букве,
+  // и этажи отнимали половину времени потока): он — граница этажей; составные всех этажей перед ним закрываются, связь
+  // через него не пишется (текст составного — сплошной). options.floorSingles — как раньше (одиночные — на этажи).
+  function breakFloors(g, st, j) {
+    const floors = st.floors[j];
+    for (let f = 0; f < floors.length; f++) {
+      if (floors[f].parts) closeComposite(g, st, j, f, floors[f]);
+      floors[f].prevHash = -1;
+    }
+  }
+  // кусок слоя кончился: «стороны» — сначала на этаж 1 (буквы куска ещё в буфере), потом в таблицу кусков
+  function closePiece(g, st, j, unit) {
+    if (g.floorFwd && g.floorFwd[j] && unit.length < 2 && !g.options.floorSingles) {
+      breakFloors(g, st, j);
+      unit.la = PLACE[0]; unit.lb = PLACE[1]; unit.ra = PLACE[2]; unit.rb = PLACE[3];
+    } else if (g.floorFwd && g.floorFwd[j]) {
+      let key = unit.a * 2097152 + (unit.b & 0x1fffff);
+      if (key === 0) key = 1;
+      const token = {key, hash: unit.a, level: unit.length >= 2 ? 3 : 0, la: unit.la, lb: unit.lb, ra: unit.ra, rb: unit.rb};
+      feedFloor(g, st, j, 0, token, unit.letters, Math.min(unit.length, UNIT_MAX), unit.length);
+      unit.la = PLACE[0]; unit.lb = PLACE[1]; unit.ra = PLACE[2]; unit.rb = PLACE[3];
+    }
+    closeUnit(g, j, unit);
+  }
+
+  // Сводка иерархии своих слоёв (для статистики) и самые сильные куски (для показа).
+  function hierarchyStats(g) {
+    if (!g.forks) return [];
+    const more = (j) => (g.forkL && g.forkL[j] ? g.forkL[j].bytes : 0) + (g.forkM && g.forkM[j] ? g.forkM[j].bytes : 0) +  // «стороны»: узлы L и M
+      (g.floorFwd && g.floorFwd[j] ? g.floorFwd[j].concat(g.floorBwd[j], g.floorUnits[j]).reduce((sum, t) => sum + t.bytes, 0) : 0);  // и этажи
+    return g.forks.map((forks, j) => (forks ? {j, closed: g.unitStats[j].closed, letters: g.unitStats[j].letters, units: g.units[j].used, forkNodes: forks.used,
+      bytes: forks.bytes + g.units[j].bytes + more(j),
+      floors: g.floorStats && g.floorStats[j] ? g.floorStats[j].map((x, f) => Object.assign({f, kinds: g.floorUnits[j][f].used}, x)) : null} : null)).filter(Boolean);
+  }
+  function topUnits(g, top = 15) {
+    if (!g.forks) return [];
+    return g.forks.map((forks, j) => {
+      if (!forks) return null;
+      const list = [];
+      for (const [key, ex] of g.unitExamples[j]) { const count = g.units[j].get(key, ex.hash); if (count >= 2) list.push({letters: Array.from(ex.letters), length: ex.length, count}); }
+      list.sort((x, y) => y.count - x.count);
+      // этажи: сильнейшие составные и высшие по уровню
+      const floors = g.floorExamples && g.floorExamples[j] ? g.floorExamples[j].map((examples, f) => {
+        const all = [];
+        for (const [key, ex] of examples) {
+          const count = g.floorUnits[j][f].get(key, ex.hash);
+          if (count >= 2) all.push({letters: Array.from(ex.letters), length: ex.length, count, level: ex.level, bounds: Array.from(ex.bounds)});
+        }
+        all.sort((x, y) => y.count - x.count);
+        const high = all.slice().sort((x, y) => y.level - x.level || y.count - x.count);
+        return {f, top: all.slice(0, top), high: high.slice(0, top)};
+      }) : null;
+      // сильнейшие вообще (одиночные буквы — самые частые) и сильнейшие от 3 букв (в них видна иерархия)
+      return {j, top: list.slice(0, top), long: list.filter((u) => u.length >= 3).slice(0, top), floors};
+    }).filter(Boolean);
+  }
+
+  // Уровни абстракции кусков (автор 2026-12-06: «хочу видеть появление новых уровней иерархии — когда из 2 разных
+  // склеенных появится 1 новый склеенный, более высокий уровень абстракции»; «и уменьшаться они тоже могут при
+  // разрезании»). По сильнейшим кускам слоёв (layers: [{width, top: [{text, count}]}], слои от узкого к широкому): кусок
+  // из букв — уровень 3 (одна буква — 0); кусок более широкого слоя, совпавший с куском слоя поуже, — того же уровня;
+  // иначе он делится на куски слоя поуже (меньше всего частей): уровень — наибольший у частей (не ниже 3), и +1, если в
+  // нём не меньше 2 частей уровня 3 и выше (из двух склеенных — новый склеенный). Кусок разрезали — уровень падает.
+  function hierarchyLevels(layers) {
+    const sorted = layers.slice().sort((x, y) => x.width - y.width), unique = new Map();
+    const perLayer = [];
+    let below = null;
+    for (const layer of sorted) {
+      const here = new Map(), counts = {};
+      for (const unit of layer.top) {
+        const text = unit.text, letters = Array.from(text);
+        let level = 3, parts = null;
+        if (text.endsWith('…')) level = 3;  // длиннее показа — частей не видно
+        else if (letters.length < 2) level = 0;
+        else if (below && below.has(text)) ({level, parts} = below.get(text));  // тот же кусок, что у слоя поуже
+        else if (below) {
+          // разбиение на куски слоя поуже с наименьшим числом частей
+          const n = letters.length, best = new Array(n + 1).fill(Infinity), from = new Array(n + 1).fill(-1);
+          best[0] = 0;
+          for (let end = 1; end <= n; end++) for (let start = Math.max(0, end - 48); start < end; start++) {
+            if (best[start] + 1 >= best[end]) continue;
+            if (below.has(letters.slice(start, end).join(''))) { best[end] = best[start] + 1; from[end] = start; }
+          }
+          if (best[n] < Infinity && best[n] >= 2) {
+            parts = [];
+            for (let end = n; end > 0; end = from[end]) parts.unshift(letters.slice(from[end], end).join(''));
+            const levels = parts.map((part) => below.get(part).level), strong = levels.filter((l) => l >= 3).length;
+            level = Math.max(3, ...levels) + (strong >= 2 ? 1 : 0);
+          }
+        }
+        here.set(text, {level, count: unit.count, parts});
+        if (level >= 3) {
+          counts[level] = (counts[level] || 0) + 1;
+          const old = unique.get(text);
+          if (!old || old.level < level || (old.level === level && old.count < unit.count)) unique.set(text, {text, level, count: unit.count, width: layer.width, parts});
+        }
+      }
+      perLayer.push({width: layer.width, levels: counts});
+      below = here;
+    }
+    // этап 2: составные этажей — уровень посчитан при склейке (наибольший у частей, +1 из двух склеенных)
+    for (const layer of sorted) for (const floor of layer.floors || []) for (const unit of (floor.top || []).concat(floor.high || [])) {
+      if (!(unit.level >= 3)) continue;
+      const old = unique.get(unit.text);
+      if (!old || old.level < unit.level || (old.level === unit.level && old.count < unit.count)) {
+        unique.set(unit.text, {text: unit.text, level: unit.level, count: unit.count, width: layer.width, floor: floor.floor, parts: unit.parts});
+      }
+    }
+    const levels = {};
+    let maxLevel = 0;
+    for (const unit of unique.values()) { levels[unit.level] = (levels[unit.level] || 0) + 1; maxLevel = Math.max(maxLevel, unit.level); }
+    const examples = [...unique.values()].filter((u) => u.level >= 4).sort((x, y) => y.level - x.level || y.count - x.count);
+    return {levels, maxLevel, perLayer, examples};
+  }
+
+  // Узлы слоёв подряд по тексту — сдвигом окна, а не пересчётом (автор 2026-12-06: слои до 513 — «сначала ускорить»): у
+  // буквы — где она была в последний раз и в каком слое она сейчас (слой входа левого детектора и левой половины
+  // центрального). Шаг на букву: буквы, вышедшие за границу своего слоя (по одной на слой — та, что стояла ровно на
+  // границе и с тех пор не встречалась), переходят в следующий слой или уходят из окна; новая буква — в слой 0. Узлы — те
+  // же, что у detectorNodes, бит в бит.
+  function detectorStream(g, X) {
+    const L = g.radii.length, bL = g.radii.map((r) => 2 * r + 1), bM = g.radii.slice();
+    const last = new Float64Array(256).fill(-Infinity), inL = new Int8Array(256).fill(-1), inM = new Int8Array(256).fill(-1);
+    const LA = new Uint32Array(L), LB = new Uint32Array(L), MA = new Uint32Array(L), MB = new Uint32Array(L);
+    const {detLA, detLB, detMA, detMB} = g;
+    const moveL = (s, to) => {
+      const from = inL[s];
+      if (from >= 0) { LA[from] ^= detLA[s * L + from]; LB[from] ^= detLB[s * L + from]; }
+      if (to >= 0 && to < L) { LA[to] ^= detLA[s * L + to]; LB[to] ^= detLB[s * L + to]; inL[s] = to; } else inL[s] = -1;
+    };
+    const moveM = (s, to) => {
+      const from = inM[s];
+      if (from >= 0) { MA[from] ^= detMA[s * L + from]; MB[from] ^= detMB[s * L + from]; }
+      if (to >= 0 && to < L) { MA[to] ^= detMA[s * L + to]; MB[to] ^= detMB[s * L + to]; inM[s] = to; } else inM[s] = -1;
+    };
+    // шаг к букве p (по порядку с 0); outA / outB — узлы слоёв, возвращает их число
+    return (p, layers, outA, outB) => {
+      for (let j = 0; j < L; j++) {  // вышли за границу слоя j: стояли на расстоянии bL[j] (bM[j]), теперь дальше
+        let at = p - bL[j] - 1;
+        if (at >= 0 && last[X[at]] === at) moveL(X[at], j + 1);
+        at = p - bM[j] - 1;
+        if (at >= 0 && last[X[at]] === at) moveM(X[at], j + 1);
+      }
+      const s = X[p];
+      moveL(s, 0); moveM(s, 0); last[s] = p;
+      let a = 0x9e3779b9, b = 0x85ebca6b, la = 0, lb = 0, ma = 0, mb = 0, n = 0;
+      for (let j = 0; j < layers; j++) {
+        if (p < bL[j]) break;
+        la ^= LA[j]; lb ^= LB[j]; ma ^= MA[j]; mb ^= MB[j];
+        a = fmix(a ^ fmix(((la ^ ma) + Math.imul(j + 1, 0x27d4eb2d)) >>> 0));
+        b = fmix((b + fmix((lb ^ mb) ^ Math.imul(j, 0x165667b1))) >>> 0);
+        outA[j] = a; outB[j] = b; n++;
+      }
+      return n;
+    };
+  }
+
+  // Обучение с кодировщиком «детекторы»: узлы — detectorNodes, связи и таблицы — как у train.
+  function trainDetectors(g, symbols) {
+    const text = new Uint8Array(g.tail.length + symbols.length);
+    text.set(g.tail); text.set(symbols, g.tail.length);
+    const {edges, nodes, radii} = g;
+    const L = g.owned ? (g.owned.length ? Math.floor(Math.max(...g.owned) / 2) + 1 : 0) : radii.length, from = Math.max(0, g.tail.length - 1);
+    const hits = new Float64Array(radii.length), places = new Float64Array(radii.length), newEdges = new Float64Array(radii.length), newNodes = new Float64Array(radii.length);
+    const outA = new Uint32Array(radii.length), outB = new Uint32Array(radii.length);
+    // иерархия: у каждого слоя — кусок, который сейчас растёт (у источника свой; новый источник — куски заново)
+    const forks = g.forks || [], hier = forks.some(Boolean);
+    if (hier && (!g.unitState || g.tail.length === 0)) g.unitState = radii.map(() => freshUnit());
+    // узлы — сдвигом окна от начала куска (хвост прошлого — не длиннее самого широкого окна); g.options.slowDetectors —
+    // пересчёт на каждой букве (для сверки)
+    const step = g.options.slowDetectors ? null : detectorStream(g, text);
+    if (step) for (let p = 0; p < from; p++) step(p, 0, outA, outB);
+    for (let p = from; p + 1 < text.length; p++) {
+      const next = text[p + 1], n = step ? step(p, L, outA, outB) : detectorNodes(g, text, p, L, outA, outB);
+      if (hier) {
+        // буква p — в растущий кусок; узел места — развилка (или кусок слишком длинный) — кусок кончается здесь
+        // в обе стороны: слияние назад (разные прошлые сошлись в этот узел) — кусок кончается перед буквой p, развилка
+        // вперёд — после неё
+        const letter = text[p];
+        for (let j = 0; j < L; j++) {
+          if (!forks[j]) continue;
+          const unit = g.unitState[j];
+          let flags = 0;
+          if (j < n) {
+            let key = outA[j] * 2097152 + (outB[j] & 0x1fffff);
+            if (key === 0) key = 1;
+            flags = forks[j].see(key, outA[j], next, unit.prev);
+            unit.prev = outA[j];
+          } else unit.prev = -1;
+          if ((flags & 2) && unit.length) closeUnit(g, j, unit);
+          unit.a = fmix((unit.a ^ letter) + Math.imul(unit.length + 1, 0x27d4eb2d));
+          unit.b = fmix((unit.b + Math.imul(letter + 1, 0x9e3779b1)) ^ unit.length);
+          if (unit.length < UNIT_MAX) unit.letters[unit.length] = letter;  // для показа — первые UNIT_MAX букв
+          unit.length++;
+          if (flags & 1) closeUnit(g, j, unit);
+        }
+      }
+      for (let j = 0; j < n; j++) {
+        const a = outA[j], b = outB[j];
+        if (nodes[j]) {
+          let nodeKey = a * 2097152 + (b & 0x1fffff);
+          if (nodeKey === 0) nodeKey = 1;
+          const freshNode = nodes[j].add(nodeKey, a);
+          newNodes[j] += freshNode; hits[j] += 1 - freshNode; places[j]++;
+        }
+        if (edges[j]) {
+          const ea = fmix(a ^ fmix(next + 4096 + (j << 9))), eb = fmix((b + Math.imul(next + 1, 0x9e3779b1)) >>> 0);
+          let key = ea * 2097152 + (eb & 0x1fffff);
+          if (key === 0) key = 1;
+          const sieve = g.sieve[j];
+          if (sieve) {
+            if (!edges[j].bump(key, ea)) {
+              const slot = (ea ^ Math.imul(eb, 0x9e3779b1)) & (sieve.length - 1), mark = (eb >>> 16) | 1;
+              if (sieve[slot] === mark) { edges[j].insert(key, ea, 2); sieve[slot] = 0; newEdges[j]++; } else sieve[slot] = mark;
+            }
+          } else newEdges[j] += edges[j].add(key, ea);
+        }
+      }
+    }
+    g.tail = text.slice(Math.max(0, text.length - 2 * g.rmax - 2));  // левому окну самого широкого слоя нужно 2r + 2 буквы
+    g.trained += symbols.length;
+    return {hits, places, newEdges, newNodes};
+  }
+
+  // Кодировщик «стороны» (автор 2026-12-06: «не сводить уровень 0 в уровень 1 … вместо одного узла-кода символа у нас
+  // всегда 3 × кол-во слоёв»; «левый текущего связывается с правым предыдущего, правый текущего — с левым следующего»;
+  // «связь внутри буквы обеспечивается средними детекторами»). У буквы p на каждом слое ширины w три узла: левый L —
+  // окно [p − w, p], центральный M — [p − a, p + b] (a = ⌊w / 2⌋, b = w − 1 − a: у чётных центр сдвинут влево), правый
+  // R — [p, p + w]. Буква окна приходит со своего самого узкого слоя (повтор — один раз), узкий слой вложен в широкий.
+  // Цепочка слоя: … → L(p) → M(p) → R(p) → L(p + 1) → … Узла места (уровень 2) нет. Угадывание у курсора: известны L и
+  // левая половина M — узел G (как у «детекторов») со связью на следующую букву.
+  // Узлы подряд по тексту X — сдвигом окон: у буквы — её слой в каждом окне; левые окна — по прошлому месту буквы,
+  // правые — по следующему (nxt / prv — следующее и прошлое место той же буквы в X). step(p, layers, out) — с p = 0 по
+  // порядку; out — {gA, gB, lA, lB, mA, mB, rA, rB} по слоям-цепочкам; возвращает число слоёв с полным левым окном.
+  function sidesStream(g, X) {
+    const W = g.boundL, K = W.length, skip = g.skip, aM = g.boundM, bMR = W.map((w, k) => w - 1 - aM[k]), len = X.length;
+    const Wmax = W[K - 1], bMRmax = Math.max(0, ...bMR);
+    const nxt = new Int32Array(len), prv = new Int32Array(len), at = new Int32Array(256).fill(-1);
+    for (let q = 0; q < len; q++) { prv[q] = at[X[q]]; at[X[q]] = q; }
+    at.fill(0x7fffffff);
+    for (let q = len - 1; q >= 0; q--) { nxt[q] = at[X[q]]; at[X[q]] = q; }
+    const enterR = new Int8Array(Wmax + 1).fill(-1), enterMR = new Int8Array(bMRmax + 1).fill(-1);
+    for (let d = 0; d <= Wmax; d++) for (let k = 0; k < K; k++) if (W[k] >= d) { enterR[d] = k; break; }
+    for (let d = 1; d <= bMRmax; d++) for (let k = 0; k < K; k++) if (bMR[k] >= d) { enterMR[d] = k; break; }
+    const boundsR = [...new Set(W)].sort((x, y) => x - y), boundsMR = [...new Set(bMR)].filter((b) => b >= 1).sort((x, y) => x - y);
+    const last = new Float64Array(256).fill(-Infinity);
+    const inL = new Int8Array(256).fill(-1), inML = new Int8Array(256).fill(-1), inMR = new Int8Array(256).fill(-1), inM = new Int8Array(256).fill(-1), inR = new Int8Array(256).fill(-1);
+    const LA = new Uint32Array(K), LB = new Uint32Array(K), MLA = new Uint32Array(K), MLB = new Uint32Array(K);
+    const MA = new Uint32Array(K), MB = new Uint32Array(K), RA = new Uint32Array(K), RB = new Uint32Array(K);
+    const {detLA, detLB, detMA, detMB, detRA, detRB} = g;
+    // буква s переходит в слой to (−1 — вне окна) у своей стороны; код слоя — XOR кодов пар «буква, слой»
+    const setL = (s, to) => {
+      const from = inL[s];
+      if (from === to) return;
+      if (from >= 0) { LA[from] ^= detLA[s * K + from]; LB[from] ^= detLB[s * K + from]; }
+      if (to >= 0) { LA[to] ^= detLA[s * K + to]; LB[to] ^= detLB[s * K + to]; }
+      inL[s] = to;
+    };
+    const setR = (s, to) => {
+      const from = inR[s];
+      if (from === to) return;
+      if (from >= 0) { RA[from] ^= detRA[s * K + from]; RB[from] ^= detRB[s * K + from]; }
+      if (to >= 0) { RA[to] ^= detRA[s * K + to]; RB[to] ^= detRB[s * K + to]; }
+      inR[s] = to;
+    };
+    // центральный: слой буквы — самый узкий из слоёв её левой и правой половин
+    const fixM = (s) => {
+      const a = inML[s], b = inMR[s], to = a < 0 ? b : b < 0 ? a : Math.min(a, b), from = inM[s];
+      if (from === to) return;
+      if (from >= 0) { MA[from] ^= detMA[s * K + from]; MB[from] ^= detMB[s * K + from]; }
+      if (to >= 0) { MA[to] ^= detMA[s * K + to]; MB[to] ^= detMB[s * K + to]; }
+      inM[s] = to;
+    };
+    const setML = (s, to) => {
+      const from = inML[s];
+      if (from === to) return;
+      if (from >= 0) { MLA[from] ^= detMA[s * K + from]; MLB[from] ^= detMB[s * K + from]; }
+      if (to >= 0) { MLA[to] ^= detMA[s * K + to]; MLB[to] ^= detMB[s * K + to]; }
+      inML[s] = to;
+      fixM(s);
+    };
+    const setMR = (s, to) => { if (inMR[s] !== to) { inMR[s] = to; fixM(s); } };
+    let started = false;
+    return (p, layers, out, want = null) => {
+      if (!started) {
+        // начало текста (p = 0): в правых окнах — первые места букв
+        started = true;
+        for (let q = 0; q <= Wmax && q < len; q++) if (prv[q] < 0) setR(X[q], enterR[q]);
+        for (let q = 1; q <= bMRmax && q < len; q++) if (prv[q] <= 0) setMR(X[q], enterMR[q]);
+      } else {
+        // правые окна: буква p − 1 ушла из правого окна на своё следующее место; буквы на границах слоёв подошли ближе
+        const gone = X[p - 1], d = nxt[p - 1] - p;
+        setR(gone, d <= Wmax ? enterR[d] : -1);
+        for (let i = 0; i < boundsR.length; i++) { const q = p + boundsR[i]; if (q < len && prv[q] < p) setR(X[q], enterR[boundsR[i]]); }
+        const here = X[p], e = nxt[p] - p;
+        setMR(here, e <= bMRmax ? enterMR[e] : -1);
+        for (let i = 0; i < boundsMR.length; i++) { const q = p + boundsMR[i]; if (q < len && prv[q] <= p) setMR(X[q], enterMR[boundsMR[i]]); }
+      }
+      // левые окна: вышли за границу слоя k (стояли на расстоянии W[k] / aM[k], теперь дальше)
+      for (let k = 0; k < K; k++) {
+        let q = p - W[k] - 1;
+        if (q >= 0 && last[X[q]] === q) setL(X[q], k + 1 < K ? k + 1 : -1);
+        q = p - aM[k] - 1;
+        if (q >= 0 && last[X[q]] === q) setML(X[q], k + 1 < K ? k + 1 : -1);
+      }
+      const s = X[p];
+      setL(s, 0); setML(s, 0); last[s] = p;
+      // вложение: узел слоя k — все буквы, вошедшие на слоях 0 … k (код слоя k — XOR кодов пар «буква, слой входа» по
+      // слоям 0 … k, он уже различает вложенные окна); отпечаток — только у нужных слоёв (want[j]; null — у всех)
+      let la = 0, lb = 0, mla = 0, mlb = 0, ma = 0, mb = 0, ra = 0, rb = 0, n = 0;
+      for (let k = 0; k < skip + layers && k < K; k++) {
+        if (p < W[k]) break;
+        la ^= LA[k]; lb ^= LB[k]; mla ^= MLA[k]; mlb ^= MLB[k]; ma ^= MA[k]; mb ^= MB[k]; ra ^= RA[k]; rb ^= RB[k];
+        if (k < skip) continue;
+        const j = k - skip;
+        n++;
+        if (want && !want[j]) continue;
+        out.gA[j] = sideHash(la ^ mla, k, 0x27d4eb2d); out.gB[j] = sideHash(lb ^ mlb, k, 0x165667b1);
+        out.lA[j] = sideHash(la, k, 0x2545f491); out.lB[j] = sideHash(lb, k, 0x6c8e9cf5);
+        out.mA[j] = sideHash(ma, k, 0x5bd1e995); out.mB[j] = sideHash(mb, k, 0x7feb352d);
+        out.rA[j] = sideHash(ra, k, 0x846ca68b); out.rB[j] = sideHash(rb, k, 0x1b873593);
+      }
+      return n;
+    };
+  }
+  // отпечаток узла «сторон»: код вложенного окна, слой и сторона (соль)
+  const sideHash = (code, k, salt) => fmix((code + Math.imul(k + 1, salt)) >>> 0);
+  const sidesOut = (L) => ({gA: new Uint32Array(L), gB: new Uint32Array(L), lA: new Uint32Array(L), lB: new Uint32Array(L),
+    mA: new Uint32Array(L), mB: new Uint32Array(L), rA: new Uint32Array(L), rB: new Uint32Array(L)});
+  const nodeKey = (a, b) => { const key = a * 2097152 + (b & 0x1fffff); return key === 0 ? 1 : key; };
+  // Состояние источника: сколько букв в конце хвоста ещё не пройдено (правому окну нужно w букв вперёд) и растущие куски.
+  const sidesState = (g) => ({pending: 0, units: g.radii.map(() => Object.assign(freshUnit(), {la: PLACE[0], lb: PLACE[1], ra: PLACE[2], rb: PLACE[3]})),
+    floors: g.floorFwd ? g.radii.map((r, j) => (g.floorFwd[j] ? g.floorFwd[j].map(() => freshComposite()) : null)) : null});
+
+  // Обучение «сторон»: связь угадывания G(p) → буква p + 1 (таблица связей слоя, как у «детекторов»). Цепочка слоя идёт
+  // через уровень 0 (автор 2026-12-06: окна R(p − 1) и L(p) пересекаются только в буквах — «надо приходить к 0 уровню
+  // через предыдущие узлы первого уровня, чтобы брать из памяти и соответственно редуцировать до новых иерархий»):
+  // … → R(p − 1) → буква p → L(p) → M(p) → R(p) → буква p + 1 → … Со счётом (ForkTable — главное продолжение и главный
+  // предшественник узла): L(p) → буква p + 1 — что прошлое берёт из памяти как следующую букву; буква p − 1 → R(p) —
+  // какая буква была перед этим будущим; L(p) → M(p) → R(p) — внутри буквы. Граница куска перед буквой p — где память
+  // неоднозначна: у L(p − 1) разные следующие буквы (развилка) или в R(p) приходят разные прошлые (слияние); где
+  // однозначна — цепочка схлопывается в кусок (уровень 3). Буква проходится, когда её правое окно полно; последние w
+  // букв куска ждут следующего куска того же источника.
+  function trainSides(g, symbols) {
+    const text = new Uint8Array(g.tail.length + symbols.length);
+    text.set(g.tail); text.set(symbols, g.tail.length);
+    const {edges, nodes, radii} = g, Wmax = g.boundL[g.boundL.length - 1];
+    const L = g.owned ? (g.owned.length ? Math.floor(Math.max(...g.owned) / 2) + 1 : 0) : radii.length;
+    const hits = new Float64Array(radii.length), places = new Float64Array(radii.length), newEdges = new Float64Array(radii.length), newNodes = new Float64Array(radii.length);
+    if (!g.unitState || g.tail.length === 0) g.unitState = sidesState(g);
+    const st = g.unitState, from = Math.max(0, g.tail.length - st.pending), end = text.length - Wmax;
+    const forks = g.forks || [], forkL = g.forkL || [], forkM = g.forkM || [], hier = forks.some(Boolean);
+    const out = sidesOut(radii.length), step = sidesStream(g, text), want = Uint8Array.from(radii, (r, j) => (edges[j] || nodes[j] || forks[j] ? 1 : 0));
+    for (let p = 0; p < from; p++) step(p, 0, out);
+    for (let p = from; p < end; p++) {
+      const next = text[p + 1], n = step(p, L, out, want);
+      if (hier) {
+        const letter = text[p], before = p > 0 ? text[p - 1] : -1;
+        for (let j = 0; j < L; j++) {
+          if (!forks[j]) continue;
+          const unit = st.units[j];
+          let flagsL = 0, flagsR = 0;
+          if (j < n) {
+            const la = out.lA[j], ma = out.mA[j], ra = out.rA[j];
+            // буква p − 1 → R(p): из памяти — какая буква была перед этим будущим; разные — слияние (кусок начинается перед p)
+            flagsR = forks[j].see(nodeKey(ra, out.rB[j]), ra, next, before);
+            // внутри буквы: L(p) → M(p) → R(p)
+            forkM[j].see(nodeKey(ma, out.mB[j]), ma, ra, la);
+            // L(p) → буква p + 1: из памяти — какая буква дальше; разные — развилка (кусок кончается после p)
+            flagsL = forkL[j].see(nodeKey(la, out.lB[j]), la, next, letter);
+          }
+          if ((flagsR & 2) && unit.length) closePiece(g, st, j, unit);
+          if (st.floors && j < n) {  // места куска: узлы его букв этого слоя по порядку
+            unit.la = joinPlace(unit.la, out.lA[j], unit.length); unit.lb = joinPlace(unit.lb, out.lB[j], unit.length);
+            unit.ra = joinPlace(unit.ra, out.rA[j], unit.length); unit.rb = joinPlace(unit.rb, out.rB[j], unit.length);
+          }
+          unit.a = fmix((unit.a ^ letter) + Math.imul(unit.length + 1, 0x27d4eb2d));
+          unit.b = fmix((unit.b + Math.imul(letter + 1, 0x9e3779b1)) ^ unit.length);
+          if (unit.length < UNIT_MAX) unit.letters[unit.length] = letter;
+          unit.length++;
+          if (flagsL & 1) closePiece(g, st, j, unit);
+        }
+      }
+      for (let j = 0; j < n; j++) {
+        if (!want[j]) continue;
+        const a = out.gA[j], b = out.gB[j];
+        if (nodes[j]) {
+          const freshNode = nodes[j].add(nodeKey(a, b), a);
+          newNodes[j] += freshNode; hits[j] += 1 - freshNode; places[j]++;
+        }
+        if (edges[j]) {
+          const ea = fmix(a ^ fmix(next + 4096 + (j << 9))), eb = fmix((b + Math.imul(next + 1, 0x9e3779b1)) >>> 0);
+          const key = nodeKey(ea, eb), sieve = g.sieve[j];
+          if (sieve) {
+            if (!edges[j].bump(key, ea)) {
+              const slot = (ea ^ Math.imul(eb, 0x9e3779b1)) & (sieve.length - 1), mark = (eb >>> 16) | 1;
+              if (sieve[slot] === mark) { edges[j].insert(key, ea, 2); sieve[slot] = 0; newEdges[j]++; } else sieve[slot] = mark;
+            }
+          } else newEdges[j] += edges[j].add(key, ea);
+        }
+      }
+    }
+    // хвост: непройденные буквы и левое окно перед ними
+    const first = Math.max(from, end);
+    g.tail = text.slice(Math.max(0, Math.min(first - Wmax - 1, text.length - 2 * Wmax - 1)));
+    st.pending = text.length - first;
+    g.trained += symbols.length;
+    return {hits, places, newEdges, newNodes};
+  }
+
   function train(g, symbols) {
+    if (g.options.coder === 'sides') return trainSides(g, symbols);
+    if (g.options.coder === 'detectors') return trainDetectors(g, symbols);
     const text = new Uint8Array(g.tail.length + symbols.length);
     text.set(g.tail); text.set(symbols, g.tail.length);
     const {leftA, leftB, rightA, rightB, selfA, selfB, edges, nodes, radii} = g;
@@ -457,6 +1141,12 @@ function graphEngine() {
 
   // Узлы слоёв для окон, кончающихся у последнего символа t.
   function nodesAt(g, t) {
+    if (g.options.coder === 'detectors' || g.options.coder === 'sides') {  // у «сторон» — узлы угадывания G
+      const outA = new Uint32Array(g.radii.length), outB = new Uint32Array(g.radii.length);
+      const n = detectorNodes(g, t, t.length - 1, g.radii.length, outA, outB), list = [];
+      for (let j = 0; j < n; j++) list.push([outA[j], outB[j]]);
+      return list;
+    }
     const c = t.length - 1, out = [];
     let a = 0x9e3779b9, b = 0x85ebca6b;
     for (let j = 0; j < g.radii.length; j++) {
@@ -644,7 +1334,7 @@ function graphEngine() {
     return g;
   }
 
-  return {OTHER, now, seeded, CountTable, PackedTable, restoreTable, emptyPart, hasNodes, sieveFor, create, encode, train, feed, sample, fixedProbes, documentMatch, matchStats, recall, RECALL_BACK, nodesAt, see, needKnown, measure, stats, save, load, loadParts, codeClean, meta, saveParts, readFile, MAGIC, edgeCounts, tableStats, edgeBits, nodeBits};
+  return {OTHER, now, seeded, layerRadii, layerCost, sidesStream, sidesOut, CountTable, PackedTable, ForkTable, restoreTable, emptyPart, hasNodes, sieveFor, create, encode, train, feed, sample, fixedProbes, documentMatch, matchStats, recall, RECALL_BACK, nodesAt, see, needKnown, measure, stats, save, load, loadParts, codeClean, meta, saveParts, readFile, MAGIC, edgeCounts, tableStats, edgeBits, nodeBits, hierarchyStats, topUnits, hierarchyLevels};
 }
 
 // Дочерний поток страницы: свои таблицы (связи или узлы какого-то слоя — как у сборки вне браузера). Учится на кусках,
@@ -660,19 +1350,93 @@ function graphSubMain(self) {
     if (kind === 'edges' && g.sieve[j]) state.bytes += g.sieve[j].byteLength;  // сито — в «выделено»
     return state;
   });
+  // Копия на диске (автор 2026-12-07 после аварийной перезагрузки: «сделай чтобы писался сразу на диск»; сервис графа,
+  // --autosave): поток пишет каждую свою таблицу как есть — связи, узлы, развилки и куски иерархии, этажи — прямо из
+  // памяти, без копий; при подъёме (--resume) читает их обратно в такие же таблицы: граф продолжается с того же места
+  // бит в бит (кроме сита — оно пустое, и хвостов окон источников — окна начинаются заново). Только в Node.
+  function allTables() {
+    const list = [], push = (name, table) => { if (table) list.push([name, table]); };
+    g.radii.forEach((r, j) => {
+      push(`edges-${j}`, g.edges[j]); push(`nodes-${j}`, g.nodes[j]);
+      if (g.forks) { push(`forks-${j}`, g.forks[j]); push(`units-${j}`, g.units[j]); }
+      if (g.forkL) { push(`forkL-${j}`, g.forkL[j]); push(`forkM-${j}`, g.forkM[j]); }
+      if (g.floorFwd && g.floorFwd[j]) g.floorFwd[j].forEach((t, f) => { push(`floorFwd-${j}-${f}`, t); push(`floorBwd-${j}-${f}`, g.floorBwd[j][f]); push(`floorUnits-${j}-${f}`, g.floorUnits[j][f]); });
+    });
+    return list;
+  }
+  const arraysOf = (table) => (table instanceof E.ForkTable ? {data: table.data} : table instanceof E.PackedTable ? {hi: table.hi, lo: table.lo, counts: table.counts} : {keys: table.keys, counts: table.counts});
+  const GB = 1 << 30;
+  function writeArray(fs, file, array) {
+    const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength), fd = fs.openSync(file, 'w');
+    try { for (let at = 0; at < bytes.length;) at += fs.writeSync(fd, bytes, at, Math.min(GB, bytes.length - at)); } finally { fs.closeSync(fd); }
+  }
+  function readArray(fs, file, array) {
+    const bytes = new Uint8Array(array.buffer, array.byteOffset, array.byteLength), fd = fs.openSync(file, 'r');
+    try {
+      for (let at = 0; at < bytes.length;) {
+        const n = fs.readSync(fd, bytes, at, Math.min(GB, bytes.length - at), at);
+        if (n <= 0) throw new Error(`файл короче таблицы: ${file}`);
+        at += n;
+      }
+    } finally { fs.closeSync(fd); }
+  }
+  const examplesOut = (map) => [...map].map(([key, ex]) => [key, ex.hash, ex.length, ex.level === undefined ? -1 : ex.level, Array.from(ex.letters), ex.bounds ? Array.from(ex.bounds) : null]);
+  const examplesIn = (list) => new Map(list.map(([key, hash, length, level, letters, bounds]) => [key, Object.assign({hash, length, letters: Uint8Array.from(letters)},
+    level >= 0 ? {level} : {}, bounds ? {bounds: Uint8Array.from(bounds)} : {})]));
+  function snapshotWrite(dir) {
+    const fs = require('fs'), path = require('path'), tablesMeta = [];
+    for (const [name, table] of allTables()) {
+      const arrays = arraysOf(table);
+      for (const [part, array] of Object.entries(arrays)) writeArray(fs, path.join(dir, `${name}-${part}.bin`), array);
+      tablesMeta.push({name, cls: table instanceof E.ForkTable ? 'fork' : table instanceof E.PackedTable ? 'packed' : 'count', bits: table.bits, wide: Boolean(table.wide),
+        used: table.used, limit: table.limit, threshold: table.threshold, prunes: table.prunes, forgotten: table.forgotten, parts: Object.keys(arrays)});
+    }
+    const hier = g.forks ? {unitStats: g.unitStats, unitExamples: g.unitExamples.map(examplesOut),
+      floorStats: g.floorStats || null, floorExamples: g.floorExamples ? g.floorExamples.map((floors) => (floors ? floors.map(examplesOut) : null)) : null} : null;
+    return {owned: g.owned, tables: tablesMeta, hier};
+  }
+  function snapshotRead(dir, meta) {
+    const fs = require('fs'), path = require('path');
+    for (const t of meta.tables) {
+      const table = t.cls === 'fork' ? new E.ForkTable(t.bits, g.options.fill, t.wide) : t.cls === 'packed' ? new E.PackedTable(t.bits, g.options.fill) : new E.CountTable(t.bits, g.options.fill);
+      const arrays = arraysOf(table);
+      for (const part of t.parts) readArray(fs, path.join(dir, `${t.name}-${part}.bin`), arrays[part]);
+      Object.assign(table, {used: t.used, limit: t.limit, threshold: t.threshold, prunes: t.prunes, forgotten: t.forgotten});
+      const [kind, j, f] = t.name.split('-'), layer = Number(j);
+      if (f !== undefined) { if (!g[kind][layer]) g[kind][layer] = []; g[kind][layer][Number(f)] = table; } else g[kind][layer] = table;
+      if (kind === 'edges') g.sieve[layer] = E.sieveFor(g.options, g.radii[layer]);  // сито — пустое
+    }
+    if (meta.hier) {
+      g.unitStats = meta.hier.unitStats; g.unitExamples = meta.hier.unitExamples.map(examplesIn);
+      if (meta.hier.floorStats) g.floorStats = meta.hier.floorStats;
+      if (meta.hier.floorExamples) g.floorExamples = meta.hier.floorExamples.map((floors) => (floors ? floors.map(examplesIn) : null));
+    }
+    tails.clear();  // окна источников — заново
+  }
   self.onmessage = (event) => {
     const message = event.data;
     try {
-      if (message.type === 'init') {
+      if (message.type === 'snapshotWrite') {
+        self.postMessage({type: 'snapshotWritten', id: message.id, meta: snapshotWrite(message.dir)});
+      } else if (message.type === 'snapshotRead') {
+        snapshotRead(message.dir, message.meta);
+        self.postMessage({type: 'ok', id: message.id, tables: tables(), hier: E.hierarchyStats(g)});
+      } else if (message.type === 'init') {
         // empty — таблицы придут из файла графа (restore): пустые заранее не выделяются
         g = E.create(message.options, message.empty ? [] : message.owned);
         g.owned = message.owned;
         self.postMessage({type: 'ok', id: message.id, tables: message.empty ? [] : tables()});
       } else if (message.type === 'train') {
-        g.tail = message.reset ? new Uint8Array(0) : tails.get(message.source) || new Uint8Array(0);  // хвост окон — у каждого источника свой
+        // хвост окон и растущие куски иерархии — у каждого источника свои
+        const saved = message.reset ? null : tails.get(message.source);
+        g.tail = saved ? saved.tail : new Uint8Array(0);
+        g.unitState = saved ? saved.units : null;
         const result = E.train(g, new Uint8Array(message.buffer));
-        tails.set(message.source, g.tail);
-        self.postMessage({type: 'trained', id: message.id, hits: result.hits, places: result.places, newEdges: result.newEdges, newNodes: result.newNodes, tables: tables()});
+        tails.set(message.source, {tail: g.tail, units: g.unitState});
+        self.postMessage({type: 'trained', id: message.id, hits: result.hits, places: result.places, newEdges: result.newEdges, newNodes: result.newNodes, tables: tables(),
+          hier: E.hierarchyStats(g)});
+      } else if (message.type === 'hier') {
+        self.postMessage({type: 'hier', id: message.id, layers: E.topUnits(g, message.top || 15), stats: E.hierarchyStats(g)});
       } else if (message.type === 'counts') {
         // Счёты 256 следующих символов для узлов слоя j: lanes — пары полос (a, b) подряд.
         const lanes = message.lanes, n = lanes.length / 2, out = new Uint32Array(n * 256);
@@ -720,6 +1484,8 @@ function graphWorkerMain(self) {
   // несколько сразу, куски вперемешку: у каждого свой раскодировщик байтов (decoders) и свой «окна заново» (resetNext),
   // у дочерних — свой хвост окон (автор 2026-12-06: «делай всё, что точно» — несколько датасетов сразу).
   let tableState = new Map(), resetNext = new Map(), decoders = new Map();
+  let hierState = new Map();  // слой → сводка иерархии (куски, развилки) из ответов дочерних
+  let groupsNow = null;  // какие таблицы у какого потока (для копии на диске)
   const waiting = new Map();
   let asked = 0;
   const encode = (text, grow) => E.encode(g, split(clean(text)), grow);
@@ -728,15 +1494,19 @@ function graphWorkerMain(self) {
     waiting.set(id, {resolve, reject});
     subs[n].postMessage(Object.assign({id}, message), transfer || []);
   });
-  const remember = (reply) => { for (const t of reply.tables || []) tableState.set(`${t.j}:${t.kind}`, t); return reply; };
+  const remember = (reply) => {
+    for (const t of reply.tables || []) tableState.set(`${t.j}:${t.kind}`, t);
+    for (const h of reply.hier || []) hierState.set(h.j, h);
+    return reply;
+  };
 
   // Дочерние потоки: таблицы по ним жадно по цене (размер таблицы и цепочка слоёв поуже).
   async function spawn(options, count, empty) {
     for (const sub of subs) sub.terminate();
-    subs = []; tableState = new Map(); chain = Promise.resolve(); resetNext = new Map(); decoders = new Map();
-    const radii = [...new Set(options.widths.map((w) => Math.floor(w / 2)))].sort((a, b) => a - b), L = radii.length;
+    subs = []; tableState = new Map(); hierState = new Map(); chain = Promise.resolve(); resetNext = new Map(); decoders = new Map();
+    const radii = E.layerRadii(options), L = radii.length;
     count = Math.max(1, Math.min(E.hasNodes(options) ? 2 * L : L, count));  // потоков не больше, чем таблиц
-    const cost = (id) => { const j = Math.floor(id / 2), r = radii[j]; return (r === 0 ? 0.2 : r === 1 ? 0.6 : 1 + (id % 2 ? 0 : 0.3)) + 0.15 * j; };
+    const cost = (id) => E.layerCost(options, radii, id);
     const groups = Array.from({length: count}, () => []), load = new Float64Array(count);
     const ids = Array.from({length: 2 * L}, (_, k) => k).filter((id) => id % 2 === 0 || E.hasNodes(options));  // без узлов — только связи
     for (const id of ids.sort((x, y) => cost(y) - cost(x))) { const k = load.indexOf(Math.min(...load)); groups[k].push(id); load[k] += cost(id); }
@@ -754,6 +1524,7 @@ function graphWorkerMain(self) {
       for (const id of ids) owner[Math.floor(id / 2)][id % 2 ? 'nodes' : 'edges'] = n;
     });
     await Promise.all(groups.map((ids, n) => ask(n, {type: 'init', options, owned: ids.sort((a, b) => a - b), empty}).then(remember)));
+    groupsNow = groups;
     return groups;
   }
 
@@ -790,12 +1561,18 @@ function graphWorkerMain(self) {
       const active = state.filter((s) => !s.done);
       if (!active.length) break;
       const nodes = active.map((s) => E.nodesAt(g, s.t)), chosen = active.map(() => -1), depth = active.map(() => -1);
+      // все слои — сразу (автор 2026-12-07: «делай»): по одному слой ждал, пока его поток доучит текущий кусок, — замер
+      // отложенного шёл 36–48 с и останавливал заливку; ответ тот же — самый широкий слой со связью не реже minCount
+      const layersAsked = [];
       for (let j = g.radii.length - 1; j >= 0; j--) {
         const need = [];
-        active.forEach((s, k) => { if (chosen[k] < 0 && nodes[k].length > j) need.push(k); });
-        if (!need.length) continue;
-        const all = await counts(j, need.map((k) => nodes[k][j]));
+        active.forEach((s, k) => { if (nodes[k].length > j) need.push(k); });
+        if (need.length) layersAsked.push({j, need, all: counts(j, need.map((k) => nodes[k][j]))});
+      }
+      for (const layer of layersAsked) layer.all = await layer.all;
+      for (const {j, need, all} of layersAsked) {  // от широкого к узкому
         need.forEach((k, n) => {
+          if (chosen[k] >= 0) return;
           let best = 0;
           for (let s = 0; s < 256; s++) { const c = all[256 * n + s]; if (c >= minCount && c > best) { best = c; chosen[k] = s; } }
           if (chosen[k] >= 0) depth[k] = j;
@@ -849,6 +1626,8 @@ function graphWorkerMain(self) {
     const whole = Boolean(message.whole);
     const core = whole ? typed : k < typed.length ? typed.slice(k) : typed.slice(-1);
     const head = (taken) => core.slice(0, Math.min(core.length, 17 - taken));  // начало центра, что накроет окно вместе с taken символами слева
+    // сколько букв накрывает окно слоя j у курсора (от узкого к широкому)
+    const spans = g.radii.map((r) => (g.options.coder === 'detectors' || g.options.coder === 'sides' ? 2 * r + 2 : 2 * r + 1));
     const leftText = typeof message.leftText === 'string' ? Array.from(encode(message.leftText, false)) : null;
     // счёты следующего символа пачкой; strict — только самый широкий слой, что помещается, иначе — самый широкий знающий
     async function nextMany(contexts, strict) {
@@ -913,11 +1692,18 @@ function graphWorkerMain(self) {
       const probe = [];
       for (const node of front) for (let s = 0; s < g.alphabet.length; s++) { const S = [s, ...node.s, ...head(node.s.length + 1)]; if (S.length <= 18 && S.length > node.s.length + 1) probe.push({node, s, S}); }
       if (!probe.length) break;
-      // окно должно накрыть x: длина контекста нечётная — связь «S без последней → последняя» или все продолжения S
-      const odd = (S) => (S.length - 1) % 2 === 1;
-      const got = await nextMany(probe.map((q) => (odd(q.S) ? q.S.slice(0, -1) : q.S)), true), groups = new Map();
-      probe.forEach((q, i) => {
-        const {c, w} = got[i], n = odd(q.S) ? c[q.S[q.S.length - 1]] : c.reduce((x, v) => x + (v >= MIN ? v : 0), 0);
+      // окно должно накрыть x: контекст — самое широкое окно слоя, что помещается в S (от x); оно короче S — связь
+      // «окно → следующая буква S», равно S — все продолжения S. Сколько букв накрывает окно слоя у курсора: у окон —
+      // 2r + 1 (длина S нечётная — всё S, иначе S без последней, как прежде), у «детекторов» и «сторон» — 2r + 2 (левый
+      // детектор [p − w, p]; автор 2026-12-07: «почини левую сторону» — у «сторон» нет связей слоя ширины 1)
+      const span = (L) => { let m = 0; for (const width of spans) if (width <= L) m = width; return m; };
+      // у «детекторов» и «сторон» окно — набор букв: x, которая уже есть в окне ближе к слову, узел не меняет — опыт о ней
+      // молчит (иначе у «том» слева «т», «о», «м» с одним и тем же счётом); такие x не показываются
+      const setCoded = g.options.coder === 'detectors' || g.options.coder === 'sides';
+      const probes = probe.filter((q) => span(q.S.length) > 0 && !(setCoded && q.S.slice(1, span(q.S.length)).includes(q.s)));
+      const got = await nextMany(probes.map((q) => q.S.slice(0, span(q.S.length))), true), groups = new Map();
+      probes.forEach((q, i) => {
+        const m = span(q.S.length), {c, w} = got[i], n = m < q.S.length ? c[q.S[m]] : c.reduce((x, v) => x + (v >= MIN ? v : 0), 0);
         if (n < MIN) return;
         if (!groups.has(q.node)) groups.set(q.node, []);
         groups.get(q.node).push({node: q.node, s: q.s, n, w, S: q.S});
@@ -928,9 +1714,10 @@ function graphWorkerMain(self) {
         node.total = list.reduce((x, q) => x + q.n, 0);
         list.forEach((q, r) => { if (r < top + 4 && q.n >= share * node.total) cands.push(q); else { node.hidden++; node.hiddenSum += q.n; } });
       }
-      // порядок: связи вперёд «x → сосед» (окно 1) и «x сосед → следующий» (окно 3)
+      // порядок: связи вперёд из окон двух самых узких слоёв, что начинаются на x («x → сосед» и «x сосед → следующий» у
+      // окон 1 и 3; у «сторон» — окна слоёв 3 и 5: 4 и 6 букв)
       const ctxs = [], owner = [];
-      cands.forEach((q, i) => { for (const m of [1, 3]) if (m < q.S.length) { ctxs.push(q.S.slice(0, m)); owner.push([i, q.S[m]]); } });
+      cands.forEach((q, i) => { for (const m of spans.slice(0, 2)) if (m < q.S.length) { ctxs.push(q.S.slice(0, m)); owner.push([i, q.S[m]]); } });
       const vgot = await nextMany(ctxs, true), weakest = cands.map(() => Infinity);
       vgot.forEach(({c}, n) => { const [i, s] = owner[n]; weakest[i] = Math.min(weakest[i], c[s]); });
       const kept = new Map(), grow = [], order = cands.map((q, i) => i).sort((a, b) => cands[b].n - cands[a].n);
@@ -1009,11 +1796,15 @@ function graphWorkerMain(self) {
     const L = g.radii.length, space = g.number.get(' ');
     const nodes = probes.map((probe) => E.nodesAt(g, Array.from(probe.typed)));
     const best = probes.map(() => new Int16Array(L).fill(-1)), share = probes.map(() => new Float64Array(L)), rank = probes.map(() => new Int16Array(L).fill(-1));
+    // все слои — сразу (как в seeMany)
+    const asked = [];
     for (let j = 0; j < L; j++) {
       const idx = [];
       probes.forEach((probe, k) => { if (nodes[k].length > j) idx.push(k); });
-      if (!idx.length) continue;
-      const all = await counts(j, idx.map((k) => nodes[k][j]));
+      if (idx.length) asked.push({j, idx, all: counts(j, idx.map((k) => nodes[k][j]))});
+    }
+    for (const {j, idx, all: pending} of asked) {
+      const all = await pending;
       idx.forEach((k, n) => {
         const row = all.subarray(256 * n, 256 * n + 256), want = probes[k].next[0];
         let top = -1, topCount = 0, total = 0;
@@ -1058,13 +1849,17 @@ function graphWorkerMain(self) {
   function stats(last) {
     const layers = g.radii.map((r, j) => {
       const edges = tableState.get(`${j}:edges`) || {}, nodes = tableState.get(`${j}:nodes`) || {};
+      const hier = hierState.get(j);
       return {width: 2 * r + 1, nodes: nodes.used || 0, edges: edges.kept || 0, table: edges.used || 0, threshold: edges.threshold || 1,
         prunes: edges.prunes || 0, forgotten: edges.forgotten || 0, newEdges: last ? last.newEdges[j] : 0, newNodes: last ? last.newNodes[j] : 0,
-        hit: last && last.places[j] ? 100 * last.hits[j] / last.places[j] : null};
+        hit: last && last.places[j] ? 100 * last.hits[j] / last.places[j] : null,
+        // иерархия (уровень 3): сколько кусков прошло, средняя длина, разных кусков в таблице, узлов с известным продолжением
+        units: hier ? {closed: hier.closed, length: hier.closed ? hier.letters / hier.closed : 0, kinds: hier.units, forkNodes: hier.forkNodes} : null};
     });
     const edges = layers.reduce((sum, layer) => sum + layer.edges, 0);
     let tableBytes = 0;
     for (const t of tableState.values()) tableBytes += t.bytes || 0;
+    for (const h of hierState.values()) tableBytes += h.bytes || 0;
     return {symbols: g.symbols, trained: g.trained, held: g.held, chunks: g.chunks, alphabet: g.alphabet.length, other: g.other,
       busy: g.busy, speed: g.busy ? g.trained / (g.busy / 1000) : 0, bytes: edges * 10, tableBytes, probes: g.probes.length, quality: g.quality, fixed: g.fixedQuality || null, layers,
       workers: subs.length};
@@ -1075,9 +1870,12 @@ function graphWorkerMain(self) {
     try {
       if (message.type === 'init') {
         subSource = message.subSource;
-        g = E.create(message.options, []);
+        // Новый граф — с кодировщиком «стороны» по умолчанию (автор 2026-12-06); «детекторы» — coder: 'detectors', прежние
+        // окна — coder: 'windows'. Загруженный граф (load) — с тем кодировщиком, что в его файле (нет поля — прежние окна).
+        const options = message.options.coder ? message.options : Object.assign({}, message.options, {coder: 'sides'});
+        g = E.create(options, []);
         g.owned = null;
-        await spawn(message.options, message.workers || 4, false);
+        await spawn(options, message.workers || 4, false);
         self.postMessage({type: 'ready', id: message.id, stats: stats(null)});
       } else if (message.type === 'chunk') {
         const started = E.now();
@@ -1102,6 +1900,52 @@ function graphWorkerMain(self) {
         self.postMessage({type: 'testset', id: message.id, sets: g.fixed.map((set) => ({name: set.name, n: set.probes.length})), stats: stats(null)});
       } else if (message.type === 'word') {
         self.postMessage({type: 'word', id: message.id, result: await wordGraph(message)});
+      } else if (message.type === 'hier') {
+        // иерархия (уровень 3): по слоям — сколько кусков, средняя длина и самые сильные куски буквами
+        const replies = await Promise.all(subs.map((_, n) => ask(n, {type: 'hier', top: message.top || 15})));
+        const letter = (s) => (s === E.OTHER ? '¤' : g.alphabet[s]);
+        const layers = [];
+        for (const reply of replies) for (const layer of reply.layers) {
+          const h = (reply.stats || []).find((x) => x.j === layer.j) || {};
+          const text = (u) => u.letters.map(letter).join('') + (u.length > u.letters.length ? '…' : '');
+          // составное этажа: текст, уровень и части (по границам частей)
+          const composite = (u) => ({text: text(u), count: u.count, level: u.level,
+            parts: u.bounds.map((at, k) => u.letters.slice(at, k + 1 < u.bounds.length ? u.bounds[k + 1] : u.letters.length).map(letter).join(''))});
+          layers.push({width: 2 * g.radii[layer.j] + 1, closed: h.closed || 0, length: h.closed ? h.letters / h.closed : 0, kinds: h.units || 0, forkNodes: h.forkNodes || 0,
+            top: layer.top.map((u) => ({text: text(u), count: u.count})),
+            long: (layer.long || []).map((u) => ({text: text(u), count: u.count})),
+            floors: layer.floors ? layer.floors.map((fl) => {
+              const st = (h.floors || [])[fl.f] || {};
+              return {floor: fl.f + 1, closed: st.closed || 0, length: st.closed ? st.letters / st.closed : 0, parts: st.closed ? st.parts / st.closed : 0,
+                tokens: st.tokens || 0, kinds: st.kinds || 0, top: fl.top.map(composite), high: fl.high.map(composite)};
+            }) : null});
+        }
+        layers.sort((x, y) => x.width - y.width);
+        self.postMessage({type: 'hier', id: message.id, layers, symbols: g.symbols});
+      } else if (message.type === 'snapshot') {
+        // копия на диске: куски, ушедшие дочерним, доучены; каждый поток пишет свои таблицы в dir
+        if (message.sources) g.sources = message.sources;
+        if (message.chars) g.charsRead = message.chars;
+        await chain;
+        const replies = await Promise.all(subs.map((_, n) => ask(n, {type: 'snapshotWrite', dir: message.dir})));
+        const head = Object.assign(E.meta(g), {groups: groupsNow, probes: g.probes, quality: g.quality, fixedQuality: g.fixedQuality || null,
+          sinceQuality: g.sinceQuality, sinceFixed: g.sinceFixed || 0});
+        self.postMessage({type: 'snapshotted', id: message.id, head, subs: replies.map((reply) => reply.meta), stats: stats(null)});
+      } else if (message.type === 'restore') {
+        // подъём с копии: та же раздача таблиц по потокам (то же число потоков), каждый читает свои таблицы
+        subSource = message.subSource;
+        const head = message.head;
+        g = E.create(head.options, []);
+        g.owned = null;
+        g.alphabet = head.alphabet;
+        g.number = new Map(head.alphabet.map((s, n) => [s, n]));
+        Object.assign(g, {other: head.other, symbols: head.symbols, trained: head.trained, held: head.held, chunks: head.chunks, busy: head.busy,
+          sources: head.sources || {}, charsRead: head.charsRead || {}, probes: head.probes || [], quality: head.quality || null, fixedQuality: head.fixedQuality || null,
+          sinceQuality: head.sinceQuality || 0, sinceFixed: head.sinceFixed || 0});
+        const groups = await spawn(g.options, message.workers || 4, true);
+        if (JSON.stringify(groups) !== JSON.stringify(head.groups)) throw new Error('таблицы по потокам разданы не так, как в копии: другое число потоков?');
+        await Promise.all(groups.map((ids, n) => ask(n, {type: 'snapshotRead', dir: message.dir, meta: message.subs[n]}).then(remember)));
+        self.postMessage({type: 'restored', id: message.id, options: g.options, sources: g.sources, chars: g.charsRead, stats: stats(null)});
       } else if (message.type === 'see') {
         const [answer] = await seeMany([encode(message.text, false)], 2, 24, Boolean(message.recall));
         self.postMessage({type: 'seen', id: message.id, line: answer.line.map((s) => (s === E.OTHER ? '¤' : g.alphabet[s])).join(''), known: answer.known,

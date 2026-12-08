@@ -1,0 +1,612 @@
+<!doctype html>
+<html lang="ru">
+<title>Граф взвешенных детекторов</title>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#232c39;--faint:#cad1d8;--accent:#325c93;--mono:"IBM Plex Mono",Consolas,monospace;--font:Inter,"Segoe UI",system-ui,sans-serif}
+body{margin:0;background:white;color:var(--ink);font:13px var(--font)}
+main{width:100%;padding:0;display:flex;flex-direction:column;max-height:100vh;max-height:100dvh}
+#viewport{min-height:0}
+.layer-control{display:flex;align-items:center;flex-wrap:wrap;gap:5px 0;margin:6px 0 3px;font:12px var(--font)}
+.layer-control label{width:52px;padding-left:6px;color:#536173}
+#layers{width:24ch;max-width:calc(100% - 58px);border:1px solid #b9c3ce;border-radius:3px;padding:4px 6px;color:var(--ink);background:white;font:12px var(--mono)}
+#layers:focus{outline:1px solid var(--accent)}
+.layer-control .auto-layer{display:inline-flex;align-items:center;gap:4px;width:auto;padding:0;margin-left:8px}
+#auto-layers{margin:0;accent-color:var(--accent)}
+#layers[aria-invalid=true]{border-color:#a44237}
+#layer-error{margin-left:6px;color:#923d34}
+#viewport{direction:ltr;overflow:auto;max-height:100vh;max-height:100dvh;overscroll-behavior:contain}
+#aligned{padding-top:5px}
+#aligned{position:relative;min-width:100%;isolation:isolate}
+#aligned::before{content:"";position:absolute;z-index:-1;top:0;bottom:0;left:var(--axis-x);width:1px;background:#c4d3e4;pointer-events:none}
+section{direction:ltr}
+button{font:inherit;color:inherit;padding:0;border:0;background:none;cursor:pointer}
+button:focus-visible,g:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+.family-row{display:grid;grid-template-columns:var(--gutter) repeat(var(--letter-count),var(--track));grid-auto-rows:clamp(16px,2.4vh,18px)}
+.family-band{position:relative}
+.family-band+.family-band{margin-top:clamp(1px,.45vh,4px)}
+.family-band .family-label{position:absolute;top:50%;left:6px;padding:0;transform:translateY(-50%)}
+.family-label,.position-rail{font:10px/18px var(--mono);color:#647181;direction:ltr}
+.family-label{grid-column:1;grid-row:1;justify-self:start;padding-left:6px}
+.det{align-self:start;position:relative;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);height:16px;margin:0 1px;line-height:13px;border-bottom:1px solid var(--side,#bac3cc);font:11px/13px var(--mono);white-space:nowrap}
+/* Цвет подчёркивания — сторона детектора: левые зелёные, средние жёлтые, правые красные. */
+.family-row[data-side=L]{--side:#008a17}
+.family-row[data-side=C]{--side:#f2a600}
+.family-row[data-side=R]{--side:#ec4647}
+.det::before,.det::after{content:"";position:absolute;bottom:0;width:1px;height:4px;background:var(--side,#8e9aa6)}
+.det::before{left:0}.det::after{right:0}
+.det span{direction:ltr;overflow:hidden;text-overflow:ellipsis}
+.det .origin{font-weight:600;color:var(--accent)}
+.det:hover,.det[aria-pressed=true]{border-color:var(--accent);background:#edf2f8}
+.det-off{align-self:center;margin:0 1px;border-bottom:1px dashed var(--side,#cdd5de)}
+.family-row.skipped .family-label{color:#8793a1}
+#editor{position:relative;margin:4px 0 2px}
+#input{position:absolute;width:1px;height:1px;left:var(--gutter);padding:0;opacity:0;pointer-events:none}
+#positions{display:flex;align-items:center;min-height:32px;cursor:text;background:linear-gradient(#dce1e5,#dce1e5) var(--gutter) 0 / calc(100% - var(--gutter)) 1px no-repeat,linear-gradient(#dce1e5,#dce1e5) var(--gutter) 100% / calc(100% - var(--gutter)) 1px no-repeat}
+.position-rail{flex:0 0 var(--gutter);text-align:left;padding-left:6px}
+.position-cell{width:var(--track);flex:none;display:grid;place-items:center;height:32px}
+.pos{position:relative;min-width:27px;height:27px;border-radius:4px;direction:ltr;font:500 17px var(--mono)}
+.selected .pos{background:var(--ink);color:white}
+.pos.text-selected{outline:1px solid var(--accent)}
+#editor:focus-within .caret-before::before,#editor:focus-within .caret-after::after{content:"";position:absolute;width:1px;top:5px;bottom:5px;background:currentColor}
+.caret-before::before{left:2px}.caret-after::after{right:2px}
+.input-empty{height:32px;border-bottom:1px solid var(--faint);color:#536173}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#graph svg{direction:ltr;display:block;overflow:hidden}
+#graph .tier{font:10px var(--mono);fill:#647181}
+.node-label,.weight{font:11px var(--mono);fill:var(--ink)}
+.node-label.inverse{fill:white}
+.weight{paint-order:stroke;stroke:white;stroke-width:3px}
+g[role=button]{cursor:pointer}
+#graph [data-kind]{opacity:.3}
+#graph .lit{opacity:1}
+#graph circle{fill:#7d8690}
+#graph .lit circle{fill:#52677e}
+#graph .chosen circle{r:4.6px;fill:#3261a0}
+#graph .box{fill:white;stroke:#c5cdd4}
+#graph .chosen .box{fill:#243e61;stroke:#243e61}
+#graph .chosen .node-label{fill:white}
+.edge{stroke:#858b96;opacity:.11}
+.edge.trace{stroke-dasharray:3 4}
+.edge[data-light=current]{stroke:#60738b;opacity:.44}
+.edge.trace[data-light=current]{opacity:.22}
+.edge[data-light=focus]{stroke:#3767aa;opacity:.72}
+</style>
+<main>
+<div class="layer-control"><label for="layers">Слои</label><input id="layers" type="text" value="1 3 5 9 17 33" readonly autocomplete="off" spellcheck="false" aria-describedby="layer-error" title="Ширины слоёв через пробел или запятую. На слое 1 боковые окна захватывают соседнюю букву."><label class="auto-layer"><input id="auto-layers" type="checkbox" checked>Авто</label><span id="layer-error" role="status"></span></div>
+<div id="viewport"><div id="aligned">
+<section aria-label="Детекторы">
+  <div id="matrix" aria-label="Детекторы над буквами"></div>
+</section>
+<section aria-label="Поле ввода">
+  <div id="editor">
+    <textarea id="input" rows="1" dir="ltr" aria-label="Текст">красивая девушка идет по улице</textarea>
+    <div id="positions" aria-label="Поле ввода по клеткам"></div>
+    <output id="cos" class="sr-only" aria-live="polite"></output>
+  </div>
+</section>
+<section aria-label="Граф">
+  <output id="detail" class="sr-only" aria-live="polite"></output>
+  <div id="graph"></div>
+</section>
+</div></div>
+</main>
+<script>
+'use strict';
+const layerInput=document.getElementById('layers');
+const autoLayers=document.getElementById('auto-layers');
+let widths=[],groups=[],ranges=[];
+function parseWidths(value){
+  const tokens=value.trim().split(/[\s,;]+/).filter(Boolean);
+  if(!tokens.length||tokens.some(t=>!/^\d+$/.test(t)))return null;
+  const sizes=tokens.map(Number);
+  if(sizes.some(w=>!Number.isSafeInteger(w)||w<1||w%2===0))return null;
+  return [...new Set(sizes)].sort((a,b)=>a-b);
+}
+function automaticWidths(length){
+  const sizes=[1];
+  for(let span=2;sizes.at(-1)<length;span*=2)sizes.push(span+1);
+  return sizes;
+}
+function configure(sizes){
+  widths=sizes;
+  groups=[];
+  ranges=[];
+  for(const side of ['L','C','R'])for(const w of sizes){
+    const reach=Math.max(1,w-1),radius=(w-1)/2;
+    groups.push(side+w);
+    if(side==='L')ranges.push([-reach,0]);
+    else if(side==='R')ranges.push([0,reach]);
+    else ranges.push([-radius,radius]);
+  }
+}
+configure(parseWidths(layerInput.value));
+const feature=(i,c)=>groups[i]+':'+c.codePointAt(0);
+const glyph=c=>({' ':'␣','\n':'↵','\r':'␍','\t':'⇥'})[c]??c;
+
+function build(input){
+  const text=Array.from(input),letters=new Map(),detectors=new Map(),codes=new Map();
+  function letter(c){
+    if(!letters.has(c))letters.set(c,{label:glyph(c),c,kind:'letter',links:[]});
+    return letters.get(c);
+  }
+  const windowsByPosition=text.map(()=>[]);
+  const lowerByPosition=Array(text.length),detectorSets=new Map();
+  let nextSetId=0;
+  let firstSymbols,firstGroups;
+  for(const [j,[l,r]] of ranges.entries()){
+    const first=j%widths.length===0,name=groups[j];
+    if(first){firstSymbols=new Map();firstGroups=new Map();}
+    const counts=new Map(),familyNodes=new Map(),familySets=new Map();
+    let left=0,right=0;
+    for(let i=0;i<text.length;i++){
+      const start=Math.max(0,i+l),end=Math.min(text.length,i+r+1);
+      // The window moves only to the right. Maintain its set as characters enter and leave.
+      while(right<end){
+        const char=text[right++];
+        counts.set(char,(counts.get(char)||0)+1);
+      }
+      while(left<start){
+        const char=text[left++],count=counts.get(char)-1;
+        if(count)counts.set(char,count);else counts.delete(char);
+      }
+      const lower=first?null:lowerByPosition[i];
+      const inherited=lower?detectorSets.get(lower):null;
+      // Без дедупликации букв: окно — это все его буквы с повторами.
+      // Слой повторяет нижний, только если это то же самое окно (так бывает у края текста).
+      if(inherited&&end-start===inherited.total){
+        windowsByPosition[i].push({start,end,node:null,duplicateOf:lower.label});
+        continue;
+      }
+      const entries=[...counts].sort((a,b)=>a[0]<b[0]?-1:1),tag=JSON.stringify(entries);
+      let set=familySets.get(tag);
+      if(!set){
+        set={id:nextSetId++,counts:new Map(entries),total:end-start};
+        familySets.set(tag,set);
+      }
+      // Equal sets can inherit different narrower windows. Share only identical links.
+      const structure=(lower?.id??-1)+':'+set.id;
+      let node=familyNodes.get(structure);
+      if(!node){
+        // Добавка к нижнему окну — все новые вхождения, в том числе букв, которые в нижнем окне уже есть.
+        const added=new Map();
+        for(const [char,count] of entries){
+          const more=count-(inherited?.counts.get(char)||0);
+          if(more>0)added.set(char,more);
+        }
+        const additions=[...added.keys()];
+        const links=lower?[lower]:[];
+        const reuse=new Map();
+        node={kind:'detector',id:detectors.size,family:j,label:name,lower,size:set.total,counts:set.counts,added,links,reuse};
+        const groupKey=additions.length>1?JSON.stringify(additions):null;
+        const source=firstGroups.get(groupKey);
+        if(source){
+          // Reuse the source's additions, excluding anything it inherited.
+          reuse.set(source,null);
+        }else{
+          for(const char of additions){
+            const previous=firstSymbols.get(char);
+            if(previous){
+              if(!reuse.has(previous.node))reuse.set(previous.node,[]);
+              reuse.get(previous.node).push(previous.index);
+            }else{
+              firstSymbols.set(char,{node,index:links.length});
+              links.push(letter(char));
+            }
+          }
+          if(groupKey)firstGroups.set(groupKey,node);
+        }
+        for(const previous of reuse.keys())if(previous!==lower)links.push(previous);
+        familyNodes.set(structure,node);
+        detectors.set(node.id,node);
+        detectorSets.set(node,set);
+      }
+      lowerByPosition[i]=node;
+      windowsByPosition[i].push({start,end,node});
+    }
+  }
+  const positions=text.map((c,i)=>{
+    const windows=windowsByPosition[i];
+    const liveDetectors=windows.flatMap(w=>w.node?[w.node]:[]);
+    const signature=windows.map(w=>w.node?detectorSets.get(w.node).id:'').join(',');
+    if(!codes.has(signature)){
+      codes.set(signature,{kind:'code',label:'K'+(codes.size+1),links:liveDetectors});
+    }
+    return {kind:'position',label:(i+1)+' · '+glyph(c),c,i,windows,links:[codes.get(signature),...liveDetectors]};
+  });
+  return {positions,codes:[...codes.values()],detectors:[...detectors.values()],letters:[...letters.values()]};
+}
+// Буквы детектора с числом повторов: «в×2, у».
+function letterList(node,separator=', '){
+  return [...node.counts].map(([char,count])=>glyph(char)+(count>1?'×'+count:'')).join(separator);
+}
+function decode(code){
+  const result=new Map();
+  // Вес бита — сколько раз буква встретилась в окне детектора.
+  for(const node of code.links)for(const [char,count] of node.counts){
+    result.set(feature(node.family,char),count);
+  }
+  return result;
+}
+function cosine(a,b){
+  const x=decode(a),y=decode(b),square=m=>[...m.values()].reduce((s,n)=>s+n*n,0);
+  const dot=[...x].reduce((s,[id,n])=>s+n*(y.get(id)||0),0);
+  return dot/Math.sqrt(square(x)*square(y));
+}
+function descendants(node){
+  const nodes=new Set(),pending=node?[node]:[];
+  while(pending.length){
+    const item=pending.pop();
+    if(nodes.has(item))continue;
+    nodes.add(item);pending.push(...item.links);
+  }
+  return nodes;
+}
+
+const el=id=>document.getElementById(id);
+const input=el('input'),matrix=el('matrix'),positions=el('positions'),graph=el('graph');
+const viewport=el('viewport'),aligned=el('aligned');
+const track=40;
+let gutter=52;
+let width=0;
+
+function layout() {
+  gutter=Math.max(52,34+18*String(widths.at(-1)).length);
+  const count=Math.max(1,model.positions.length);
+  width=Math.max(viewport.clientWidth,gutter+track*count);
+  aligned.style.width=width+'px';
+  aligned.style.setProperty('--track',track+'px');
+  aligned.style.setProperty('--gutter',gutter+'px');
+  aligned.style.setProperty('--letter-count',String(count));
+}
+const formatter=new Intl.NumberFormat('ru',{maximumFractionDigits:9});
+let model,selected=0,active=null,pendingFrame=0;
+let graphView=null,lastWindowPosition=null;
+function control(text,style){
+  const b=document.createElement('button');
+  b.type='button';b.className=style;b.textContent=text;return b;
+}
+const cellX=i=>gutter+(i+.5)*track;
+let offsets=[];
+function select(p,compare){
+  if(compare){
+    const score=cosine(model.positions[selected].links[0],p.links[0]);
+    el('cos').textContent='Косинус позиций '+(selected+1)+' и '+(p.i+1)+' · '+formatter.format(score);
+    return;
+  }
+  selected=p.i;active=null;el('cos').textContent='';update();
+}
+function rebuild(followCaret=false){
+  if(autoLayers.checked){
+    const sizes=automaticWidths(Array.from(input.value).length);
+    const label=sizes.join(' ');
+    if(layerInput.value!==label){layerInput.value=label;configure(sizes);}
+  }
+  model=build(input.value);
+  offsets=[0];
+  for(const p of model.positions)offsets.push(offsets.at(-1)+p.c.length);
+  if(followCaret)selected=Array.from(input.value.slice(0,input.selectionStart)).length-1;
+  selected=Math.max(0,Math.min(selected,model.positions.length-1));active=null;
+  el('cos').textContent='';matrix.replaceChildren();positions.replaceChildren();layout();
+
+  const label=document.createElement('div');label.className='position-rail';
+  label.textContent='Текст';label.setAttribute('aria-hidden','true');positions.append(label);
+  for(const p of model.positions){
+    const b=control(glyph(p.c),'pos');
+    b.setAttribute('aria-label','Позиция '+p.label);
+    b.title='Щелчок ставит курсор. Shift + щелчок сравнивает позиции.';
+    b.onclick=e=>{
+      select(p,e.shiftKey);
+      if(e.shiftKey)return;
+      input.focus({preventScroll:true});
+      const box=b.getBoundingClientRect();
+      const boundary=e.detail&&e.clientX<box.left+box.width/2?p.i:p.i+1;
+      input.setSelectionRange(offsets[boundary],offsets[boundary]);
+      showCaret();
+    };
+    const cell=document.createElement('div');cell.className='position-cell';cell.append(b);positions.append(cell);
+  }
+  if(!model.positions.length){
+    const empty=control('Введите текст…','input-empty');
+    empty.onclick=()=>input.focus({preventScroll:true});positions.append(empty);
+  }
+  update();
+  if(followCaret)reveal(selected);
+}
+
+function reveal(index){
+  const cell=positions.querySelectorAll('.position-cell')[index];
+  if(!cell)return;
+  const visible=viewport.getBoundingClientRect(),box=cell.getBoundingClientRect();
+  if(box.left<visible.left)viewport.scrollLeft+=box.left-visible.left;
+  else if(box.right>visible.left+viewport.clientWidth)viewport.scrollLeft+=box.right-visible.left-viewport.clientWidth;
+}
+
+function showCaret(){
+  const start=input.selectionStart,end=input.selectionEnd;
+  positions.querySelectorAll('.pos').forEach((b,i)=>{
+    b.classList.toggle('caret-before',start===end&&i===0&&start===0);
+    b.classList.toggle('caret-after',start===end&&offsets[i+1]===start);
+    b.classList.toggle('text-selected',start<offsets[i+1]&&end>offsets[i]);
+  });
+}
+function update(){
+  const p=model.positions[selected];
+  aligned.style.setProperty('--axis-x',cellX(selected)+'px');
+  if(lastWindowPosition!==p){
+    lastWindowPosition=p;
+    matrix.replaceChildren();
+    if(p)for(let level=widths.length-1;level>=0;level--){
+      const band=document.createElement('div');
+      band.className='family-band';band.dataset.width=widths[level];
+      matrix.append(band);
+      for(let side=0;side<3;side++){
+        const j=side*widths.length+level,{node,start,end,duplicateOf}=p.windows[j];
+        const name=groups[j],row=document.createElement('div');
+        row.className='family-row';
+        row.dataset.family=name;
+        row.dataset.side='LCR'[side];
+        const label=document.createElement('div');
+        label.className='family-label';
+        label.textContent=name;
+        row.append(label);
+        label.style.marginLeft=side*(String(widths[level]).length+1.5)+'ch';
+        band.append(row);
+
+        const gridColumn=(start+2)+' / '+(end+2);
+        if(!node){
+          const line=document.createElement('span');
+          line.className='det-off';
+          line.style.gridColumn=gridColumn;
+          line.style.gridRow='1';
+          const reason=name+' повторяет '+duplicateOf+' · то же окно, новых букв нет';
+          row.classList.add('skipped');
+          row.title=reason;
+          row.setAttribute('aria-label',reason);
+          row.append(line);
+          continue;
+        }
+
+        const b=control('','det');
+        b.dataset.family=name;
+        b.dataset.layer=j;
+        b.dataset.span=end-start;
+        b.style.gridColumn=gridColumn;
+        b.style.gridRow='1';
+        b.style.gridTemplateColumns='repeat('+(end-start)+',minmax(0,1fr))';
+        b.title=name+' · '+letterList(node)+' · ширина '+(ranges[j][1]-ranges[j][0]+1);
+        b.setAttribute('aria-label','Позиция '+(p.i+1)+' · '+b.title);
+        // Без дедупликации: в ряду детектора стоит каждая буква его окна, повторы тоже.
+        for(let k=start;k<end;k++){
+          const token=document.createElement('span');
+          token.style.gridColumn=String(k-start+1);
+          token.style.gridRow='1';
+          token.textContent=glyph(model.positions[k].c);
+          if(k===p.i)token.className='origin';
+          b.append(token);
+        }
+        b.onclick=()=>{active=active===node?null:node;el('cos').textContent='';update();};
+        row.append(b);
+      }
+    }
+  }
+  if(p)for(const b of matrix.querySelectorAll('.det')){
+    b.setAttribute('aria-pressed',String(p.windows[b.dataset.layer].node===active));
+  }
+
+  positions.querySelectorAll('.position-cell').forEach((cell,i)=>{
+    cell.classList.toggle('selected',i===selected);
+    cell.lastElementChild.setAttribute('aria-pressed',i===selected);
+  });
+  let detail=p?'Позиция '+p.label:'Введите текст, чтобы построить граф.';
+  if(active?.kind==='detector'){
+    detail+=' · '+active.label+' · буквы '+letterList(active);
+    if(active.reuse.size)detail+=' · повторно из '+[...active.reuse.keys()].map(n=>n.label).join(', ');
+  }
+  el('detail').textContent=detail;
+  showCaret();
+  draw(p);
+}
+const svgNS='http://www.w3.org/2000/svg';
+function svg(tag,attrs,parent){
+  const node=document.createElementNS(svgNS,tag);
+  for(const [name,value] of Object.entries(attrs))node.setAttribute(name,value);
+  if(parent)parent.append(node);
+  return node;
+}
+function anchorNodes(p,v){
+  const code=p.links[0];
+  return [p,code,v.letterByChar.get(p.c),...p.links.slice(1)];
+}
+function edgePath(a,b,trace){
+  if(a.y===b.y){
+    const start=a.y-a.port,end=b.y-b.port,crest=Math.min(start,end)-12;
+    return 'M'+a.x+' '+start+' C'+a.x+' '+crest+' '+b.x+' '+crest+' '+b.x+' '+end;
+  }
+  const sign=Math.sign(b.y-a.y),start=a.y+sign*a.port,end=b.y-sign*b.port;
+  const mid=(start+end)/2;
+  if(a.x===b.x&&Math.abs(end-start)>30){
+    const side=a.x+(trace?-13:10),first=(start+mid)/2,last=(mid+end)/2;
+    return 'M'+a.x+' '+start+' C'+a.x+' '+first+' '+side+' '+first+' '+side+' '+mid+
+      ' C'+side+' '+last+' '+b.x+' '+last+' '+b.x+' '+end;
+  }
+  return 'M'+a.x+' '+start+' C'+a.x+' '+mid+' '+b.x+' '+mid+' '+b.x+' '+end;
+}
+function detectorOffset(node){
+  return node.kind==='detector'?(Math.floor(node.family/widths.length)-1)*12:0;
+}
+function makeView(){
+  const root=svg('svg',{width,role:'group','aria-label':'Взвешенный DAG'});
+  const v={model,root,items:new Map(),letterByChar:new Map(model.letters.map(n=>[n.c,n])),p:null,active:null,current:new Set(),focus:new Set()};
+  const levels=widths.map(()=>[]);
+  for(const node of model.detectors)levels[node.family%widths.length].push(node);
+  const detectorRows=widths.map((w,i)=>['L'+w+' C'+w+' R'+w,levels[i]]).reverse();
+  const rows=[['Буквы',model.positions],['Коды',model.codes]];
+  rows.push(...detectorRows,['Символы',model.letters]);
+  const available=window.innerHeight-graph.getBoundingClientRect().top-viewport.scrollTop;
+  const rowHeight=Math.max(20,Math.min(23,Math.floor((available-6)/rows.length)));
+  root.setAttribute('height',rows.length*rowHeight+6);
+  const anchors=new Map();
+  for(const p of model.positions)for(const n of anchorNodes(p,v))if(!anchors.has(n))anchors.set(n,p.i);
+  const marker=svg('marker',{id:'arrow',markerWidth:4,markerHeight:4,viewBox:'0 0 6 6',refX:6,refY:3,orient:'auto'},svg('defs',{},root));
+  svg('path',{d:'M0 0L6 3L0 6Z',fill:'#76877c'},marker);
+  const edges=svg('g',{},root);
+  v.captions=svg('g',{},root);
+  const vertices=svg('g',{},root);
+  rows.forEach(([label,nodes],i)=>{
+    const y=15+i*rowHeight;
+    svg('text',{x:6,y:y+3,class:'tier'},root).textContent=label;
+    for(const n of nodes){
+      const x=cellX(anchors.get(n))+detectorOffset(n);
+      const name=n.kind==='detector'?n.label+' · '+letterList(n,' ')+(n.lower?' · наследует '+n.lower.label:'')+(n.reuse.size?' · повторно из '+[...n.reuse.keys()].map(source=>source.label).join(', '):''):n.label;
+      const g=svg('g',{role:'button',tabindex:0,'aria-label':name,'data-kind':n.kind,transform:'translate('+x+' '+y+')'},vertices);
+      svg('title',{},g).textContent=name;
+      const hitWidth=n.kind==='detector'?12:30;
+      svg('rect',{x:-hitWidth/2,y:-10,width:hitWidth,height:20,fill:'transparent'},g);
+      if(n.kind==='detector')svg('circle',{r:3,stroke:'white','stroke-width':1},g);
+      else{
+        const text=n.kind==='position'?glyph(n.c):name,size=Math.max(18,text.length*7+8);
+        svg('rect',{x:-size/2,y:-8,width:size,height:16,rx:n.kind==='letter'?8:3,class:'box'},g);
+        svg('text',{x:0,y:3.5,'text-anchor':'middle',class:'node-label'},g).textContent=text;
+      }
+      g.graphNode=n;
+      v.items.set(n,{x,y,port:n.kind==='detector'?3:8,home:x,g,out:[],incoming:[]});
+    }
+  });
+  function activate(e){
+    const n=e.target.closest('[data-kind]')?.graphNode;
+    if(!n)return;
+    if(n.kind==='position')select(n,e.shiftKey);else{active=active===n?null:n;update();}
+  }
+  vertices.addEventListener('click',activate);
+  vertices.addEventListener('keydown',e=>{if(e.key==='Enter'||e.key===' '){e.preventDefault();activate(e);}});
+  for(const [n,a] of v.items){
+    for(const target of n.links){
+      const b=v.items.get(target),trace=n.kind==='position'&&target.kind==='detector';
+      const weighted=n.kind==='detector'&&target.kind==='letter';
+      const path=svg('path',{class:trace?'edge trace':'edge',fill:'none','stroke-width':weighted?1.25:0.9,'marker-end':'url(#arrow)'},edges);
+      const edge={path,a,b,trace};
+      a.out.push(edge);b.incoming.push(edge);
+      updatePath(edge);
+    }
+  }
+  graph.replaceChildren(root);
+  return v;
+}
+function updatePath(edge){
+  edge.path.setAttribute('d',edgePath(edge.a,edge.b,edge.trace));
+}
+function draw(p){
+  if(!p){graph.replaceChildren();graphView=null;return;}
+  const v=graphView?.model===model?graphView:(graphView=makeView());
+  const current=v.p===p?v.current:descendants(p),focus=v.active===active?v.focus:descendants(active);
+  if(p!==v.p){
+    const next=new Set(anchorNodes(p,v)),changed=new Set();
+    for(const n of new Set([...next,...(v.p?anchorNodes(v.p,v):[])])){
+      const a=v.items.get(n),x=next.has(n)?cellX(p.i)+detectorOffset(n):a.home;
+      if(x===a.x)continue;
+      a.x=x;a.g.setAttribute('transform','translate('+x+' '+a.y+')');
+      for(const batch of a.out)changed.add(batch);
+      for(const batch of a.incoming)changed.add(batch);
+    }
+    for(const batch of changed)updatePath(batch);
+  }
+  for(const n of new Set([...v.current,...v.focus,...current,...focus])){
+    const a=v.items.get(n),state=focus.has(n)?'focus':current.has(n)?'current':'';
+    if(state!==a.state){
+      a.g.classList.toggle('lit',Boolean(state));
+      for(const batch of a.out)batch.path.setAttribute('data-light',state);
+      a.state=state;
+    }
+    a.g.classList.toggle('chosen',n===p||n===active);
+  }
+  if(v.active!==active||v.p!==p){
+    v.captions.replaceChildren();
+    if(active?.kind==='detector'){
+      const a=v.items.get(active);
+      for(const target of active.links){
+        if(target.kind!=='letter')continue;
+        const b=v.items.get(target);
+        svg('text',{x:(a.x+b.x)/2,y:(a.y+b.y)/2-2,class:'weight','text-anchor':'middle'},v.captions).textContent=active.added.get(target.c);   // сколько вхождений буквы добавил этот детектор
+      }
+    }
+  }
+  v.p=p;v.active=active;v.current=current;v.focus=focus;
+}
+positions.addEventListener('click',event=>{
+  if(event.target!==positions&&!event.target.classList.contains('position-cell'))return;
+  const cell=event.target.closest('.position-cell');
+  const index=cell?[...positions.querySelectorAll('.position-cell')].indexOf(cell):model.positions.length;
+  const boundary=cell&&event.clientX>cell.getBoundingClientRect().left+track/2?index+1:index;
+  if(model.positions.length)select(model.positions[Math.min(index,model.positions.length-1)],false);
+  input.focus({preventScroll:true});
+  input.setSelectionRange(offsets[boundary],offsets[boundary]);
+  showCaret();
+});
+input.addEventListener('input',()=>{
+  if(!pendingFrame)pendingFrame=requestAnimationFrame(()=>{
+    pendingFrame=0;rebuild(true);
+  });
+});
+input.addEventListener('click',showCaret);
+input.addEventListener('select',showCaret);
+input.addEventListener('focus',showCaret);
+input.addEventListener('keydown',event=>{
+  if(!['ArrowLeft','ArrowRight'].includes(event.key)||event.ctrlKey||event.metaKey||event.altKey||event.isComposing)return;
+  if(offsets.at(-1)!==input.value.length)return;
+  event.preventDefault();
+  const start=input.selectionStart,end=input.selectionEnd,backward=input.selectionDirection==='backward';
+  const endOfSelection=backward?start:end;
+  const moveLeft=event.key==='ArrowLeft';
+  const direction=moveLeft?-1:1;
+  const edge=offsets.indexOf(endOfSelection);
+  const next=offsets[Math.max(0,Math.min(offsets.length-1,edge+direction))];
+  const target=(!event.shiftKey&&start!==end)?(moveLeft?start:end):next;
+  if(event.shiftKey){
+    const anchor=backward?end:start;
+    input.setSelectionRange(Math.min(anchor,target),Math.max(anchor,target),target<anchor?'backward':'forward');
+  }else input.setSelectionRange(target,target);
+  if(model.positions.length){
+    selected=Math.max(0,Math.min(model.positions.length-1,offsets.indexOf(target)-1));
+    active=null;update();reveal(selected);
+  }
+});
+let manualLayers='1 3 5 9 17';
+autoLayers.addEventListener('change',()=>{
+  layerInput.readOnly=autoLayers.checked;
+  if(autoLayers.checked){
+    layerInput.setAttribute('aria-invalid','false');
+    el('layer-error').textContent='';
+  }else{
+    layerInput.value=manualLayers;
+    configure(parseWidths(manualLayers));
+  }
+  rebuild();
+});
+layerInput.addEventListener('input',()=>{
+  if(autoLayers.checked)return;
+  const sizes=parseWidths(layerInput.value);
+  layerInput.setAttribute('aria-invalid',String(!sizes));
+  el('layer-error').textContent=sizes?'':'Введите положительные нечётные ширины через пробел.';
+  if(!sizes)return;
+  manualLayers=layerInput.value;
+  if(sizes.length===widths.length&&sizes.every((w,i)=>w===widths[i]))return;
+  if(pendingFrame){cancelAnimationFrame(pendingFrame);pendingFrame=0;}
+  configure(sizes);
+  rebuild();
+});
+rebuild();
+let lastWidth=viewport.clientWidth,lastHeight=window.innerHeight;
+function resize(){
+  if(lastWidth===viewport.clientWidth&&lastHeight===window.innerHeight)return;
+  lastWidth=viewport.clientWidth;lastHeight=window.innerHeight;
+  layout();
+  graphView=null;
+  draw(model.positions[selected]);
+  if(document.activeElement===input)reveal(selected);
+}
+new ResizeObserver(resize).observe(viewport);
+window.addEventListener('resize',resize);
+</script>
+</html>

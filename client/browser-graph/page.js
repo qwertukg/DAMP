@@ -192,9 +192,14 @@
   const legend = (target, series) => target.replaceChildren(...series.map((s) => { const item = element('span'), key = element('i'); key.style.background = s.color; item.append(key, document.createTextNode(s.name)); return item; }));
 
   let charts = null;
+  // Уровни абстракции кусков на графике (уровень 3 — из букв; выше — из склеенных; на одном этаже — до 3 + шагов слоёв)
+  const HIER_LEVELS = [3, 4, 5, 6, 7, 8, 9, 10, 11, 12];  // этап 2 (этажи над кусками) — уровни выше 9
+  let hierLast = null;  // прошлый замер уровней — для событий «появился / исчез уровень»
+  let unitsBefore = null;  // куски слоёв в прошлой сводке — для длины за последний отрезок
+  const hierEvents = [];  // события уровней (новые — сверху)
   function makeCharts(widths) {
     // Холсты — новые (у прежних графиков остались свои обработчики): так графики можно пересоздать при загрузке графа.
-    for (const id of ['chartEdges', 'chartHits', 'chartMemory', 'chartQuality', 'chartLayerRight', 'chartHeadroom']) { const old = $(id), fresh = old.cloneNode(false); old.replaceWith(fresh); }
+    for (const id of ['chartEdges', 'chartHits', 'chartUnitLength', 'chartLevels', 'chartMemory', 'chartQuality', 'chartLayerRight', 'chartHeadroom']) { const old = $(id), fresh = old.cloneNode(false); old.replaceWith(fresh); }
     lastQualityAt = -1;
     const layers = widths.map((width, n) => ({name: `слой ${width}`, color: layerColour(n, widths.length)}));
     legend($('legendEdges'), layers);
@@ -207,7 +212,13 @@
       {name: 'несогласие: прав широкий', color: QUALITY_COLOURS[2]}, {name: 'несогласие: прав узкий', color: '#007b2a'}];
     legend($('legendHeadroom'), headroom);
     const percent = {yMax: 100, format: (v) => `${Math.round(v)} %`};
+    legend($('legendUnitLength'), layers);
+    const levelSeries = HIER_LEVELS.map((level, n) => ({name: `уровень ${level}`, color: layerColour(n, HIER_LEVELS.length)}));
+    legend($('legendLevels'), levelSeries);
+    hierLast = null;  // события уровней — заново для нового графика
     charts = {
+      unitLength: new LineChart($('chartUnitLength'), layers, {format: (v) => (v < 10 ? v.toFixed(1) : `${Math.round(v)}`)}),
+      levels: new LineChart($('chartLevels'), levelSeries),
       edges: new LineChart($('chartEdges'), layers),
       hits: new LineChart($('chartHits'), layers, percent),
       memory: new LineChart($('chartMemory'), [{name: 'память', color: '#0092df'}], {format: (v) => `${v < 10 ? v.toFixed(1) : Math.round(v)} МБ`}),
@@ -287,6 +298,14 @@
     if (!charts) return;
     const x = stats.symbols;
     charts.edges.push(x, stats.layers.map((layer) => layer.edges));
+    if (stats.layers.some((layer) => layer.units)) {
+      // длина кусков за последний отрезок (не с начала обучения) — видно, как куски режутся и склеиваются
+      const now = stats.layers.map((layer) => (layer.units ? {closed: layer.units.closed, letters: layer.units.length * layer.units.closed} : null));
+      if (unitsBefore && now.every((u, j) => !u || (unitsBefore[j] && u.closed - unitsBefore[j].closed >= 1000))) {
+        charts.unitLength.push(x, now.map((u, j) => (u ? (u.letters - unitsBefore[j].letters) / (u.closed - unitsBefore[j].closed) : null)));
+        unitsBefore = now;
+      } else if (!unitsBefore || now.some((u, j) => u && unitsBefore[j] && u.closed < unitsBefore[j].closed)) unitsBefore = now;
+    }
     if (stats.layers.some((layer) => layer.hit !== null)) charts.hits.push(x, stats.layers.map((layer) => layer.hit));
     charts.memory.push(x, [stats.bytes / 1048576]);
     const stamp = `${held ? held.at : -1}:${fixed ? fixed.at : -1}`;
@@ -510,10 +529,11 @@
     $('packed').value = options.packed ? '1' : '0';
     $('nodeTables').value = options.nodeTables === false ? '0' : '1';
     for (const id of ['widths', 'hold', 'tables', 'sieve', 'packed', 'nodeTables', 'where']) $(id).disabled = true;
-    makeCharts([...new Set(options.widths.map((w) => 2 * Math.floor(w / 2) + 1))].sort((a, b) => a - b));
+    makeCharts(chartWidths(options));
     if (options.nodeTables === false) $('legendHits').previousElementSibling.textContent = 'таблицы узлов отключены — их память отдана связям; график пуст';
     $('saveGraph').disabled = false;
     listen();
+    setTimeout(() => loadHierarchy(), 1500);  // уровни иерархии — сразу, дальше раз в минуту
   }
   serviceFound.then((info) => {
     if (!info) return;
@@ -522,13 +542,14 @@
     $('where').options[0].textContent = `на сервере (памяти ${info.memoryGB} ГБ)`;
     service.on = $('where').value === 'server';
     // Самые мощные настройки по умолчанию (автор 2026-12-06): на сервере — сверхбольшие таблицы (в браузере — очень большие)
-    if (service.on && !started) $('tables').value = '5';
+    // у «сторон» (три таблицы связей на слой и этажи иерархии) — огромные: сверхбольшие не помещаются в 24 ГБ
+    if (service.on && !started) $('tables').value = '4';
     tableSizes();
     if (info.started && service.on) { attach(info.options); setStatus('подключено к графу на сервере — он учится и без этой вкладки', 'run'); }
   });
   $('where').addEventListener('change', () => {
     service.on = $('where').value === 'server' && Boolean(service.info);
-    $('tables').value = service.on ? '5' : '3';
+    $('tables').value = service.on ? '4' : '3';
     tableSizes();
   });
 
@@ -690,9 +711,12 @@
     if (started) return;
     started = true;
     const widths = ($('widths').value.match(/\d+/g) || ['1']).map(Number);
-    for (const id of ['widths', 'hold', 'tables', 'sieve', 'packed', 'nodeTables']) $(id).disabled = true;
-    makeCharts([...new Set(widths.map((w) => 2 * Math.floor(w / 2) + 1))].sort((a, b) => a - b));
-    const options = {widths, holdShare: Math.max(0, Math.min(50, Number($('hold').value) || 0)), tables: Number($('tables').value), sieve: Number($('sieve').value) || 0, gate: 5, measureEvery: 3};
+    for (const id of ['widths', 'hold', 'tables', 'sieve', 'packed', 'nodeTables', 'corpus']) $(id).disabled = true;
+    // новый граф — кодировщик «стороны» (автор 2026-12-06: L, M, R у буквы на каждом слое, цепочка через буквы, этажи иерархии)
+    const options = {widths, holdShare: Math.max(0, Math.min(50, Number($('hold').value) || 0)), tables: Number($('tables').value), sieve: Number($('sieve').value) || 0, gate: 5, measureEvery: 3,
+      coder: 'sides'};
+    makeCharts(chartWidths(options));
+    if (corpusIs2ch()) options.testset = 'testset-2ch.json';  // корпус 2ch — свой проверочный набор
     if ($('packed').value === '1') options.packed = true;  // только включённые: без них заголовок графа — как раньше
     if ($('nodeTables').value === '0') { options.nodeTables = false; $('legendHits').previousElementSibling.textContent = 'таблицы узлов отключены — их память отдана связям; график пуст'; }
     if (service.on) {  // граф создаёт сервис; сводки — по его потоку
@@ -924,6 +948,12 @@
   $('presets').append(...buttons);
   const mix = element('button', 'preset mix', 'Под завязку');
   const mixed = PRESETS.filter((p) => p.mix);
+  // Корпус 2ch (автор 2026-12-06: «все настройки должны быть включены по умолчанию, чтобы я только нажал „под завязку“ и
+  // обучение на дваче началось»): 64 доски vladlinv/2ch — текст постов (вложенный столбец), без ссылок-ответов «>>число».
+  const BOARDS_2CH = ('b,po,fag,sex,news,dev,mov,wm,wrk,au,pr,s,tv,cg,rf,ftb,psy,sp,ai,mobi,zog,re,fa,soc,me,fiz,mus,sn,diy,biz,spc,mg,hi,hc,w,un,mu,kpop,nvr,' +
+    'gg,fet,ga,sci,vape,ukr,t,cc,fg,e,se,h,alco,ya,ph,ussr,old,tr,nf,fem,ho,smo,cute,r34,hg').split(',');
+  const TWOCH = BOARDS_2CH.map((board) => ({label: `2ch /${board}/`, dataset: 'vladlinv/2ch', config: board, split: 'train', column: 'posts.list.element.comment.text', dropReplies: true}));
+  const corpusIs2ch = () => $('corpus').value === '2ch';
   mix.title = `Круг за кругом одни и те же ${mixed.length} русских датасетов (${mixed.map((p) => p.label).join(', ')}), каждый круг — дальше с прочитанного, `
     + 'без повторов: по 5 / 10 / 25 / 50 / 100 млн символов с датасета за круг (малые / средние / большие / очень большие / огромные таблицы). Останавливается, когда память графа за круг '
     + 'выросла меньше чем на 2 % — таблицы заполнены, дальше граф только забывал бы редкое. Кончившийся или закрытый датасет выпадает. Повторное нажатие — стоп';
@@ -977,11 +1007,13 @@
       try {
         if (service.filling) { await serviceCall('fill', {stop: true}); return; }
         if (!started) await start();
-        await serviceCall('fill', {datasets: mixed.map((preset) => Object.assign({label: preset.label}, datasetOf(preset.link))), step: FILL_STEP[Number($('tables').value)] || FILL_STEP[1]});
+        const datasets = corpusIs2ch() ? TWOCH : mixed.map((preset) => Object.assign({label: preset.label}, datasetOf(preset.link)));
+        await serviceCall('fill', {datasets, step: FILL_STEP[Number($('tables').value)] || FILL_STEP[1]});
       } catch (error) { setStatus(`ошибка: ${error.message}`, 'ask'); }
       return;
     }
     if (filling) { stopFill('остановлено'); return; }
+    if (corpusIs2ch()) { setStatus('корпус 2ch льётся только через сервис графа (tools/text/graph_service.js) — выберите «на сервере» или русскую смесь', 'ask'); return; }
     filling = {round: 0, before: 0, skip: new Set(), history: []};
     if (!started) start();
     fillRound();
@@ -1213,6 +1245,52 @@
   });
   window.addEventListener('mouseup', () => { if (!wordView.drag) return; wordView.drag = null; $('wordGraph').classList.remove('drag'); setTimeout(() => { wordView.moved = false; }, 0); });
   $('wordFit').addEventListener('click', fitWord);
+
+  // Иерархия (уровень 3; автор 2026-12-06: «по мере обучения создаются всё более высокие уровни»): по слоям — сколько кусков
+  // прошло, средняя длина, разных; сильнейшие куски вообще и от 3 букв (␣ — пробел, ⏎ — перевод строки).
+  async function loadHierarchy() {
+    const note = $('hierNote'), box = $('hierTable');
+    try {
+      // 3000 сильнейших кусков каждого слоя — для уровней абстракции; в таблицу — первые
+      const data = service.on ? await serviceCall('hier', {top: 3000}) : await call({type: 'hier', top: 3000});
+      box.textContent = '';
+      if (!data.layers || !data.layers.length) { note.textContent = 'иерархии нет: у графа прежний кодировщик (окна) или граф пуст'; return; }
+      const at = `на ${compact(data.symbols)} символов`;
+      note.textContent = ` ${at}, ${new Date().toLocaleTimeString()}`;
+      const show = (text) => text.replace(/ /g, '␣').replace(/\n/g, '⏎');
+      const levels = sizing.hierarchyLevels(data.layers);
+      if (charts && charts.levels) charts.levels.push(data.symbols, HIER_LEVELS.map((level) => levels.levels[level] || 0));
+      // события: уровень появился (из двух склеенных — новый склеенный) или исчез (разрезали)
+      const example = (level) => { const u = levels.examples.find((e) => e.level === level); return u ? ` — «${show(u.text)}» = ${(u.parts || []).map((p) => `«${show(p)}»`).join(' + ')}` : ''; };
+      if (!hierLast) hierEvents.unshift(`${at}: уровни сейчас — ${Object.keys(levels.levels).sort((a, b) => a - b).join(', ')} (высший ${levels.maxLevel})`);
+      else for (const level of HIER_LEVELS) {
+        const before = hierLast.levels[level] || 0, now = levels.levels[level] || 0;
+        if (!before && now) hierEvents.unshift(`${at}: появился уровень ${level}${example(level)}`);
+        if (before && !now) hierEvents.unshift(`${at}: уровень ${level} исчез — его куски разрезаны`);
+      }
+      hierLast = levels;
+      const table = element('table', 'hier');
+      const head = element('tr');
+      for (const title of ['ширина', 'кусков прошло', 'средняя длина', 'разных', 'этажи: средняя длина составного (частей)', 'уровни (разных кусков)', 'сильнейшие от 3 букв (сила)']) head.append(element('th', '', title));
+      table.append(head);
+      for (const layer of data.layers) {
+        const row = element('tr'), mine = levels.perLayer.find((l) => l.width === layer.width) || {levels: {}};
+        const floors = (layer.floors || []).filter((f) => f.closed).map((f) => `${f.floor}: ${f.length < 10 ? f.length.toFixed(1) : Math.round(f.length)} (${f.parts.toFixed(1)})`).join(' · ');
+        row.append(element('td', '', String(layer.width)), element('td', '', compact(layer.closed)), element('td', '', layer.length.toFixed(1)), element('td', '', compact(layer.kinds)),
+          element('td', '', floors || '—'),
+          element('td', '', Object.entries(mine.levels).map(([level, n]) => `${level}: ${n}`).join(' · ')),
+          element('td', '', (layer.long || []).slice(0, 10).map((u) => `«${show(u.text)}» ${compact(u.count)}`).join(' · ')));
+        table.append(row);
+      }
+      box.append(table);
+      const top = element('div', 'muted', 'Высшие уровни сейчас (кусок = его части): ' + levels.examples.slice(0, 10)
+        .map((u) => `уровень ${u.level}: «${show(u.text)}» (сила ${compact(u.count)}, слой ${u.width}${u.floor ? `, этаж ${u.floor}` : ''}) = ${(u.parts || []).map((p) => `«${show(p)}»`).join(' + ')}`).join(' ; '));
+      const events = element('div', 'muted', `События уровней: ${hierEvents.slice(0, 30).join(' ; ')}`);
+      box.append(top, events);
+    } catch (error) { note.textContent = ` не получилось: ${error.message}`; }
+  }
+  $('hierRefresh').addEventListener('click', loadHierarchy);
+  setInterval(() => { if (document.visibilityState === 'visible' && service.on) loadHierarchy(); }, 60000);
   $('wordShare').addEventListener('input', () => { $('wordShareText').textContent = `${$('wordShare').value} %`; scheduleWord(); });
   $('wordDepth').addEventListener('input', () => { $('wordDepthText').textContent = $('wordDepth').value; scheduleWord(); });
   $('wordWhole').addEventListener('change', () => { wordLeft = null; scheduleWord(); });
@@ -1226,11 +1304,15 @@
   // Размер таблиц в списке — по введённым слоям (таблица на ключ — 12 байт; у 9 слоёв памяти вдвое больше, чем у 5).
   // По умолчанию (автор 2026-12-06, «делай всё, что точно»): мелкая нарезка 1·3·5·…·17 и большие таблицы.
   const sizing = graphEngine();
+  // ширины слоёв графа по его настройкам (у «сторон» — как заданы, без слоя ширины 1: он только основание вложения)
+  const chartWidths = (options) => sizing.layerRadii(options).map((r) => 2 * r + 1);
   function tableSizes() {
-    const widths = ($('widths').value.match(/\d+/g) || ['1']).map(Number), radii = [...new Set(widths.map((w) => Math.floor(w / 2)))];
+    const widths = ($('widths').value.match(/\d+/g) || ['1']).map(Number), radii = sizing.layerRadii({widths, coder: 'sides'});
     const packed = $('packed').value === '1', nodes = $('nodeTables').value === '1';
     [...$('tables').options].forEach((option, scale) => {
-      const bytes = radii.reduce((sum, r) => sum + (packed && r >= 2 ? 8 : 12) * 2 ** sizing.edgeBits(r, scale) + (nodes ? 12 * 2 ** sizing.nodeBits(r, scale) : 0), 0);
+      // новый граф — кодировщик «стороны»: связи угадывания, три таблицы связей L, M, R и куски на слой, этажи иерархии
+      const hierarchy = 3 * 32 * 2 ** (17 + Math.min(5, scale)) + 12 * 2 ** (17 + Math.min(5, scale)) + 4 * (2 * 32 + 12) * 2 ** (15 + Math.min(4, scale));
+      const bytes = radii.reduce((sum, r) => sum + (packed && r >= 2 ? 8 : 12) * 2 ** sizing.edgeBits(r, scale, 'sides') + (nodes ? 12 * 2 ** sizing.nodeBits(r, scale, 'sides') : 0) + hierarchy, 0);
       const edges = radii.filter((r) => r >= 2).length * 0.6 * 2 ** sizing.edgeBits(2, scale);
       option.textContent = `${['малые', 'средние', 'большие', 'очень большие', 'огромные', 'сверхбольшие'][scale]}${scale === 5 ? ', только на сервере' : ''} (~${bytes >= 2 ** 30 ? `${(bytes / 2 ** 30).toFixed(1)} ГБ` : `${Math.round(bytes / 2 ** 20)} МБ`}, до ${compact(edges)} связей)`;
     });
