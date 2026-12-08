@@ -718,7 +718,7 @@ class Cycle(_Stage):
             same = ladder.check(meta["control"], check)
         total = int(meta["control"]["pictures"]) if check is None else min(int(check), int(meta["control"]["pictures"]))
         report = _snapshot_report(path, {**meta, "control": {"pictures": total}}, same=same)
-        return TrainedLadder(session, ladder, report)
+        return TrainedLadder(session, ladder, report, control=meta["control"])
 
     def snapshots(self, folder: str) -> tuple[SnapshotReport, ...]:
         """Кубик. Снимки обученного цикла в папке: вложенные папки со `snapshot.json`, по имени (вне статьи: хранение).

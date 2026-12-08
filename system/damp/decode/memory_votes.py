@@ -138,13 +138,55 @@ class MemoryVotes:
         best = np.zeros(int(keyholes), dtype=np.float64)
         votes = np.zeros(self.classes, dtype=np.float64)
         voted = 0
-        if keyhole.size:
+        if keyhole.size and not np.any(keyhole[1:] < keyhole[:-1]):
+            # Пары идут по кусочкам подряд (так их отдаёт активация): сильнейшая точка кусочка — без сортировки всех
+            # пар (вне статьи, техника счёта: 155 мс из 0.8 с пути рисунка дашборда, замер 2026-12-08). Числа те же:
+            # максимум по отрезку кусочка; при равных активациях — точка с меньшим номером.
+            edge = np.r_[True, keyhole[1:] != keyhole[:-1]]
+            starts = np.flatnonzero(edge)
+            top = np.maximum.reduceat(value, starts)
+            best[keyhole[starts]] = np.maximum(top, 0.0)
+            segment = np.cumsum(edge) - 1
+            strongest = np.flatnonzero(value == top[segment])
+            first = np.flatnonzero(np.r_[True, segment[strongest][1:] != segment[strongest][:-1]])
+            chosen = np.minimum.reduceat(point[strongest], first)
+            votes += np.bincount(labels[chosen], minlength=self.classes).astype(np.float64)
+            voted = int(starts.shape[0])
+            votes /= float(voted)
+        elif keyhole.size:
             np.maximum.at(best, keyhole, value)
             # Самая активная точка каждого кусочка; при равных активациях — точка с меньшим номером (детерминизм).
             order = np.lexsort((point, -value, keyhole))
             first = np.flatnonzero(np.r_[True, keyhole[order][1:] != keyhole[order][:-1]])
             np.add.at(votes, labels[point[order][first]], 1.0)
             voted = int(first.shape[0])
+            votes /= float(voted)
+        return LevelVotes(
+            number=int(number),
+            votes=votes,
+            knowledge=float(best.mean()) if keyholes else 0.0,
+            keyholes=int(keyholes),
+            voted=voted,
+        )
+
+    def level_of_best(self, number: int, keyholes: int, best_point: "np.ndarray", best_value: "np.ndarray") -> LevelVotes:
+        """Голоса уровня number по сильнейшей точке каждого кусочка — то же, что level по всем парам, цифра в цифру.
+
+        best_point[i] — самая активная точка карты кусочка i (при равных активациях — точка с меньшим номером),
+        best_value[i] — её активация a_j; 0 — кусочек не зажёг ни одной точки. От пар (окно, точка, a_j) голосам
+        нужна только эта точка (вне статьи, техника счёта: её даёт сводка LitSummary, пары не переносятся).
+        """
+        labels = self.labels[number - 1]
+        point = np.asarray(best_point, dtype=np.int64)
+        value = np.asarray(best_value, dtype=np.float64)
+        if value.shape[0] != int(keyholes):
+            raise ValueError("сильнейшая точка нужна каждому кусочку")
+        lit = value > 0
+        best = np.where(lit, value, 0.0)
+        votes = np.zeros(self.classes, dtype=np.float64)
+        voted = int(np.count_nonzero(lit))
+        if voted:
+            votes += np.bincount(labels[point[lit]], minlength=self.classes).astype(np.float64)
             votes /= float(voted)
         return LevelVotes(
             number=int(number),

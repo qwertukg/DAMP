@@ -163,8 +163,8 @@ class Commands:
                                  save=args.save, label=f"настройки {damp.settings.path.name}", workers=workers,
                                  notify=lambda text: print(f"dashboard: {text}", flush=True))
         if args.load:
-            print(f"dashboard: беру обученный цикл из снимка {args.load} (без обучения) и сверяю ответы на картинках "
-                  "MNIST t10k — 1–2 минуты…", flush=True)
+            print(f"dashboard: беру обученный цикл из снимка {args.load} (без обучения) — несколько секунд; сверка "
+                  "ответов на картинках MNIST t10k пойдёт в фоне…", flush=True)
         else:
             print(f"dashboard: учу цикл на {args.count} обучающих цифрах (шаги — из кеша, если такой цикл уже был)…", flush=True)
         ladder = server.prepare()
@@ -194,7 +194,7 @@ class Commands:
     def snapshot_line(report) -> str:  # noqa: ANN001
         """Строка о загруженном снимке: подпись, картинки, коммит и сверка ответов."""
         check = (f"сверка на {report.control} картинках t10k — совпало {report.same} из {report.control}"
-                 if report.control else "без сверки")
+                 if report.control else "сверка идёт в фоне, итог — отдельной строкой")
         warn = "" if report.same == report.control else " — ВНИМАНИЕ: другой код или версии библиотек, ответы могут отличаться"
         return (f"dashboard: снимок {Path(report.path).name} — {report.label or 'без подписи'}, {report.train_pictures} "
                 f"картинок, версия {report.version}, коммит {report.commit or '—'}; {check}{warn}")

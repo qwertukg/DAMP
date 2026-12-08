@@ -43,7 +43,7 @@ class GraphSnapshotTest(unittest.TestCase):
         bits = BitArray.from_indices(40, [1, 5, 39])
         level = SightLevel(
             number=2, keyhole_centre=np.ones((2, 2)), keyhole_extent=np.ones(2), entry_keyhole=np.arange(3),
-            entry_element=np.arange(3), lit_keyhole=np.arange(2), lit_point=np.arange(2), lit_value=np.ones(2, np.float32),
+            entry_element=np.arange(3), lit=(np.arange(2), np.arange(2), np.ones(2, np.float32)),
             fired_keyhole=np.arange(1), fired_detector=np.arange(1), fired_level=np.ones(1, np.float32),
             detail_codes=np.zeros((2, 4), np.uint8), detail_length=32, strength=np.ones(2), peak=np.zeros(5, np.float32),
         )

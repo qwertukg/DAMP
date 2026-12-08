@@ -21,9 +21,101 @@ from typing import Sequence
 import numpy as np
 
 from damp.activation.activation import Detector
-from damp.article_refs import STIMULUS_DETECTION
+from damp.article_refs import OUTSIDE_ARTICLE, STIMULUS_DETECTION
 from damp.layout.damp_layout import Layout
 from damp.logging import LOGGER
+
+
+class LitSummary:
+    """Зажжённые точки карты по кодам одной картинки — сводка без перечня пар (§6.1; вне статьи: техника счёта и показа).
+
+    Таблица активации «код × точка» (после энергии активации) остаётся на устройстве. Из неё берётся то, что нужно
+    показу и голосам памяти:
+
+        point_value[j] — сильнейшая активация точки j по кодам, float32 (0 — точку никто не зажёг);
+        point_count[j] — сколько кодов зажгли точку j;
+        row_count[i]   — сколько точек зажёг код i;
+        top_point[i], top_value[i] — k сильнейших точек кода i, сильнейшие первыми, при равных активациях — точка с
+                         меньшим номером (порядок устойчивой сортировки); top_value 0 — точек меньше k;
+        last_best[i]   — сильнейшая точка кода i, при равных активациях — с большим номером; −1 — точек нет.
+
+    pairs() — сами пары (код, точка, a_j), те же, что отдаёт HierarchyDetection.active_with_lit; of_point(j) — коды,
+    зажёгшие точку j. Оба считаются по запросу из таблицы на устройстве.
+    """
+
+    def __init__(self, torch, activation, *, point_value: "np.ndarray", point_count: "np.ndarray",  # noqa: ANN001
+                 row_count: "np.ndarray", top_point: "np.ndarray", top_value: "np.ndarray", last_best: "np.ndarray") -> None:
+        self._torch = torch
+        self._activation = activation
+        self.rows, self.points = int(activation.shape[0]), int(activation.shape[1])
+        self.point_value = point_value
+        self.point_count = point_count
+        self.row_count = row_count
+        self.top_point = top_point
+        self.top_value = top_value
+        self.last_best = last_best
+        self._pairs: "tuple[np.ndarray, np.ndarray, np.ndarray] | None" = None
+
+    @classmethod
+    def of(cls, torch, activation, top: int) -> "LitSummary":  # noqa: ANN001
+        """Сводка таблицы активации (коды × точки) на её устройстве; top — сколько сильнейших точек кода держать."""
+        rows, points = int(activation.shape[0]), int(activation.shape[1])
+        if points == 0:
+            return cls(torch, activation, point_value=np.zeros(0, dtype=np.float32), point_count=np.zeros(0, dtype=np.int64),
+                       row_count=np.zeros(rows, dtype=np.int64), top_point=np.zeros((rows, 0), dtype=np.int64),
+                       top_value=np.zeros((rows, 0), dtype=np.float32), last_best=np.full(rows, -1, dtype=np.int64))
+        lit = activation > 0
+        keep = max(1, min(int(top), points))
+        index = torch.arange(points, device=activation.device, dtype=torch.int64)
+        bits = activation.contiguous().view(torch.int32) if activation.dtype == torch.float32 else None
+        if bits is not None and not bool((bits < 0).any()):
+            # Ключ «биты активации, номер точки» — целое число: у неотрицательных float32 порядок бит совпадает с
+            # порядком чисел, поэтому k наибольших ключей — k сильнейших точек кода, при равных активациях — точка
+            # с меньшим номером; ключи в строке различны, порядок определён полностью. Тот же ответ, что у устойчивой
+            # сортировки всей строки (ниже), но без сортировки десятков тысяч точек ради нескольких десятков.
+            shift = max(1, int(points - 1).bit_length())
+            high = bits.to(torch.int64) << shift
+            found = torch.topk(high + (points - 1 - index)[None, :], keep, dim=1, largest=True, sorted=True).values
+            top_point = (points - 1) - (found & ((1 << shift) - 1))
+            top_value = torch.gather(activation, 1, top_point)
+            last = (high + index[None, :]).max(dim=1).values & ((1 << shift) - 1)
+            last = torch.where(top_value[:, 0] > 0, last, torch.full_like(last, -1))
+        else:
+            # Устойчивая сортировка по убыванию: равные активации остаются в порядке номеров точек.
+            ordered = torch.sort(activation, dim=1, descending=True, stable=True)
+            top_point, top_value = ordered.indices[:, :keep], ordered.values[:, :keep]
+            last = torch.where(lit & (activation == ordered.values[:, :1]), index[None, :],
+                               torch.full_like(index, -1)[None, :]).max(dim=1).values
+        return cls(
+            torch, activation,
+            point_value=activation.max(dim=0).values.cpu().numpy().astype(np.float32),
+            point_count=lit.sum(dim=0).cpu().numpy().astype(np.int64),
+            row_count=lit.sum(dim=1).cpu().numpy().astype(np.int64),
+            top_point=top_point.cpu().numpy().astype(np.int64),
+            top_value=top_value.cpu().numpy().astype(np.float32),
+            last_best=last.cpu().numpy().astype(np.int64),
+        )
+
+    def pairs(self) -> "tuple[np.ndarray, np.ndarray, np.ndarray]":
+        """Пары (код, точка, a_j > 0) по возрастанию кода и точки — те же, что у active_with_lit; помнятся."""
+        if self._pairs is None:
+            torch = self._torch
+            with torch.no_grad():
+                lit = torch.nonzero(self._activation > 0)
+                self._pairs = (
+                    lit[:, 0].cpu().numpy().astype(np.int64), lit[:, 1].cpu().numpy().astype(np.int64),
+                    self._activation[lit[:, 0], lit[:, 1]].cpu().numpy().astype(np.float32),
+                )
+        return self._pairs
+
+    def of_point(self, point: int) -> "tuple[np.ndarray, np.ndarray]":
+        """Коды, зажёгшие точку карты point, и её активации — по убыванию активации, при равных — меньший номер кода."""
+        if not 0 <= int(point) < self.points:
+            return np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32)
+        column = self._activation[:, int(point)].cpu().numpy().astype(np.float32)
+        rows = np.flatnonzero(column > 0)
+        order = np.argsort(-column[rows], kind="stable")
+        return rows[order].astype(np.int64), column[rows][order]
 
 
 class HierarchyDetection:
@@ -111,16 +203,22 @@ class HierarchyDetection:
         centre = np.asarray([detector.center for detector in self.detectors], dtype=np.float64)
         radius = np.asarray([detector.radius for detector in self.detectors], dtype=np.float64)
         # Поле детектора — точки не дальше r_d от его центра (§6.5), как в ActivationEngine.
-        coverage, covered = self._coverage_matrix(cells, centre, radius)
+        coverage, covered = self._coverage_rows(cells, centre, radius)
         # Поля — нули и единицы: на хосте они uint8 (у карты в 29 тыс. точек с 12 тыс. детекторов — 0.35 ГБ, а float32 вместе с
         # транспонированием держал 2.8 ГБ ОЗУ — пик прогона, 2026-11-24), во float32 — уже на устройстве; значения те же.
-        self._coverage = torch.as_tensor(coverage, device=self._device).to(torch.float32)
+        # Транспонирование «детекторы × точки» → «точки × детекторы» — тоже на устройстве: на хосте копия по столбцам
+        # шла 0.3–0.5 с на карту (первый рисунок дашборда ждал её на каждом уровне, замер 2026-12-08).
+        self._coverage = torch.as_tensor(coverage, device=self._device).T.contiguous().to(torch.float32)
+        del coverage
         # Энергия активации точки (расширение статьи): формула энергии точки §5.7, где вместо сходства с соседями —
         # их активация a_v, с нормировкой на наибольшую по карте для того же стимула (Ê = E / E_max, §5.7). Точка с
         # Ê_a ниже μ_a гаснет: одиночная зажжённая точка, вокруг которой ничего не горит, в детекторы не идёт. В §6.5
         # энергия e_j — неподвижная энергия раскладки и одиночных точек не гасит. 0 — выключено (как в статье).
         self._local_threshold = float(local_energy_threshold)
         self._neighbours = None
+        # Энергия активации без добивки строк (путь одной картинки, _local_unpadded): None — ещё не сверена с добивкой
+        # до ROWS, True — те же числа, False — разошлась, считать с добивкой.
+        self._unpadded_local: "bool | None" = None
         if self._local_threshold > 0.0:
             if float(local_energy_radius) <= 0.0:
                 raise ValueError("local_energy_radius must be positive when local_energy_threshold is set")
@@ -164,7 +262,13 @@ class HierarchyDetection:
 
     @staticmethod
     def _coverage_matrix(cells: "np.ndarray", centre: "np.ndarray", radius: "np.ndarray") -> tuple["np.ndarray", "np.ndarray"]:
-        """Поля детекторов: матрица «точки × детекторы» uint8 из 0/1 и число точек в поле каждого детектора.
+        """Поля детекторов: матрица «точки × детекторы» uint8 из 0/1 и число точек в поле каждого детектора."""
+        rows, covered = HierarchyDetection._coverage_rows(cells, centre, radius)
+        return np.ascontiguousarray(rows.T), covered
+
+    @staticmethod
+    def _coverage_rows(cells: "np.ndarray", centre: "np.ndarray", radius: "np.ndarray") -> tuple["np.ndarray", "np.ndarray"]:
+        """Поля детекторов строками: матрица «детекторы × точки» uint8 из 0/1 и число точек в поле каждого детектора.
 
         Тот же признак hypot(cell − centre) ≤ r (float64, те же биты на границе), но без матрицы N × D float64:
         для каждого детектора hypot считается только по точкам прямоугольника радиуса (hypot ≥ |dx|, поэтому вне
@@ -183,8 +287,8 @@ class HierarchyDetection:
                 continue
             inside = np.hypot(xs[low:high] - cx, ys[low:high] - cy) <= r
             transposed[number, order[low:high][inside]] = 1
-            covered[number] = int(inside.sum())
-        return np.ascontiguousarray(transposed.T), covered
+            covered[number] = int(np.count_nonzero(inside))
+        return transposed, covered
 
     # torch._int_mm: левая матрица — больше 16 строк, длина кода и число точек — кратны 8 (дополняются нулями: нулевой
     # бит и нулевая точка общих бит не добавляют).
@@ -196,15 +300,27 @@ class HierarchyDetection:
         """Коды на устройстве: float32 (строки × длина) либо, при int8, int8 с длиной, дополненной до кратной 8;
         points — это коды точек карты: у них и число строк дополняется до кратного 8."""
         torch = self._torch
-        bits = np.unpackbits(packed, axis=1, count=self._length)
+        bits = self._bits(packed, unpack_on_device=points)
         if not self._int8:
-            return torch.as_tensor(bits, device=self._device).to(torch.float32)
+            return bits.to(torch.float32)
         rows, length = int(bits.shape[0]), int(bits.shape[1])
         multiple = self.INT_MM_MULTIPLE
         codes = torch.zeros(((-(-rows // multiple) * multiple) if points else rows, -(-length // multiple) * multiple),
                             dtype=torch.int8, device=self._device)
-        codes[:rows, :length] = torch.as_tensor(bits, device=self._device).to(torch.int8)
+        codes[:rows, :length] = bits.to(torch.int8)
         return codes
+
+    def _bits(self, packed: "np.ndarray", unpack_on_device: bool = False):  # noqa: ANN202
+        """Биты упакованных кодов на устройстве: uint8 из 0/1 (строки × длина), старший бит байта первым — те же, что
+        у np.unpackbits. unpack_on_device — распаковать на самой видеокарте: с хоста идут упакованные байты, в 8 раз
+        меньше (коды точек карты в 37 тыс. точек — 38 МБ вместо 0.3 ГБ; вне статьи, техника счёта). Малому блоку
+        кодов (окна одной картинки) быстрее распаковка на хосте: меньше мелких действий на видеокарте."""
+        torch = self._torch
+        if not unpack_on_device or self._device.type != "cuda":
+            return torch.as_tensor(np.unpackbits(packed, axis=1, count=self._length), device=self._device)
+        raw = torch.as_tensor(np.ascontiguousarray(packed, dtype=np.uint8), device=self._device)
+        shifts = torch.arange(7, -1, -1, dtype=torch.uint8, device=self._device)
+        return ((raw[:, :, None] >> shifts) & 1).reshape(int(raw.shape[0]), -1)[:, : self._length]
 
     def _common(self, block):  # noqa: ANN001, ANN202
         """Число общих бит (§2.2.4) кодов блока с кодами точек карты, float32 (строки × точки): целые числа, одни и те
@@ -231,7 +347,12 @@ class HierarchyDetection:
                 found = self._common(self._points[torch.as_tensor(probe, device=self._device)]).cpu().numpy()
         except Exception:  # noqa: BLE001 — нет целочисленного произведения на этом устройстве
             return False
-        expected = np.stack([np.bitwise_count(packed_points & packed_points[row]).sum(axis=1) for row in probe])
+        # Подсчёт общих бит — 64-битными словами, когда строка кода делится на слова нацело: те же числа, что по
+        # байтам, в несколько раз быстрее (0.6 с на карту на каждом первом рисунке дашборда, замер 2026-12-08).
+        words = packed_points
+        if packed_points.flags.c_contiguous and packed_points.dtype == np.uint8 and packed_points.shape[1] % 8 == 0:
+            words = packed_points.view(np.uint64)
+        expected = np.stack([np.bitwise_count(words & words[row]).sum(axis=1, dtype=np.int64) for row in probe])
         return bool(np.array_equal(found.astype(np.int64), expected.astype(np.int64)))
 
     def active(self, packed: "np.ndarray") -> tuple["np.ndarray", "np.ndarray"]:
@@ -325,6 +446,32 @@ class HierarchyDetection:
         return (joined(rows, np.int64), joined(columns, np.int64), joined(levels, np.float32),
                 joined(lit_rows, np.int64), joined(lit_points, np.int64), joined(lit_values, np.float32))
 
+    def active_with_summary(self, packed: "np.ndarray", top: int) -> tuple["np.ndarray", "np.ndarray", "np.ndarray", "LitSummary"]:
+        """Срабатывания (код, детектор, уровень активации) и сводка зажжённых точек — путь одной картинки (дашборд).
+
+        Срабатывания — те же, что у active_with_lit, цифра в цифру (те же шаги над той же таблицей активации). Пары
+        (код, точка, a_j) не выбираются и на процессор не переносятся: таблица активации остаётся на устройстве в
+        LitSummary, а показу и голосам памяти нужна только сводка по ней (вне статьи, техника счёта: у рисунка
+        миллион пар на все уровни; их выборка, перенос и три сортировки на процессоре стоили 0.3 с из 1.1 с, замер
+        2026-12-08). top — сколько сильнейших точек каждого кода держать в сводке. Коды — одной картинки: от 1 до
+        BLOCK строк.
+        """
+        torch = self._torch
+        packed = np.ascontiguousarray(packed, dtype=np.uint8)
+        if packed.ndim != 2 or packed.shape[1] != self._row_bytes:
+            raise ValueError("codes must be rows × ceil(code_length / 8) packed bytes")
+        if not 0 < packed.shape[0] <= self.BLOCK:
+            raise ValueError(f"сводка зажжённых точек — для кодов одной картинки: от 1 до {self.BLOCK} строк")
+        with torch.no_grad():
+            activation = self._local_unpadded(self._activation(self._to_device(packed)))
+            level = self._level(activation)
+            found = torch.nonzero(level >= self._detector_threshold)
+            rows = found[:, 0].cpu().numpy().astype(np.int64)
+            columns = found[:, 1].cpu().numpy().astype(np.int64)
+            levels = level[found[:, 0], found[:, 1]].cpu().numpy().astype(np.float32)
+            summary = LitSummary.of(torch, activation, int(top))
+        return rows, columns, levels, summary
+
     def _host(self, tensor) -> "np.ndarray":  # noqa: ANN001
         """Тензор устройства — в новый массив, чью память держит numpy, а не распределитель torch; числа те же, что у
         .cpu().numpy(). Мелкие куски из .cpu() распределитель torch на Windows после освобождения системе не отдаёт: на
@@ -359,18 +506,20 @@ class HierarchyDetection:
         parts.clear()
         return found
 
-    def _by_rows(self, activation, compute):  # noqa: ANN001, ANN202
+    def _by_rows(self, activation, compute, size: "int | None" = None):  # noqa: ANN001, ANN202
         """compute над строками activation частями ровно по ROWS строк (последняя часть дополняется нулевыми
         строками): ядро умножения одно и то же, результат строки зависит только от неё самой (вне статьи — техника
-        счёта; проверочные картинки на обучающие окна не влияют бит в бит)."""
+        счёта; проверочные картинки на обучающие окна не влияют бит в бит). size — другой размер части (у
+        _local_unpadded — число строк самой активации: без добивки)."""
         torch = self._torch
         count = int(activation.shape[0])
+        size = self.ROWS if size is None else max(1, int(size))
         parts = []
-        for start in range(0, max(count, 1), self.ROWS):
-            part = activation[start : start + self.ROWS]
+        for start in range(0, max(count, 1), size):
+            part = activation[start : start + size]
             rows = int(part.shape[0])
-            if rows < self.ROWS:
-                part = torch.cat([part, part.new_zeros((self.ROWS - rows, part.shape[1]))])
+            if rows < size:
+                part = torch.cat([part, part.new_zeros((size - rows, part.shape[1]))])
             parts.append(compute(part)[:rows])
         return parts[0] if len(parts) == 1 else torch.cat(parts)
 
@@ -387,13 +536,48 @@ class HierarchyDetection:
 
         Счёт — частями по ROWS строк, как в _level: порядок сложения не зависит от размера пачки.
         """
+        return self._local_of(activation, None)
+
+    def _local_of(self, activation, size: "int | None"):  # noqa: ANN001, ANN202
+        """_local с частями по size строк (None — по ROWS)."""
         if self._neighbours is None:
             return activation
         torch = self._torch
-        energy = self._by_rows(activation, lambda part: torch.sparse.mm(self._neighbours, part.T).T)
+        energy = self._by_rows(activation, lambda part: torch.sparse.mm(self._neighbours, part.T).T, size)
         top = energy.max(dim=1, keepdim=True).values
         relative = torch.where(top > 0, energy / torch.clamp(top, min=1e-12), torch.zeros_like(energy))
         return torch.where(relative >= self._local_threshold, activation, torch.zeros_like(activation))
+
+    def _local_unpadded(self, activation):  # noqa: ANN001, ANN202
+        """Энергия активации кодов одной картинки без добивки строк до ROWS (вне статьи, техника счёта).
+
+        У разрежённого умножения «соседи × активация» столбец результата — строка активации — считается сам по себе:
+        нулевые строки добивки на него не влияют, а считались вчетверо дольше нужного (у рисунка около 57 окон при
+        ROWS = 256; 43 мс из 380 мс пути рисунка, замер 2026-12-08). Числа обязаны быть те же до бита: первый вызов
+        считает оба способа и сверяет их (событие activation.local.unpadded.verify); разошлись (.warning: другое
+        устройство или библиотека) — до конца жизни объекта счёт идёт с добивкой, как у _local. Умножению «активация ×
+        поля детекторов» (_level) такая замена не годится: там числа от числа строк зависят (сверено тогда же).
+        """
+        count = int(activation.shape[0])
+        if self._neighbours is None or self._unpadded_local is False or not 0 < count < self.ROWS:
+            return self._local(activation)
+        found = self._local_of(activation, count)
+        if self._unpadded_local is None:
+            padded = self._local(activation)
+            self._unpadded_local = bool(self._torch.equal(found, padded))
+            LOGGER.event(
+                "activation.local.unpadded.verify" if self._unpadded_local else "activation.local.unpadded.warning",
+                section=OUTSIDE_ARTICLE,
+                data={
+                    "name": self._name, "rows": count, "padded_rows": self.ROWS, "identical": self._unpadded_local,
+                    "note": "энергия активации кодов одной картинки без добивки строк сверена с добивкой до ROWS: те же "
+                    "числа" if self._unpadded_local else "энергия активации без добивки строк разошлась с добивкой до "
+                    "ROWS: дальше — с добивкой",
+                },
+            )
+            if not self._unpadded_local:
+                return padded
+        return found
 
     def _activation(self, block):  # noqa: ANN001, ANN202
         """Пороговая активация точек карты кодами блока (§6.1): строки — коды, столбцы — точки."""

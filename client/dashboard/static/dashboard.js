@@ -35,7 +35,7 @@ const S = {
   // сколько запросов идёт сразу (готовых рабочих процессов сервера), моменты последних обновлений.
   inflight: 0, sequence: 0, applied: 0, lastSend: 0, round: 150, parallel: 1, workers: null, updates: [],
   // Выбор карты: снимки из папки загруженного (/api/snapshots) и имя снимка, который сейчас грузится.
-  snapshots: null, switching: null, snapError: null,
+  snapshots: null, switching: null, snapError: null, checkTimer: 0,
 };
 
 // ================================================================== данные
@@ -735,33 +735,44 @@ function drawPrimaryPicture(item) {
 function drawPrimaryMap(item) {
   const canvas = item.map, ctx = canvas.getContext("2d"), M = item.M, view = item.view, W = canvas.width, H = canvas.height, s = view.s;
   const V = S.sight && S.sight.primary;
-  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.fillStyle = "#000"; ctx.fillRect(0, 0, W, H);
-  // Без рисунка карта видна целиком; с рисунком точки приглушены, а зажжённые горят: яркость растёт от доли
-  // DASHBOARD_LIT_FLOOR диапазона «λ_a … сильнейшая активация» до его верха (как у карт уровней).
-  const low = M.activation, span = V ? Math.max(1e-6, V.actHigh - low) : 1, floor = S.model.litFloor, dim = V ? 0.24 : 0.9;
-  const x0 = Math.max(0, Math.floor(-view.ox / s)), x1 = Math.min(M.width - 1, Math.floor((W - view.ox) / s));
-  const y0 = Math.max(0, Math.floor(-view.oy / s)), y1 = Math.min(M.height - 1, Math.floor((H - view.oy) / s));
-  const size = Math.max(1, s), marks = s >= 12 * DPR;
-  ctx.lineCap = "round";
-  for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
-    const i = M.index[y * M.width + x];
-    if (i < 0) continue;
-    let alpha = dim;
-    if (V && V.pointAct[i] > 0) {
-      const t = (V.pointAct[i] - low) / span;
-      if (t >= floor) alpha = dim + (1 - dim) * Math.pow(Math.min(1, (t - floor) / Math.max(1e-6, 1 - floor)), 1.4);
+  const size = Math.max(1, s);
+  // Точки карты (десятки тысяч клеток) от наведения не зависят: они рисуются один раз на рисунок и вид карты в свой
+  // слой, дальше слой копируется (как у карт уровней, drawMap) — 17 мс из 25–40 мс отрисовки ответа (замер 2026-12-08).
+  const key = [W, H, s.toFixed(4), view.ox.toFixed(2), view.oy.toFixed(2), V ? S.sightId : "нет"].join("|");
+  if (!item.base || item.base.key !== key) {
+    const layer = (item.base && item.base.canvas) || document.createElement("canvas");
+    layer.width = W; layer.height = H;
+    const b = layer.getContext("2d");
+    b.setTransform(1, 0, 0, 1, 0, 0); b.globalAlpha = 1; b.fillStyle = "#000"; b.fillRect(0, 0, W, H);
+    // Без рисунка карта видна целиком; с рисунком точки приглушены, а зажжённые горят: яркость растёт от доли
+    // DASHBOARD_LIT_FLOOR диапазона «λ_a … сильнейшая активация» до его верха (как у карт уровней).
+    const low = M.activation, span = V ? Math.max(1e-6, V.actHigh - low) : 1, floor = S.model.litFloor, dim = V ? 0.24 : 0.9;
+    const x0 = Math.max(0, Math.floor(-view.ox / s)), x1 = Math.min(M.width - 1, Math.floor((W - view.ox) / s));
+    const y0 = Math.max(0, Math.floor(-view.oy / s)), y1 = Math.min(M.height - 1, Math.floor((H - view.oy) / s));
+    const marks = s >= 12 * DPR;
+    b.lineCap = "round";
+    for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+      const i = M.index[y * M.width + x];
+      if (i < 0) continue;
+      let alpha = dim;
+      if (V && V.pointAct[i] > 0) {
+        const t = (V.pointAct[i] - low) / span;
+        if (t >= floor) alpha = dim + (1 - dim) * Math.pow(Math.min(1, (t - floor) / Math.max(1e-6, 1 - floor)), 1.4);
+      }
+      const left = view.ox + x * s, top = view.oy + y * s;
+      b.globalAlpha = alpha; b.fillStyle = M.colour[i]; b.fillRect(left, top, size, size);
+      if (marks) {
+        // Крупно: в клетке — сам штрих точки (отрезок вдоль линии).
+        const along = (M.angle[i] + 90) * Math.PI / 180, half = s * 0.36;
+        b.globalAlpha = Math.min(1, alpha + 0.35); b.strokeStyle = "#000"; b.lineWidth = Math.max(1, s / 7);
+        b.beginPath(); b.moveTo(left + s / 2 - Math.cos(along) * half, top + s / 2 + Math.sin(along) * half);
+        b.lineTo(left + s / 2 + Math.cos(along) * half, top + s / 2 - Math.sin(along) * half); b.stroke();
+      }
     }
-    const left = view.ox + x * s, top = view.oy + y * s;
-    ctx.globalAlpha = alpha; ctx.fillStyle = M.colour[i]; ctx.fillRect(left, top, size, size);
-    if (marks) {
-      // Крупно: в клетке — сам штрих точки (отрезок вдоль линии).
-      const along = (M.angle[i] + 90) * Math.PI / 180, half = s * 0.36;
-      ctx.globalAlpha = Math.min(1, alpha + 0.35); ctx.strokeStyle = "#000"; ctx.lineWidth = Math.max(1, s / 7);
-      ctx.beginPath(); ctx.moveTo(left + s / 2 - Math.cos(along) * half, top + s / 2 + Math.sin(along) * half);
-      ctx.lineTo(left + s / 2 + Math.cos(along) * half, top + s / 2 - Math.sin(along) * half); ctx.stroke();
-    }
+    item.base = {key, canvas: layer};
   }
-  ctx.globalAlpha = 1;
+  ctx.setTransform(1, 0, 0, 1, 0, 0); ctx.globalAlpha = 1; ctx.lineCap = "round";
+  ctx.drawImage(item.base.canvas, 0, 0);
   if (item.under >= 0) {
     ctx.strokeStyle = "#fff"; ctx.lineWidth = 2 * DPR;
     ctx.strokeRect(view.ox + M.cells[2 * item.under + 1] * s - 1, view.oy + M.cells[2 * item.under] * s - 1, size + 2, size + 2);
@@ -1587,10 +1598,19 @@ function glowFrame() {
 // перезапуска, страница берёт новую модель и заново считает то, что нарисовано. Снимок сверяется на сервере при
 // первой загрузке в этом запуске, повторно — нет.
 async function loadSnapshots() {
+  clearTimeout(S.checkTimer);
+  if (S.switching) return;
   try {
     const answer = await (await fetch("/api/snapshots")).json();
-    if (answer.ok) { S.snapshots = answer; renderSnapshots(); render(); }
+    if (answer.ok && !S.switching) { S.snapshots = answer; renderSnapshots(); render(); watchCheck(); }
   } catch (error) { /* без выбора карты */ }
+}
+
+// Сверка снимка идёт на сервере в фоне, между рисунками: страница спрашивает её ход, пока она не кончится.
+function watchCheck() {
+  clearTimeout(S.checkTimer);
+  const checking = S.snapshots && S.snapshots.checking;
+  if (checking && checking.running) S.checkTimer = setTimeout(loadSnapshots, 1500);
 }
 
 function snapshotTitle(item) {
@@ -1622,9 +1642,15 @@ function snapshotNote() {
   const list = S.snapshots;
   if (!list || !list.current) return "";
   const item = list.items.find(entry => entry.name === list.current);
+  const failed = S.snapError ? `карта не сменилась: ${S.snapError} · ` : "";
+  const going = list.checking && list.checking.name === list.current ? list.checking : null;
+  if (going && going.running) {
+    const wrong = going.done - going.same;
+    return failed + `сверка идёт: ${going.done} из ${going.total}` + (wrong ? ` — ВНИМАНИЕ: не совпало ${wrong}` : "") + " · ";
+  }
+  if (going && going.error) return failed + `сверка остановилась: ${going.error} · `;
   const check = item && item.check && item.check.control ? `сверка ${item.check.same} из ${item.check.control}` : "";
   const warn = item && item.check && item.check.same !== item.check.control ? " — ВНИМАНИЕ: ответы не совпали" : "";
-  const failed = S.snapError ? `карта не сменилась: ${S.snapError} · ` : "";
   return failed + (check ? `${check}${warn} · ` : "");
 }
 
@@ -1634,8 +1660,8 @@ async function switchSnapshot(name) {
   S.applied = ++S.sequence;  // ответы прежней карты, что ещё в пути, отбрасываются
   renderSnapshots();
   const checked = (S.snapshots.items.find(item => item.name === name) || {}).check;
-  $("status").textContent = `загружаю карту ${name}` + (checked ? " (сверена раньше — без сверки)…" :
-    " и сверяю ответы на картинках t10k — 1–2 минуты…");
+  clearTimeout(S.checkTimer);
+  $("status").textContent = `загружаю карту ${name}` + (checked ? " (сверена раньше — без сверки)…" : " — сверка пойдёт в фоне…");
   try {
     const answer = await (await fetch("/api/load", {method: "POST", body: JSON.stringify({name})})).json();
     if (!answer.ok) throw new Error(answer.error);
@@ -1649,11 +1675,13 @@ async function switchSnapshot(name) {
     buildCards();
     renderSnapshots();
     render();
+    watchCheck();
     if (DRAW.strokes.length || S.example) changed(true);  // нарисованное — через новую карту
   } catch (error) {
     S.switching = null;
     renderSnapshots();
     S.snapError = error.message;  // держится в строке состояния до следующей смены карты
+    loadSnapshots();  // прежняя карта заново строит память видеокарты и, если не была сверена, сверяется
     $("status").textContent = snapshotNote();
     $("status").title = error.message;  // причина длинная: целиком — при наведении
     // Ответы, что были в пути, отброшены при начале смены: нарисованное — заново, через прежнюю карту.

@@ -22,6 +22,7 @@ import numpy as np
 
 from damp import settings
 from damp.activation.details import DetailCoder
+from damp.activation.hierarchy_detection import LitSummary
 from damp.article_refs import NEURAL_ANALOGY, STIMULUS_DETECTION
 from damp.cycle.keyholes import KeyholeBuilder
 from damp.cycle.primary import PrimaryLevel, PrimarySight, StrokeLevel
@@ -51,9 +52,10 @@ class SightLevel:
     keyhole_extent: "np.ndarray"  # (K,) сколько клеток картинки видит окно
     entry_keyhole: "np.ndarray"  # (E,) окно вхождения
     entry_element: "np.ndarray"  # (E,) его элемент
-    lit_keyhole: "np.ndarray"  # (L,) окно, зажёгшее точку карты (§6.1)
-    lit_point: "np.ndarray"  # (L,) точка карты
-    lit_value: "np.ndarray"  # (L,) её активация a_j
+    # Зажжённые точки карты (§6.1): у пути одной картинки — сводка LitSummary (таблица активации остаётся на
+    # устройстве, пары считаются по запросу), у пачки — сами пары (окно, точка, a_j). Пары — lit_keyhole, lit_point,
+    # lit_value, сводка — summary.
+    lit: "LitSummary | tuple[np.ndarray, np.ndarray, np.ndarray]"
     fired_keyhole: "np.ndarray"  # (R,) окно, на котором сработал детектор (§6.5)
     fired_detector: "np.ndarray"  # (R,) детектор
     fired_level: "np.ndarray"  # (R,) уровень активации E(d)
@@ -61,6 +63,29 @@ class SightLevel:
     detail_length: int
     strength: "np.ndarray"  # (K,) уровень активации детали — сильнейший из сработавших детекторов (П.1)
     peak: "np.ndarray"  # (D,) сильнейший уровень каждого детектора по окнам картинки, единичной длины (§9.3)
+
+    @property
+    def summary(self) -> "LitSummary | None":
+        """Сводка зажжённых точек по окнам (путь одной картинки); None — есть только пары."""
+        return self.lit if isinstance(self.lit, LitSummary) else None
+
+    def _pairs(self) -> "tuple[np.ndarray, np.ndarray, np.ndarray]":
+        return self.lit.pairs() if isinstance(self.lit, LitSummary) else self.lit
+
+    @property
+    def lit_keyhole(self) -> "np.ndarray":
+        """(L,) окно, зажёгшее точку карты (§6.1)."""
+        return self._pairs()[0]
+
+    @property
+    def lit_point(self) -> "np.ndarray":
+        """(L,) точка карты."""
+        return self._pairs()[1]
+
+    @property
+    def lit_value(self) -> "np.ndarray":
+        """(L,) её активация a_j."""
+        return self._pairs()[2]
 
 
 @dataclass(frozen=True)
@@ -232,11 +257,18 @@ class TrainedLadder:
         return found
 
     @staticmethod
-    def _fire_batch(detectors, codes: "list[np.ndarray]") -> list:  # noqa: ANN001
+    def _fire_batch(detectors, codes: "list[np.ndarray]", top: "int | None" = None) -> list:  # noqa: ANN001
         """Срабатывания и зажжённые точки кодов окон нескольких картинок одним вызовом; результат — по картинке, как
-        у fire_and_light на её кодах: (Firing, (окно, точка, активация)), номера окон — внутри картинки."""
+        у fire_and_light на её кодах: (Firing, зажжённые точки), номера окон — внутри картинки.
+
+        top — путь одной картинки: зажжённые точки — сводкой LitSummary (top сильнейших точек окна; таблица активации
+        остаётся на устройстве, пары — по запросу). Срабатывания и пары те же, цифра в цифру, но показ и голоса памяти
+        читают сводку. None или пачка — зажжённые точки сразу парами (окно, точка, активация)."""
         from damp.activation.level_detectors import Firing
 
+        if top is not None and len(codes) == 1 and 0 < int(codes[0].shape[0]) <= detectors.detection.BLOCK:
+            rows, columns, levels, summary = detectors.detection.active_with_summary(codes[0], int(top))
+            return [(Firing(sets=int(codes[0].shape[0]), rows=rows, columns=columns, levels=levels), summary)]
         counts = [int(part.shape[0]) for part in codes]
         offsets = np.concatenate([[0], np.cumsum(counts)]).astype(np.int64)
         firing, (lit_rows, lit_points, lit_values) = detectors.fire_and_light(np.concatenate(codes))
@@ -260,6 +292,8 @@ class TrainedLadder:
         levels: list[list[SightLevel]] = [[] for _ in range(size)]
         peaks: list[list["np.ndarray"]] = [[] for _ in range(size)]
         primary: list = [None] * size
+        # Одна картинка без «своих» точек (рисунок дашборда, сверка снимка): со сводкой зажжённых точек.
+        top = int(settings.DASHBOARD_LIT_PER_PIECE) if size == 1 and owns[0] < 0 else None
         from damp.cache import CACHE
 
         with CACHE.bypassed(), LOGGER.quiet():
@@ -283,7 +317,7 @@ class TrainedLadder:
                     else:
                         ready[k] = codes
                 if ready:
-                    fired = self._fire_batch(self.primary.detectors, [codes.packed for codes in ready.values()])
+                    fired = self._fire_batch(self.primary.detectors, [codes.packed for codes in ready.values()], top)
                     for k, (firing, lit) in zip(list(ready), fired):
                         seen, elements[k] = self.primary.embed_finish(elements[k], ready[k], firing, lit)
                         primary[k] = seen if owns[k] < 0 else None
@@ -308,7 +342,7 @@ class TrainedLadder:
                 alive = list(prepared)
                 if not alive:
                     break
-                fired = self._fire_batch(trained.detectors, [prepared[k][2].packed for k in alive])
+                fired = self._fire_batch(trained.detectors, [prepared[k][2].packed for k in alive], top)
                 for k, (firing, lit) in zip(alive, fired):
                     level, elements[k] = self._level_finish(trained, elements[k], *prepared[k], firing, lit)
                     levels[k].append(level)
@@ -325,7 +359,11 @@ class TrainedLadder:
         features = np.concatenate(peaks)[None, :]
         probabilities = self.reader.probabilities(features)[0]
         answer = int(self.reader.answers(features)[0])
+        # Со сводкой (путь одной картинки без «своих» точек) голоса берут сильнейшую точку окна из неё — те же числа.
         votes = tuple(
+            self.memory.level_of_best(
+                level.number, int(level.keyhole_centre.shape[0]), level.summary.top_point[:, 0], level.summary.top_value[:, 0],
+            ) if level.summary is not None and own < 0 else
             self.memory.level(
                 level.number, int(level.keyhole_centre.shape[0]), level.lit_keyhole, level.lit_point, level.lit_value,
                 without_picture=own,
@@ -348,30 +386,39 @@ class TrainedLadder:
             seconds=seconds,
         )
         if log:
-            LOGGER.event(
-                "dashboard.see",
-                section=STIMULUS_DETECTION,
-                data={
-                    "sticks": int(sight.stick_angle.shape[0]),
-                    "levels": [
-                        {"level": level.number, "keyholes": int(level.keyhole_centre.shape[0]),
-                         "points_lit": int(np.unique(level.lit_point).shape[0]), "detectors_fired": int(np.unique(level.fired_detector).shape[0])}
-                        for level in sight.levels
-                    ],
-                    "memory": {"verdict": verdict.kind, "digit": verdict.digit, "share": verdict.share, "agreed": verdict.agreed},
-                    "votes": [
-                        {"level": level.number, "digit": level.digit, "share": level.share, "knowledge": level.knowledge}
-                        for level in votes
-                    ],
-                    "answer": answer,
-                    "probability": float(probabilities.max()) if answer >= 0 else 0.0,
-                    "seconds": sight.seconds,
-                    "note": "рисунок дашборда через обученные уровни: окна (П.2), их коды (П.4–П.7), срабатывания "
-                    "детекторов карт (§6.5), детали (П.1); класс — среднее долей голосов памяти по уровням и согласие "
-                    "уровней (§2.2.5, §7.1.13.3) и ответ линейного читателя (§9.3)",
-                },
-            )
+            self.log_sight(sight)
         return sight
+
+    @staticmethod
+    def log_sight(sight: Sight) -> None:
+        """Итог пути картинки — событием dashboard.see. Отдельно от счёта: рисунок, который уже посчитан (последний
+        кадр штриха дашборда), пишется в журнал без повторного пути (вне статьи, техника счёта)."""
+        verdict, answer = sight.verdict, int(sight.answer)
+        LOGGER.event(
+            "dashboard.see",
+            section=STIMULUS_DETECTION,
+            data={
+                "sticks": int(sight.stick_angle.shape[0]),
+                "levels": [
+                    {"level": level.number, "keyholes": int(level.keyhole_centre.shape[0]),
+                     "points_lit": int(np.count_nonzero(level.summary.point_count) if level.summary is not None
+                                       else np.unique(level.lit_point).shape[0]),
+                     "detectors_fired": int(np.unique(level.fired_detector).shape[0])}
+                    for level in sight.levels
+                ],
+                "memory": {"verdict": verdict.kind, "digit": verdict.digit, "share": verdict.share, "agreed": verdict.agreed},
+                "votes": [
+                    {"level": level.number, "digit": level.digit, "share": level.share, "knowledge": level.knowledge}
+                    for level in sight.votes
+                ],
+                "answer": answer,
+                "probability": float(np.asarray(sight.probabilities).max()) if answer >= 0 else 0.0,
+                "seconds": sight.seconds,
+                "note": "рисунок дашборда через обученные уровни: окна (П.2), их коды (П.4–П.7), срабатывания "
+                "детекторов карт (§6.5), детали (П.1); класс — среднее долей голосов памяти по уровням и согласие "
+                "уровней (§2.2.5, §7.1.13.3) и ответ линейного читателя (§9.3)",
+            },
+        )
 
     @staticmethod
     def atom_sticks(atoms: DigitAtoms, picture: int) -> "np.ndarray | None":
@@ -413,8 +460,8 @@ class TrainedLadder:
     def _level_finish(self, trained: TrainedLevel, elements: LadderElements, pieces, extent, codes,  # noqa: ANN001
                       firing, lit) -> tuple[SightLevel, LadderElements]:
         """Уровень картинки по срабатываниям её окон (каждое окно — набор из одного кода; срабатывания и зажжённые
-        точки карты — за один проход активации, своей или пачки): детали (П.1), пик уровня и элементы следующего."""
-        lit_keyhole, lit_point, lit_value = lit
+        точки карты — за один проход активации, своей или пачки): детали (П.1), пик уровня и элементы следующего.
+        lit — зажжённые точки: сводка LitSummary либо пары (окно, точка, активация)."""
         detectors = trained.detectors
         if trained.scale is not None:
             firing = firing.scaled(trained.scale)  # нормировка — делителями обучающих окон (вне статьи)
@@ -431,9 +478,7 @@ class TrainedLadder:
             keyhole_extent=np.asarray(extent, dtype=np.float64),
             entry_keyhole=np.asarray(pieces.piece, dtype=np.int64),
             entry_element=np.asarray(pieces.element, dtype=np.int64),
-            lit_keyhole=lit_keyhole,
-            lit_point=lit_point,
-            lit_value=lit_value,
+            lit=lit if isinstance(lit, LitSummary) else tuple(lit),
             fired_keyhole=np.asarray(firing.rows, dtype=np.int64),
             fired_detector=np.asarray(firing.columns, dtype=np.int64),
             fired_level=np.asarray(firing.levels, dtype=np.float32),
@@ -472,11 +517,19 @@ class TrainedLadder:
             level.memory.release()
             level.memory.layout._code_matrix_cache = None  # noqa: SLF001 — тот же сброс, что MnistLadderRunner._drop_dense_codes
 
-    def control(self, count: int) -> dict:
-        """Ответы на первые count картинок MNIST t10k: читатель (класс и вероятности) и вердикт памяти — сверка снимка."""
+    @staticmethod
+    def control_images(count: int) -> "np.ndarray":
+        """Картинки сверки снимка: первые count картинок MNIST t10k."""
         from torchvision.datasets import MNIST
 
-        images = MNIST(root="./data", train=False, download=True).data[: int(count)].numpy()
+        return MNIST(root="./data", train=False, download=True).data[: int(count)].numpy()
+
+    def control(self, count: int) -> dict:
+        """Ответы на первые count картинок MNIST t10k: читатель (класс и вероятности) и вердикт памяти — сверка снимка."""
+        return self.control_of(self.control_images(count))
+
+    def control_of(self, images: "np.ndarray") -> dict:
+        """Ответы на картинки сверки images: читатель (класс и вероятности) и вердикт памяти."""
         sights = [self.see(image) for image in images]
         return {
             "pictures": int(len(sights)),
@@ -491,6 +544,15 @@ class TrainedLadder:
         pairs = zip(saved["answers"], found["answers"], saved["probabilities"], found["probabilities"], saved["verdicts"],
                     found["verdicts"])
         return sum(1 for a, b, p, q, v, w in pairs if a == b and p == q and list(v) == list(w))
+
+    def check_part(self, saved: dict, images: "np.ndarray", first: int) -> int:
+        """Сверка частью: ответы на картинки сверки images — они идут с номера first — против записанных; вернуть,
+        сколько совпало. Так сверка идёт понемногу, в фоне, пока дашборд уже отвечает (вне статьи, техника счёта);
+        итог тот же, что у check на всех картинках разом."""
+        found = self.control_of(images)
+        last = int(first) + int(found["pictures"])
+        part = {key: (value[int(first):last] if isinstance(value, list) else value) for key, value in saved.items()}
+        return self.control_same(part, found)
 
     def check(self, saved: dict, count: "int | None" = None) -> int:
         """Сверка загруженного снимка: ответы на первые count картинок сверки (None — на все) против записанных; вернуть,

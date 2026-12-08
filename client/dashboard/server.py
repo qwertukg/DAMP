@@ -13,12 +13,17 @@
 | `GET /api/status` | сколько рабочих процессов готово считать рисунки (страница шлёт столько запросов сразу) |
 | `POST /api/see` | рисунок 28×28 → путь по уровням: кусочки, зажжённые точки, сработавшие детекторы, детали (у штриха — его деталь уровня 0: сильнейшая точка первичной карты и сила); класс — ответ памяти (среднее долей голосов кусочков по уровням и согласие уровней, §7.1.13.3), голоса по уровням и вероятности линейного читателя (§9.3); с выбранной точкой карты — ещё и её кусочки |
 | `POST /api/point` | рисунок и выбранная точка карты → все кусочки рисунка, которые её зажгли, по убыванию активации |
-| `GET /api/snapshots` | карты на выбор: снимки из папки загруженного снимка (`--load`), какой загружен, их сверка в этом запуске; можно ли менять и почему нет |
-| `POST /api/load` | `{"name": снимок}` → цикл другого снимка без перезапуска; сверка — только при первой загрузке снимка в этом запуске |
+| `GET /api/snapshots` | карты на выбор: снимки из папки загруженного снимка (`--load`), какой загружен, их сверка в этом запуске и ход фоновой сверки (`checking`); можно ли менять и почему нет |
+| `POST /api/load` | `{"name": снимок}` → цикл другого снимка без перезапуска; сверка — только при первой загрузке снимка в этом запуске: первая картинка сразу, остальные в фоне |
 
 Рисунки считают рабочие процессы (`DASHBOARD_WORKERS`): у каждого свой обученный цикл, поэтому несколько рисунков
 идут параллельно и страница обновляется чаще. Рисунок, которым штрих закончен, считает главный процесс: его итог
-пишется в журнал. Пока рабочие процессы загружаются (и когда их нет), всё считает главный.
+пишется в журнал; если этот рисунок главный процесс только что посчитал (кадр, пока кисть вели), заново он не
+считается — пишется только итог. Пока рабочие процессы загружаются (и когда их нет), всё считает главный.
+
+Ответ на рисунок собирается из сводки зажжённых точек (`SightLevel.lit` — `LitSummary`, считается на видеокарте), а
+не из пар «окно — точка». Дашборд из снимка поднимается сразу: сверка снимка (кроме первой картинки) и примеры кнопки
+«пример» идут в фоне, между рисунками.
 
 Массивы идут строкой base64 своих байтов (little-endian, как у numpy и у типизированных массивов браузера); тип
 каждого поля задан здесь и на странице одинаково. Сервер слушает только 127.0.0.1.
@@ -26,6 +31,8 @@
 from __future__ import annotations
 
 import base64
+import contextlib
+import dataclasses
 import gc
 import json
 import multiprocessing
@@ -33,6 +40,7 @@ import os
 import queue
 import random
 import threading
+import time
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Callable
@@ -45,6 +53,9 @@ from damp_api import Damp, LevelMap, PrimaryMap, PrimarySight, Sight, SnapshotRe
 STATIC = Path(__file__).resolve().parent / "static"
 KINDS = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
 SIDE = 28  # сторона рисунка, как у MNIST
+# Фоновая сверка снимка идёт, только когда рисунков не было столько секунд: пока кисть ведут, картинка сверки между
+# двумя кадрами удваивала бы время кадра (замер 2026-12-08: рисунок 0.2–0.3 с, с картинкой сверки между кадрами — 0.5–0.6 с).
+CHECK_IDLE_SECONDS = 2.0
 BODY_LIMIT = 65536  # рисунок 28×28 в base64 — около килобайта
 
 
@@ -80,14 +91,23 @@ class DashboardData:
         на нём детекторов (§6.5); так же страница рисует детали уровней выше."""
         if found is None:
             return None
-        lit_stick = np.asarray(found.lit_stick, dtype=np.int64)
-        lit_point, lit_value = np.asarray(found.lit_point), np.asarray(found.lit_value, dtype=np.float32)
-        rising = np.argsort(lit_value, kind="stable")
-        activation = np.zeros(found.points, dtype=np.float32)
-        activation[lit_point[rising]] = lit_value[rising]
-        # Пары идут от слабых к сильным: у штриха остаётся последняя запись — сильнейшая зажжённая им точка.
-        stick_point = np.full(int(sticks), -1, dtype=np.int32)
-        stick_point[lit_stick[rising]] = lit_point[rising]
+        summary = found.lit
+        if summary is not None and int(np.asarray(summary.last_best).shape[0]) <= int(sticks):
+            # Сводка с видеокарты (LitSummary): те же числа, что из пар ниже, без их разбора и сортировок.
+            activation = np.asarray(summary.point_value, dtype=np.float32)
+            stick_point = np.full(int(sticks), -1, dtype=np.int32)
+            stick_point[: np.asarray(summary.last_best).shape[0]] = summary.last_best
+            point_count, pairs = np.asarray(summary.point_count), int(np.asarray(summary.piece_count).sum())
+        else:
+            lit_stick = np.asarray(found.lit_stick, dtype=np.int64)
+            lit_point, lit_value = np.asarray(found.lit_point), np.asarray(found.lit_value, dtype=np.float32)
+            rising = np.argsort(lit_value, kind="stable")
+            activation = np.zeros(found.points, dtype=np.float32)
+            activation[lit_point[rising]] = lit_value[rising]
+            # Пары идут от слабых к сильным: у штриха остаётся последняя запись — сильнейшая зажжённая им точка.
+            stick_point = np.full(int(sticks), -1, dtype=np.int32)
+            stick_point[lit_stick[rising]] = lit_point[rising]
+            point_count, pairs = np.bincount(lit_point, minlength=found.points), int(lit_point.shape[0])
         fired_stick = np.asarray(found.fired_stick, dtype=np.int64)
         fired_detector, fired_level = np.asarray(found.fired_detector), np.asarray(found.fired_level, dtype=np.float32)
         rising = np.argsort(fired_level, kind="stable")
@@ -98,8 +118,8 @@ class DashboardData:
         return {
             "sticks": int(sticks),
             "pointActivation": packed(activation, "<f4"),
-            "pointCount": packed(np.minimum(np.bincount(lit_point, minlength=found.points), 65535), "<u2"),
-            "litPairs": int(lit_point.shape[0]), "fired": int(fired_detector.shape[0]),
+            "pointCount": packed(np.minimum(point_count, 65535), "<u2"),
+            "litPairs": pairs, "fired": int(fired_detector.shape[0]),
             "detectorCount": packed(np.minimum(np.bincount(fired_detector, minlength=found.detectors), 65535), "<u2"),
             "detectorLevel": packed(strongest, "<f4"),
             "stickPoint": packed(stick_point, "<i4"), "stickStrength": packed(stick_strength, "<f4"),
@@ -154,17 +174,29 @@ class DashboardData:
         for level, built in zip(sight.levels, maps):
             points, detectors = int(np.asarray(built.labels).shape[0]), int(np.asarray(built.layer).shape[0])
             keyholes = int(np.asarray(level.keyhole_extent).shape[0])
-            lit_keyhole, lit_point = np.asarray(level.lit_keyhole), np.asarray(level.lit_point)
-            lit_value = np.asarray(level.lit_value, dtype=np.float32)
-            # Сильнейшая активация точки: пары идут от слабых к сильным, при повторе точки остаётся последняя запись —
-            # наибольшая. То же, что np.maximum.at, но в разы быстрее (пар — десятки тысяч на уровень).
-            rising = np.argsort(lit_value, kind="stable")
-            activation = np.zeros(points, dtype=np.float32)
-            activation[lit_point[rising]] = lit_value[rising]
-            order = np.lexsort((-lit_value, lit_keyhole))  # по кусочку, внутри — сильнейшие первыми
-            ordered = lit_keyhole[order]
-            rank = np.arange(order.shape[0]) - np.searchsorted(ordered, np.arange(keyholes))[ordered]
-            top = order[rank < int(lit_per_piece)]
+            summary = level.lit
+            if summary is not None and int(np.asarray(summary.top_value).shape[1]) >= min(int(lit_per_piece), points):
+                # Сводка с видеокарты (LitSummary): те же числа, что из пар ниже, без их разбора и сортировок.
+                activation = np.asarray(summary.point_value, dtype=np.float32)
+                point_count, piece_count = np.asarray(summary.point_count), np.asarray(summary.piece_count)
+                top_value = np.asarray(summary.top_value, dtype=np.float32)[:, : int(lit_per_piece)]
+                shown = top_value > 0  # по кусочку, внутри — сильнейшие первыми
+                top_keyhole = np.nonzero(shown)[0]
+                top_point, top_value = np.asarray(summary.top_point)[:, : int(lit_per_piece)][shown], top_value[shown]
+            else:
+                lit_keyhole, lit_point = np.asarray(level.lit_keyhole), np.asarray(level.lit_point)
+                lit_value = np.asarray(level.lit_value, dtype=np.float32)
+                # Сильнейшая активация точки: пары идут от слабых к сильным, при повторе точки остаётся последняя
+                # запись — наибольшая. То же, что np.maximum.at, но в разы быстрее (пар — десятки тысяч на уровень).
+                rising = np.argsort(lit_value, kind="stable")
+                activation = np.zeros(points, dtype=np.float32)
+                activation[lit_point[rising]] = lit_value[rising]
+                order = np.lexsort((-lit_value, lit_keyhole))  # по кусочку, внутри — сильнейшие первыми
+                ordered = lit_keyhole[order]
+                rank = np.arange(order.shape[0]) - np.searchsorted(ordered, np.arange(keyholes))[ordered]
+                top = order[rank < int(lit_per_piece)]
+                top_keyhole, top_point, top_value = lit_keyhole[top], lit_point[top], lit_value[top]
+                point_count, piece_count = np.bincount(lit_point, minlength=points), np.bincount(lit_keyhole, minlength=keyholes)
             fired_detector = np.asarray(level.fired_detector)
             fired_level = np.asarray(level.fired_level, dtype=np.float32)
             rising = np.argsort(fired_level, kind="stable")
@@ -175,16 +207,16 @@ class DashboardData:
                 "centre": packed(level.keyhole_centre, "<f4"), "extent": packed(level.keyhole_extent, "<f4"),
                 "entryKeyhole": packed(level.entry_keyhole, "<u2"), "entryElement": packed(level.entry_element, "<u2"),
                 "pointActivation": packed(activation, "<f4"),
-                "pointCount": packed(np.minimum(np.bincount(lit_point, minlength=points), 65535), "<u2"),
-                "litKeyhole": packed(lit_keyhole[top], "<u2"), "litPoint": packed(lit_point[top], "<u4"),
-                "litValue": packed(lit_value[top], "<f4"),
+                "pointCount": packed(np.minimum(point_count, 65535), "<u2"),
+                "litKeyhole": packed(top_keyhole, "<u2"), "litPoint": packed(top_point, "<u4"),
+                "litValue": packed(top_value, "<f4"),
                 # Сколько точек зажёг каждый кусочек всего (сильнейших из них страница получает lit_per_piece).
-                "litCount": packed(np.bincount(lit_keyhole, minlength=keyholes), "<u4"),
+                "litCount": packed(piece_count, "<u4"),
                 "firedKeyhole": packed(level.fired_keyhole, "<u2"), "firedDetector": packed(fired_detector, "<u2"),
                 "firedLevel": packed(fired_level, "<f4"),
                 "detectorCount": packed(np.minimum(np.bincount(fired_detector, minlength=detectors), 65535), "<u2"),
                 "detectorLevel": packed(strongest, "<f4"),
-                "litPairs": int(lit_point.shape[0]), "fired": int(fired_detector.shape[0]),
+                "litPairs": int(piece_count.sum()), "fired": int(fired_detector.shape[0]),
                 "strength": packed(level.strength, "<f4"), "detailLength": level.detail_length,
             })
         return {
@@ -218,6 +250,9 @@ class DashboardData:
         if not 0 <= int(level) < len(sight.levels):
             return {"keyholes": packed([], "<u2"), "values": packed([], "<f4")}
         found = sight.levels[int(level)]
+        if found.lit is not None:  # сводка: столбец таблицы активации с видеокарты — те же кусочки в том же порядке
+            keyholes, values = found.lit.of_point(int(index))
+            return {"keyholes": packed(keyholes, "<u2"), "values": packed(values, "<f4")}
         chosen = np.flatnonzero(np.asarray(found.lit_point) == int(index))
         values = np.asarray(found.lit_value, dtype=np.float32)[chosen]
         order = np.argsort(-values, kind="stable")
@@ -245,10 +280,13 @@ class SightAnswers:
 
     def _path(self, image: bytes, final: bool) -> Sight:
         with self._lock:
-            if self._sight is None or self._image != image or final:
+            if self._sight is None or self._image != image:
                 pixels = np.frombuffer(image, dtype=np.uint8).reshape(SIDE, SIDE)
                 self._sight = self._ladder.see(pixels, log=final)
                 self._image = image
+            elif final:
+                # Последний кадр штриха уже посчитан, пока кисть вели: итог пишется в журнал без повторного пути.
+                self._ladder.log(self._sight)
             return self._sight
 
     def see(self, image: bytes, final: bool, point: "tuple[int, int] | None") -> bytes:
@@ -410,6 +448,15 @@ class DashboardServer:
         self._loading = ""
         self._checked: dict[str, SnapshotReport] = {}
         self._switch = threading.Lock()
+        # Фон после загрузки карты (_background): первая картинка сверки строит память видеокарты, затем грузятся
+        # примеры кнопки «пример», затем идёт остальная сверка снимка — между рисунками, уступая им очередь.
+        self._task: threading.Thread | None = None
+        self._token: object = None  # знак текущего фона: сменился — прежний фон выходит
+        self._progress = {"name": "", "done": 0, "total": 0, "same": 0, "running": False}
+        self._wanted = 0  # сколько рисунков ждут своей очереди: фон пропускает их вперёд
+        self._wanted_lock = threading.Lock()
+        self._drawn = 0.0  # когда был последний рисунок (time.monotonic): сверка ждёт паузы в рисовании
+        self._examples_lock = threading.Lock()
         self._host = str(damp.settings["DASHBOARD_HOST"])
         self._port = int(damp.settings["DASHBOARD_PORT"] if port is None else port)
         self._ladder: TrainedLadder | None = None
@@ -429,20 +476,81 @@ class DashboardServer:
         """Обучить цикл (шаги — из кеша, если такой цикл уже был) либо взять его из снимка (load), при save — записать
         снимок, и собрать карты уровней для страницы."""
         if self._load:
-            ladder = self._damp.cycle.load(self._load)
-            self._checked[self._current] = ladder.snapshot
+            # Снимок: сразу — только первая картинка сверки (она же строит память видеокарты: первый рисунок её не
+            # ждёт, а снимок, который этот код не ведёт, виден сразу); остальная сверка и примеры — в фоне (_background).
+            ladder = self._damp.cycle.load(self._load, check=0)
+            first = ladder.verify(0, 1)
         else:
             ladder = self._damp.cycle.trained(self._count, map_points=self._map_points)
         if self._save:
             self.saved = ladder.save(self._save, label=self._label)
         self._install(self._damp, ladder)
-        # Примеры — проверочные картинки MNIST t10k (в обучении их нет); цифра — та же, что у рисунков проекта.
-        settings = self._damp.settings
-        self._examples = self._damp.stimuli.digits(train=1, test=int(settings["DASHBOARD_EXAMPLES"]), train_views=())
-        first, last = self._examples.groups["test"]
-        labels = self._examples.labels
-        self._fives = [i for i in range(first, last) if labels[i] == int(settings["LADDER_FIGURE_DIGIT"])]
+        if self._load:
+            self._start_background(self._current, ladder, check=True, same=first)
+        else:
+            self._load_examples()
         return ladder
+
+    def _load_examples(self) -> None:
+        """Примеры кнопки «пример» — проверочные картинки MNIST t10k (в обучении их нет); цифра — та же, что у
+        рисунков проекта. Читаются один раз: в фоне после загрузки карты либо первым нажатием кнопки."""
+        with self._examples_lock:
+            if self._examples is not None:
+                return
+            settings = self._damp.settings
+            examples = self._damp.stimuli.digits(train=1, test=int(settings["DASHBOARD_EXAMPLES"]), train_views=())
+            first, last = examples.groups["test"]
+            labels = examples.labels
+            self._fives = [i for i in range(first, last) if labels[i] == int(settings["LADDER_FIGURE_DIGIT"])]
+            self._examples = examples
+
+    def _start_background(self, name: str, ladder: TrainedLadder, *, check: bool, same: int = 0) -> None:
+        """Запустить фон карты name (прежний фон выходит на ближайшей картинке). Первая картинка сверки уже пройдена
+        при загрузке (same — совпала ли она: 1 или 0); check — досверить остальные картинки снимка."""
+        token = object()
+        self._token = token
+        total = ladder.control_pictures if check else 0
+        done = min(1, total)
+        self._progress = {"name": name if check else "", "done": done, "total": total, "same": int(same) if check else 0,
+                          "running": check}
+        self._task = threading.Thread(target=self._background, args=(token, name, ladder, total, check, int(same)), daemon=True)
+        self._task.start()
+
+    def _background(self, token: object, name: str, ladder: TrainedLadder, total: int, check: bool, same: int) -> None:
+        """Фон после загрузки карты: примеры кнопки «пример», затем остальные картинки сверки снимка (check; первая
+        пройдена при загрузке), по одной под замком смены карты. Сверка идёт в паузах рисования: пока рисунки идут
+        (последний был меньше CHECK_IDLE_SECONDS назад) или ждут очереди, она стоит — кадрам штриха не мешает.
+        Итог сверки — тот же, что у сверки всех картинок разом при загрузке."""
+        try:
+            self._load_examples()
+            for index in range(1, total):
+                while token is self._token and (self._wanted or time.monotonic() - self._drawn < CHECK_IDLE_SECONDS):
+                    time.sleep(0.02)  # рисуют — сверка ждёт паузы
+                with self._switch:
+                    if token is not self._token:
+                        return  # карта сменилась: этот фон больше не нужен
+                    same += ladder.verify(index, index + 1)
+                self._progress = {"name": name, "done": index + 1, "total": total, "same": same, "running": True}
+            if token is not self._token:
+                return
+            if check:
+                self._checked[name] = dataclasses.replace(ladder.snapshot, control=total, same=same)
+                self._progress = {"name": name, "done": total, "total": total, "same": same, "running": False}
+                if self._notify is not None:
+                    warn = "" if same == total else " — ВНИМАНИЕ: другой код или версии библиотек, ответы могут отличаться"
+                    self._notify(f"сверка снимка {name} на {total} картинках t10k — совпало {same} из {total}{warn}")
+        except Exception as error:  # noqa: BLE001 — фон не должен ронять сервер: причина — в консоль и на страницу
+            if token is self._token:
+                self._progress = {**self._progress, "running": False, "error": f"{type(error).__name__}: {error}"}
+                if self._notify is not None:
+                    self._notify(f"фоновая сверка снимка {name} остановилась: {type(error).__name__}: {error}")
+
+    def wait_background(self, timeout: float | None = None) -> bool:
+        """Дождаться конца фона (сверка снимка, примеры); вернуть, закончился ли он."""
+        task = self._task
+        if task is not None:
+            task.join(timeout)
+        return task is None or not task.is_alive()
 
     def _install(self, damp: Damp, ladder: TrainedLadder) -> None:
         """Цикл для страницы: карты уровней, ответы на рисунки и модель страницы (настройки страницы — у damp)."""
@@ -479,13 +587,15 @@ class DashboardServer:
                 "check": None if checked is None else {"same": checked.same, "control": checked.control},
             })
         return {"enabled": not reason and len(items) > 1, "reason": reason or ("в папке один снимок" if len(items) < 2 else ""),
-                "current": self._current, "loading": self._loading, "version": self._damp.version, "items": items}
+                "current": self._current, "loading": self._loading, "version": self._damp.version, "items": items,
+                # Сверка снимка в фоне: какой снимок, сколько картинок пройдено и совпало, идёт ли ещё.
+                "checking": dict(self._progress)}
 
     def switch(self, name: str) -> dict:
         """Сменить карту: цикл другого снимка из той же папки, без перезапуска. Видеопамять прежнего цикла
         освобождается до загрузки нового; не загрузится новый — отвечает прежний. Снимок сверяется при первой загрузке
-        в этом запуске, повторно — без сверки. Пока карта меняется, пути рисунков ждут. Вернуть — `snapshots()` и
-        `fresh`: была ли сверка сейчас."""
+        в этом запуске — в фоне, после смены (`snapshots()["checking"]`), повторно — без сверки. Пока карта меняется,
+        пути рисунков ждут. Вернуть — `snapshots()` и `fresh`: запущена ли сверка."""
         offered = self.snapshots()
         if not offered["enabled"]:
             raise ValueError(offered["reason"])
@@ -508,35 +618,31 @@ class DashboardServer:
         old = self._ladder
         if old is not None:
             old.release()
+        self._token = None  # фон прежней карты выходит
         try:
             damp = Damp.from_snapshot(folder, changes=own)
-            ladder = damp.cycle.load(folder, check=None if fresh else 0)
-        except Exception as error:  # noqa: BLE001 — снимок не читается: отвечает прежний цикл
-            self._warm(old)
+            ladder = damp.cycle.load(folder, check=0)
+            # Первая картинка сверки — сразу: она строит память видеокарты под новую карту и показывает, ведёт ли этот
+            # код снимок вообще (снимок другой версии читается, но картинку не ведёт); остальная сверка — в фоне.
+            first = ladder.verify(0, 1)
+        except Exception as error:  # noqa: BLE001 — снимок не читается или не ведёт картинку: отвечает прежний цикл
+            if old is not None:
+                # Прежняя карта: память видеокарты — заново (первая картинка сверки), недосверенная — досверяется.
+                self._start_background(self._current, old, check=self._current not in self._checked, same=old.verify(0, 1))
             reason = self._unreadable(name, error)
             if self._notify is not None:
                 self._notify(f"карта не сменилась — {reason}; осталась {self._current}")
             raise RuntimeError(reason) from error
-        if fresh:
-            self._checked[name] = ladder.snapshot
         self._install(damp, ladder)
         self._current = name
-        if not fresh:
-            self._warm(ladder)  # сверка видеокарту уже прогрела; без неё — один пример, иначе первый рисунок ждёт секунды
         del old
         gc.collect()
         if self._notify is not None:
-            report = self._checked[name]
-            check = (f"сверка на {report.control} картинках t10k — совпало {report.same} из {report.control}" if fresh
-                     else "без сверки: снимок сверен в этом запуске раньше")
+            check = "сверка идёт в фоне" if fresh else "без сверки: снимок сверен в этом запуске раньше"
             self._notify(f"карта сменена — {name}: уровней {ladder.levels}, обучающих картинок {ladder.train_pictures}; {check}")
+        # Фон: у нового снимка — остальная сверка.
+        self._start_background(name, ladder, check=fresh, same=first)
         return fresh
-
-    def _warm(self, ladder: TrainedLadder | None) -> None:
-        """Один пример через цикл: память видеокарты, отпущенная при смене карты, строится до первого рисунка."""
-        if ladder is None or self._examples is None or not self._fives:
-            return
-        ladder.see(np.asarray(self._examples.picture(self._fives[0]).image, dtype=np.uint8))
 
     def _unreadable(self, name: str, error: Exception) -> str:
         """Почему снимок не загрузился: чаще всего он записан другой версией кода."""
@@ -548,6 +654,7 @@ class DashboardServer:
 
     def example(self) -> dict:
         """Случайная пятёрка MNIST t10k — каждый раз другая — и её номер в MNIST."""
+        self._load_examples()  # обычно уже загружены фоном
         if not self._fives:
             raise ValueError("среди примеров нет нужной цифры")
         picture = self._examples.picture(random.choice(self._fives))
@@ -574,7 +681,7 @@ class DashboardServer:
             answer = self._workers.ask(("see", raw, point))
             if answer is not None:
                 return answer
-        with self._switch:  # карта меняется — рисунок ждёт нового цикла и через прежний уже не пойдёт
+        with self._turn():  # карта меняется — рисунок ждёт нового цикла и через прежний уже не пойдёт
             return self._answers.see(raw, final, point)
 
     def point(self, body: dict) -> bytes:
@@ -584,8 +691,25 @@ class DashboardServer:
             answer = self._workers.ask(("point", raw, level, index))
             if answer is not None:
                 return answer
-        with self._switch:
+        with self._turn():
             return self._answers.point(raw, level, index)
+
+    @contextlib.contextmanager
+    def _turn(self):  # noqa: ANN202
+        """Очередь рисунка к циклу: замок смены карты; пока рисунок ждёт, фоновая сверка пропускает его вперёд."""
+        with self._wanted_lock:
+            self._wanted += 1
+        self._drawn = time.monotonic()
+        try:
+            self._switch.acquire()
+        finally:
+            with self._wanted_lock:
+                self._wanted -= 1
+        try:
+            yield
+        finally:
+            self._drawn = time.monotonic()
+            self._switch.release()
 
     def status(self) -> dict:
         """Сколько рабочих процессов готово, сколько задано и причина, если процесс не поднялся."""

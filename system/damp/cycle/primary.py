@@ -26,6 +26,7 @@ import numpy as np
 
 from damp import settings
 from damp.activation.details import DetailCoder
+from damp.activation.hierarchy_detection import LitSummary
 from damp.activation.level_detectors import Firing, LevelDetectors
 from damp.article_refs import LAID_OUT_STRUCTURE, MORPHOLOGICAL_EMBEDDINGS
 from damp.cycle.keyholes import LadderField, LevelKeyholes
@@ -47,12 +48,35 @@ from damp.stimuli.digits import DigitGroups
 class PrimarySight:
     """Что первичная карта сделала с углопозициями картинки: зажжённые точки (§6.1) и сработавшие детекторы (§6.5)."""
 
-    lit_stick: "np.ndarray"  # (L,) углопозиция картинки, зажёгшая точку карты
-    lit_point: "np.ndarray"  # (L,) точка первичной карты (порядок точек раскладки)
-    lit_value: "np.ndarray"  # (L,) её активация a_j
+    # Зажжённые точки карты (§6.1): сводка LitSummary пути одной картинки (таблица активации остаётся на устройстве,
+    # пары считаются по запросу) либо сами пары (углопозиция, точка, a_j). Пары — lit_stick, lit_point, lit_value.
+    lit: "LitSummary | tuple[np.ndarray, np.ndarray, np.ndarray]"
     fired_stick: "np.ndarray"  # (R,) углопозиция, на которой сработал детектор
     fired_detector: "np.ndarray"  # (R,) детектор первичной карты
     fired_level: "np.ndarray"  # (R,) его уровень активации E(d)
+
+    @property
+    def summary(self) -> "LitSummary | None":
+        """Сводка зажжённых точек по углопозициям (путь одной картинки); None — есть только пары."""
+        return self.lit if isinstance(self.lit, LitSummary) else None
+
+    def _pairs(self) -> "tuple[np.ndarray, np.ndarray, np.ndarray]":
+        return self.lit.pairs() if isinstance(self.lit, LitSummary) else self.lit
+
+    @property
+    def lit_stick(self) -> "np.ndarray":
+        """(L,) углопозиция картинки, зажёгшая точку карты."""
+        return self._pairs()[0]
+
+    @property
+    def lit_point(self) -> "np.ndarray":
+        """(L,) точка первичной карты (порядок точек раскладки)."""
+        return self._pairs()[1]
+
+    @property
+    def lit_value(self) -> "np.ndarray":
+        """(L,) её активация a_j."""
+        return self._pairs()[2]
 
 
 class PrimaryLevel:
@@ -175,12 +199,11 @@ class PrimaryLevel:
         packed = self.codes(self.encoder, angle, y, x)
         if packed.shape[0] == 0:
             empty, nothing = np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32)
-            return PrimarySight(empty, empty, nothing, empty, empty, nothing)
+            return PrimarySight((empty, empty, nothing), empty, empty, nothing)
         firing, (lit_stick, lit_point, lit_value) = self.detectors.fire_and_light(packed)
         return PrimarySight(
-            lit_stick=np.asarray(lit_stick, dtype=np.int64),
-            lit_point=np.asarray(lit_point, dtype=np.int64),
-            lit_value=np.asarray(lit_value, dtype=np.float32),
+            lit=(np.asarray(lit_stick, dtype=np.int64), np.asarray(lit_point, dtype=np.int64),
+                 np.asarray(lit_value, dtype=np.float32)),
             fired_stick=np.asarray(firing.rows, dtype=np.int64),
             fired_detector=np.asarray(firing.columns, dtype=np.int64),
             fired_level=np.asarray(firing.levels, dtype=np.float32),
@@ -592,21 +615,20 @@ class StrokeLevel:
     def empty_sight() -> "PrimarySight":
         """Уровень 0 картинки без окон: ничего не зажглось и не сработало."""
         empty, nothing = np.zeros(0, dtype=np.int64), np.zeros(0, dtype=np.float32)
-        return PrimarySight(empty, empty, nothing, empty, empty, nothing)
+        return PrimarySight((empty, empty, nothing), empty, empty, nothing)
 
     def embed_finish(self, sticks: LadderElements, codes: "KeyholeCodes", firing: Firing,
-                     lit: "tuple[np.ndarray, np.ndarray, np.ndarray]") -> "tuple[PrimarySight, LadderElements]":
-        """Вторая половина embed: по срабатываниям окон и зажжённым точкам — показ и штрихи с выученными кодами."""
-        lit_stick, lit_point, lit_value = lit
+                     lit: "LitSummary | tuple[np.ndarray, np.ndarray, np.ndarray]") -> "tuple[PrimarySight, LadderElements]":
+        """Вторая половина embed: по срабатываниям окон и зажжённым точкам — показ и штрихи с выученными кодами.
+        lit — зажжённые точки: сводка LitSummary (путь одной картинки) либо пары (углопозиция, точка, активация)."""
         if self.scale is not None:
             firing = firing.scaled(self.scale)  # нормировка — делителями обучающих штрихов (вне статьи)
         details, length = DetailCoder(self.NUMBER).encode(
             firing, self.detectors.layer_index, self.detectors.built, np.ones(codes.count, dtype=bool), length=self.detail_length
         )
         sight = PrimarySight(
-            lit_stick=np.asarray(lit_stick, dtype=np.int64),
-            lit_point=np.asarray(lit_point, dtype=np.int64),
-            lit_value=np.asarray(lit_value, dtype=np.float32),
+            lit=lit if isinstance(lit, LitSummary) else (
+                np.asarray(lit[0], dtype=np.int64), np.asarray(lit[1], dtype=np.int64), np.asarray(lit[2], dtype=np.float32)),
             fired_stick=np.asarray(firing.rows, dtype=np.int64),
             fired_detector=np.asarray(firing.columns, dtype=np.int64),
             fired_level=np.asarray(firing.levels, dtype=np.float32),

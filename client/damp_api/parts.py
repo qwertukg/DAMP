@@ -34,7 +34,7 @@ import numpy as np
 
 from ._system import system
 from .reports import (
-    LevelMap, LevelVotes, Picture, PrimaryMap, PrimarySight, Sight, SightLevel, SnapshotReport, Stimulus, TrainingSticks,
+    LevelMap, LevelVotes, LitSummary, Picture, PrimaryMap, PrimarySight, Sight, SightLevel, SnapshotReport, Stimulus, TrainingSticks,
 )
 
 
@@ -496,10 +496,13 @@ class TrainedLadder(_Part):
         >>> sight.digit, [len(level.keyhole_extent) for level in sight.levels]
     """
 
-    def __init__(self, session: Session, ladder, snapshot: SnapshotReport | None = None) -> None:  # noqa: ANN001
+    def __init__(self, session: Session, ladder, snapshot: SnapshotReport | None = None,  # noqa: ANN001
+                 control: Mapping[str, object] | None = None) -> None:
         super().__init__(session)
         self._ladder = ladder
         self._snapshot = snapshot
+        self._control = control  # ответы сверки, записанные в снимке (None — цикл обучен здесь)
+        self._control_images = None  # картинки сверки: читаются один раз
 
     @property
     def levels(self) -> int:
@@ -537,6 +540,44 @@ class TrainedLadder(_Part):
         with self._session.active():
             meta = self._ladder.save(path, values=system.settings_values(), label=label, control=int(control))
         return _snapshot_report(path, meta, same=int(meta["control"]["pictures"]))
+
+    @property
+    def control_pictures(self) -> int:
+        """Сколько картинок сверки записано в снимке, из которого загружен цикл; 0 — цикл обучен здесь."""
+        return 0 if self._control is None else int(self._control["pictures"])
+
+    def verify(self, first: int = 0, last: int | None = None) -> int:
+        """Сверка снимка частью: картинки сверки `first`…`last − 1` (первые картинки MNIST t10k) идут через цикл, ответы
+        сравниваются с записанными в снимке до бита — класс, вероятности читателя, вердикт памяти (вне статьи).
+
+        Всю сверку разом делает `Damp.cycle.load(папка)`; частями она идёт в фоне у дашборда: страница уже отвечает,
+        а сверка добирает картинки между рисунками. Итог тот же.
+
+        Args:
+            first: номер первой картинки части.
+            last: номер после последней; `None` — до конца сверки.
+
+        Returns:
+            Сколько картинок части ответили так же, как при записи снимка.
+
+        Raises:
+            ValueError: цикл обучен здесь — сверять не с чем.
+
+        Example:
+            >>> ladder = damp.cycle.load("data/dashboard/trained-0.13.11-600", check=0)
+            >>> sum(ladder.verify(i, i + 10) for i in range(0, ladder.control_pictures, 10))
+            100
+        """
+        if self._control is None:
+            raise ValueError("цикл обучен здесь, а не загружен из снимка: сверять не с чем")
+        total = self.control_pictures
+        first, last = max(0, int(first)), total if last is None else min(int(last), total)
+        if last <= first:
+            return 0
+        with self._session.active():
+            if self._control_images is None:
+                self._control_images = self._ladder.control_images(total)
+            return int(self._ladder.check_part(self._control, self._control_images[first:last], first))
 
     def release(self) -> None:
         """Освободить видеокарту под картами и детекторами всех уровней (вне статьи: память устройства).
@@ -588,6 +629,14 @@ class TrainedLadder(_Part):
         with self._session.active():
             found = self._ladder.see(np.asarray(image), log=log)
         thresholds = self._ladder.memory.thresholds
+
+        def summary(source) -> "LitSummary | None":  # noqa: ANN001
+            """Сводка зажжённых точек системного слоя — простыми значениями (None — её нет)."""
+            return None if source is None else LitSummary(
+                point_value=source.point_value, point_count=source.point_count, piece_count=source.row_count,
+                top_point=source.top_point, top_value=source.top_value, last_best=source.last_best, source=source,
+            )
+
         return Sight(
             stick_angle=found.stick_angle,
             stick_y=found.stick_y,
@@ -598,9 +647,10 @@ class TrainedLadder(_Part):
                 SightLevel(
                     number=level.number, keyhole_centre=level.keyhole_centre, keyhole_extent=level.keyhole_extent,
                     entry_keyhole=level.entry_keyhole, entry_element=level.entry_element,
-                    lit_keyhole=level.lit_keyhole, lit_point=level.lit_point, lit_value=level.lit_value,
                     fired_keyhole=level.fired_keyhole, fired_detector=level.fired_detector, fired_level=level.fired_level,
                     detail_length=level.detail_length, strength=level.strength, peak=level.peak,
+                    lit=summary(level.summary),
+                    pairs=lambda level=level: (level.lit_keyhole, level.lit_point, level.lit_value),
                 )
                 for level in found.levels
             ),
@@ -624,11 +674,30 @@ class TrainedLadder(_Part):
             memory_votes=tuple(float(value) for value in found.verdict.votes),
             primary=None if found.primary is None or self._ladder.primary is None else PrimarySight(
                 points=int(self._ladder.primary.memory.points), detectors=int(self._ladder.primary.detectors.built),
-                lit_stick=found.primary.lit_stick, lit_point=found.primary.lit_point, lit_value=found.primary.lit_value,
                 fired_stick=found.primary.fired_stick, fired_detector=found.primary.fired_detector,
-                fired_level=found.primary.fired_level,
+                fired_level=found.primary.fired_level, lit=summary(found.primary.summary),
+                pairs=lambda primary=found.primary: (primary.lit_stick, primary.lit_point, primary.lit_value),
             ),
+            source=found,
         )
+
+    def log(self, sight: Sight) -> None:
+        """Записать в журнал итог уже пройденного пути картинки (событие `dashboard.see`) — без повторного счёта.
+
+        То же событие пишет `see(картинка, log=True)`. Нужно дашборду: последний кадр штриха уже посчитан, пока кисть
+        вели, — в конце штриха он только пишется в журнал.
+
+        Args:
+            sight: путь картинки от `see` этого цикла.
+
+        Example:
+            >>> sight = ladder.see(picture)
+            >>> ladder.log(sight)
+        """
+        if sight.source is None:
+            raise ValueError("у пути картинки нет системного пути: он получен не от see")
+        with self._session.active():
+            self._ladder.log_sight(sight.source)
 
     def maps(self) -> tuple[LevelMap, ...]:
         """Карты уровней для показа: точки карты, окно обучающей картинки каждой точки, детекторы по слоям (§5, §6.4).

@@ -234,6 +234,48 @@ class CycleReport:
 
 
 @dataclass(frozen=True)
+class LitSummary:
+    """Зажжённые точки карты по окнам картинки — сводка без перечня пар (§6.1; вне статьи: техника счёта и показа).
+
+    У рисунка на каждом уровне сотни тысяч пар «окно — зажжённая точка». Показу и голосам памяти нужна сводка по
+    ним; она считается на видеокарте из таблицы активации «окно × точка», пары с неё не переносятся. Числа те же,
+    что дал бы разбор пар (`SightLevel.lit_keyhole`, `lit_point`, `lit_value`).
+
+    Attributes:
+        point_value: сильнейшая активация каждой точки карты по окнам; 0 — точку никто не зажёг, (P,).
+        point_count: сколько окон зажгли точку, (P,).
+        piece_count: сколько точек зажгло каждое окно (у уровня 0 — каждый штрих), (K,).
+        top_point: сильнейшие точки каждого окна, сильнейшие первыми; при равных активациях — точка с меньшим
+            номером, (K, k), k — `DASHBOARD_LIT_PER_PIECE`.
+        top_value: их активации; 0 — у окна точек меньше k, (K, k).
+        last_best: сильнейшая точка окна, при равных активациях — с большим номером; −1 — точек нет, (K,).
+        source: системная сводка с таблицей активации на устройстве (для `of_point`).
+    """
+
+    point_value: object
+    point_count: object
+    piece_count: object
+    top_point: object
+    top_value: object
+    last_best: object
+    source: object = None
+
+    def of_point(self, point: int) -> tuple[object, object]:
+        """Окна, зажёгшие точку карты, и её активации — по убыванию активации, при равных — меньший номер окна.
+
+        Args:
+            point: номер точки карты (порядок `LevelMap`).
+
+        Returns:
+            (номера окон, активации) — массивы numpy.
+
+        Example:
+            >>> pieces, values = sight.levels[0].lit.of_point(120)
+        """
+        return self.source.of_point(int(point))
+
+
+@dataclass(frozen=True)
 class SightLevel:
     """Что один уровень обученного цикла сделал с новой картинкой: кусочки, зажжённые точки, детекторы, детали.
 
@@ -248,15 +290,18 @@ class SightLevel:
         keyhole_extent: сколько клеток картинки видит окно, (K,).
         entry_keyhole: окно каждого вхождения элемента, (E,).
         entry_element: элемент вхождения: номер углопозиции на уровне 1, номер окна прошлого уровня выше, (E,).
-        lit_keyhole: окно, зажёгшее точку карты, (L,).
-        lit_point: зажжённая точка карты, (L,).
-        lit_value: её активация a_j, (L,).
+        lit_keyhole: окно, зажёгшее точку карты, (L,) — свойство: пары считаются по запросу (`pairs`).
+        lit_point: зажжённая точка карты, (L,) — свойство.
+        lit_value: её активация a_j, (L,) — свойство.
         fired_keyhole: окно, на котором сработал детектор, (R,).
         fired_detector: сработавший детектор, (R,).
         fired_level: его уровень активации E(d), (R,).
         detail_length: длина кода детали, бит.
         strength: уровень активации детали каждого окна — сильнейший сработавший детектор, (K,).
         peak: сильнейший уровень каждого детектора по окнам картинки, единичной длины (§9.3), (D,).
+        lit: сводка зажжённых точек (`LitSummary`) — то же, что в парах `lit_*`, без их разбора; `None` — сводки нет.
+        pairs: зажжённые точки парами: вызов без аргументов отдаёт `(lit_keyhole, lit_point, lit_value)`. У пути
+            одной картинки пары с видеокарты не переносятся, пока их не спросят (вне статьи, техника счёта).
     """
 
     number: int
@@ -264,15 +309,29 @@ class SightLevel:
     keyhole_extent: object
     entry_keyhole: object
     entry_element: object
-    lit_keyhole: object
-    lit_point: object
-    lit_value: object
     fired_keyhole: object
     fired_detector: object
     fired_level: object
     detail_length: int
     strength: object
     peak: object
+    lit: object = None
+    pairs: object = None
+
+    @property
+    def lit_keyhole(self) -> object:
+        """Окно, зажёгшее точку карты, (L,)."""
+        return self.pairs()[0]
+
+    @property
+    def lit_point(self) -> object:
+        """Зажжённая точка карты, (L,)."""
+        return self.pairs()[1]
+
+    @property
+    def lit_value(self) -> object:
+        """Её активация a_j, (L,)."""
+        return self.pairs()[2]
 
 
 @dataclass(frozen=True)
@@ -321,22 +380,38 @@ class PrimarySight:
     Attributes:
         points: сколько точек на первичной карте.
         detectors: сколько детекторов над ней.
-        lit_stick: углопозиция картинки, зажёгшая точку карты, (L,).
-        lit_point: зажжённая точка карты, (L,).
-        lit_value: её активация a_j, (L,).
+        lit_stick: углопозиция картинки, зажёгшая точку карты, (L,) — свойство: пары считаются по запросу (`pairs`).
+        lit_point: зажжённая точка карты, (L,) — свойство.
+        lit_value: её активация a_j, (L,) — свойство.
         fired_stick: углопозиция, на которой сработал детектор, (R,).
         fired_detector: сработавший детектор, (R,).
         fired_level: его уровень активации E(d), (R,).
+        lit: сводка зажжённых точек по штрихам (`LitSummary`, уровень 0 в цикле); `None` — сводки нет.
+        pairs: зажжённые точки парами: вызов без аргументов отдаёт `(lit_stick, lit_point, lit_value)`.
     """
 
     points: int
     detectors: int
-    lit_stick: object
-    lit_point: object
-    lit_value: object
     fired_stick: object
     fired_detector: object
     fired_level: object
+    lit: object = None
+    pairs: object = None
+
+    @property
+    def lit_stick(self) -> object:
+        """Углопозиция картинки, зажёгшая точку карты, (L,)."""
+        return self.pairs()[0]
+
+    @property
+    def lit_point(self) -> object:
+        """Зажжённая точка карты, (L,)."""
+        return self.pairs()[1]
+
+    @property
+    def lit_value(self) -> object:
+        """Её активация a_j, (L,)."""
+        return self.pairs()[2]
 
 
 @dataclass(frozen=True)
@@ -396,6 +471,7 @@ class Sight:
         memory_agreed: сколько уровней назвали эту цифру победителем своих голосов.
         memory_votes: средние по уровням доли голосов за цифры 0…9; все нули — голосов нет.
         primary: уровень 0 — зажжённые точки и детекторы первичной карты (`PrimarySight`); `None` — карты нет.
+        source: системный путь картинки — чтобы записать его в журнал без повторного счёта (`TrainedLadder.log`).
     """
 
     stick_angle: object
@@ -414,6 +490,7 @@ class Sight:
     memory_agreed: int = 0
     memory_votes: tuple[float, ...] = ()
     primary: "PrimarySight | None" = None
+    source: object = None
 
 
 @dataclass(frozen=True)

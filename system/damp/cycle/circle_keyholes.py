@@ -28,14 +28,37 @@ class CircleKeyholePlan:
             return None
         return int(value)
 
-    @staticmethod
-    def _cell_radius(level: int) -> float:
+    # Настройки, которые читает CircleAngleCoder.from_settings: по их значениям помнятся радиусы слоёв кодера. Список
+    # стережёт тест (tests/test_circle_keyhole_radii.py): новая настройка кодера без записи здесь — его провал.
+    CODER_SETTINGS = (
+        "CIRCLE_CODE_LENGTH", "CIRCLE_ANGLE_STEP", "CIRCLE_ANGLE_PERIOD", "CIRCLE_EXTRA_LAYERS", "CIRCLE_ATOM_STICK",
+        "CIRCLE_ATOM_NEAREST", "CIRCLE_NEIGHBOURS", "CIRCLE_POSITION_BITS", "CIRCLE_RANDOM_SEED", "CIRCLE_MIDLINE_LEVEL",
+        "CIRCLE_MIDLINE_ROUNDS", "CIRCLE_MIDLINE_SPLIT", "CIRCLE_LAYER_BITS_STEP", "CIRCLE_ANGLE_DETECTORS",
+        "CIRCLE_PLACE_OVERLAP", "CIRCLE_ANGLE_OVERLAP", "CIRCLE_PLACE_SKIP_LOWEST",
+    )
+    _layer_radii: "dict[tuple, tuple[float, ...]]" = {}
+
+    @classmethod
+    def _coder_radii(cls) -> "tuple[float, ...]":
+        """Радиусы кругов кодера по уровням (пиксели) при нынешних настройках CIRCLE_* (вне статьи, техника счёта).
+
+        Кодер строится один раз на набор значений настроек: его случайные таблицы бит радиусу не нужны, а спрашивают
+        радиус на каждом окне уровня — у одного рисунка дашборда кодер создавался 29 раз (0.3 с из 0.8 с пути
+        рисунка, замер 2026-12-08). Числа те же: это те же layer.radius того же кодера."""
+        key = tuple(getattr(settings, name) for name in cls.CODER_SETTINGS)
+        found = cls._layer_radii.get(key)
+        if found is None:
+            found = cls._layer_radii[key] = tuple(float(layer.radius) for layer in CircleAngleCoder.from_settings().layers)
+        return found
+
+    @classmethod
+    def _cell_radius(cls, level: int) -> float:
         """Радиус круга кодера уровня level в клетках сетки штрихов (как места элементов, CircleAngleCoder.atom_rows)."""
-        coder = CircleAngleCoder.from_settings()
-        if not 0 <= int(level) < len(coder.layers):
-            raise ValueError(f"LADDER_KEYHOLE_CIRCLES_FROM: у кодера кругов уровни 0…{len(coder.layers) - 1}, а не {level}")
+        layers = cls._coder_radii()
+        if not 0 <= int(level) < len(layers):
+            raise ValueError(f"LADDER_KEYHOLE_CIRCLES_FROM: у кодера кругов уровни 0…{len(layers) - 1}, а не {level}")
         scale = float(settings.MNIST_SOBEL_UPSCALE) if settings.MNIST_SOBEL_UPSCALE_ENABLED else 1.0
-        return float(coder.layers[int(level)].radius) * scale / float(settings.MNIST_PATCH_SIZE)
+        return layers[int(level)] * scale / float(settings.MNIST_PATCH_SIZE)
 
     @classmethod
     def radii(cls) -> "tuple[float, ...] | None":
