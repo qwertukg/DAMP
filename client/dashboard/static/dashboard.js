@@ -34,6 +34,8 @@ const S = {
   // Запросы рисунка: сколько в пути, номер последнего отправленного и последнего показанного, время круга (мс),
   // сколько запросов идёт сразу (готовых рабочих процессов сервера), моменты последних обновлений.
   inflight: 0, sequence: 0, applied: 0, lastSend: 0, round: 150, parallel: 1, workers: null, updates: [],
+  // Выбор карты: снимки из папки загруженного (/api/snapshots) и имя снимка, который сейчас грузится.
+  snapshots: null, switching: null, snapError: null,
 };
 
 // ================================================================== данные
@@ -522,7 +524,7 @@ function schedule(final) {
 }
 
 function pump() {
-  if (!S.dirty) return;
+  if (!S.dirty || S.switching) return;  // карта меняется: рисунок уйдёт через новую карту (switchSnapshot)
   clearTimeout(S.pumpTimer);
   const parallel = Math.max(1, S.parallel || 1);
   if (S.inflight >= parallel) return;  // свободного места нет: рисунок уйдёт, когда вернётся ответ
@@ -1541,9 +1543,10 @@ function stepEvents(entry) {
 }
 
 function renderStatus() {
+  if (S.switching) return;  // идёт смена карты: в строке состояния — её ход
   const m = S.model, levels = m.levels.length;
   const views = m.train > m.originals ? ` и их виды — ${m.train} обучающих картинок` : " без видов";
-  $("status").textContent = `цикл: ${m.originals} цифр MNIST${views} · уровней ${levels} · ` +
+  $("status").textContent = snapshotNote() + `цикл: ${m.originals} цифр MNIST${views} · уровней ${levels} · ` +
     `карты ${m.levels.map(L => L.points).join(" / ")} точек · детекторов ${m.levels.map(L => L.count).join(" / ")} · читатель λ = ${m.decay}` +
     (S.sight ? ` · путь рисунка ${Math.round(S.sight.ms)} мс` : "") + rateNote();
   const maxLayers = Math.max(...m.levels.map(L => L.thresholds.length));
@@ -1579,6 +1582,85 @@ function glowFrame() {
   if (performance.now() - S.flashAt < 900) S.glow = requestAnimationFrame(glowFrame);
 }
 
+// ================================================================== выбор карты: снимки обученного цикла
+// Дашборд, запущенный из снимка (--load), даёт выбрать другой снимок той же папки: сервер меняет цикл без
+// перезапуска, страница берёт новую модель и заново считает то, что нарисовано. Снимок сверяется на сервере при
+// первой загрузке в этом запуске, повторно — нет.
+async function loadSnapshots() {
+  try {
+    const answer = await (await fetch("/api/snapshots")).json();
+    if (answer.ok) { S.snapshots = answer; renderSnapshots(); render(); }
+  } catch (error) { /* без выбора карты */ }
+}
+
+function snapshotTitle(item) {
+  const other = S.snapshots && item.version !== S.snapshots.version ? ` · записан версией ${item.version}` : "";
+  return `${item.name} · ${item.pictures} картинок · уровней ${item.levels}${other}`;
+}
+
+function renderSnapshots() {
+  const list = S.snapshots, box = $("snapBox"), select = $("snapshot");
+  if (!list || !list.items.length) { box.hidden = true; return; }
+  box.hidden = false;
+  select.innerHTML = "";
+  for (const item of list.items) {
+    const option = document.createElement("option");
+    option.value = item.name;
+    option.textContent = snapshotTitle(item);
+    option.title = [item.label, `версия ${item.version}`, item.commit && `коммит ${item.commit}`, item.created, `${item.megabytes} МБ`]
+      .filter(Boolean).join(" · ");
+    select.appendChild(option);
+  }
+  select.value = S.switching || list.current;
+  select.disabled = !list.enabled || Boolean(S.switching);
+  box.classList.toggle("loading", Boolean(S.switching));
+  box.title = list.enabled ? "Снимок обученного цикла из той же папки, что и загруженный" : list.reason;
+}
+
+// Сверка загруженной карты — в начале строки состояния (имя карты — в списке рядом); не сменилась — причина.
+function snapshotNote() {
+  const list = S.snapshots;
+  if (!list || !list.current) return "";
+  const item = list.items.find(entry => entry.name === list.current);
+  const check = item && item.check && item.check.control ? `сверка ${item.check.same} из ${item.check.control}` : "";
+  const warn = item && item.check && item.check.same !== item.check.control ? " — ВНИМАНИЕ: ответы не совпали" : "";
+  const failed = S.snapError ? `карта не сменилась: ${S.snapError} · ` : "";
+  return failed + (check ? `${check}${warn} · ` : "");
+}
+
+async function switchSnapshot(name) {
+  if (S.switching || !S.snapshots || name === S.snapshots.current) return;
+  S.switching = name;
+  S.applied = ++S.sequence;  // ответы прежней карты, что ещё в пути, отбрасываются
+  renderSnapshots();
+  const checked = (S.snapshots.items.find(item => item.name === name) || {}).check;
+  $("status").textContent = `загружаю карту ${name}` + (checked ? " (сверена раньше — без сверки)…" :
+    " и сверяю ответы на картинках t10k — 1–2 минуты…");
+  try {
+    const answer = await (await fetch("/api/load", {method: "POST", body: JSON.stringify({name})})).json();
+    if (!answer.ok) throw new Error(answer.error);
+    const raw = await (await fetch("/api/model")).json();
+    S.snapshots = answer;
+    S.snapError = null;
+    $("status").title = "";
+    S.model = prepareModel(raw);
+    S.sight = null; S.hover = null; S.pin = null; S.previous = []; S.flash = []; S.sprites = null; S.flashAt = 0;
+    S.switching = null;
+    buildCards();
+    renderSnapshots();
+    render();
+    if (DRAW.strokes.length || S.example) changed(true);  // нарисованное — через новую карту
+  } catch (error) {
+    S.switching = null;
+    renderSnapshots();
+    S.snapError = error.message;  // держится в строке состояния до следующей смены карты
+    $("status").textContent = snapshotNote();
+    $("status").title = error.message;  // причина длинная: целиком — при наведении
+    // Ответы, что были в пути, отброшены при начале смены: нарисованное — заново, через прежнюю карту.
+    if (DRAW.strokes.length || S.example) schedule(true); else pump();
+  }
+}
+
 // ================================================================== старт
 async function start() {
   try {
@@ -1592,6 +1674,8 @@ async function start() {
   drawPad();
   render();
   watchWorkers();
+  $("snapshot").addEventListener("change", event => switchSnapshot(event.target.value));
+  loadSnapshots();
   const asked = new URLSearchParams(location.search);
   S.wishPin = asked.get("pin");
   if (asked.has("example")) loadExample();

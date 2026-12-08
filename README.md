@@ -1,6 +1,6 @@
 # DAMP: разреженные коды, раскладка и цикл уровней на MNIST
 
-**Версия 0.13.10** · [журнал версий](CHANGELOG.md) · [сверка со статьёй](docs/ARTICLE_COMPLIANCE.md) · [ход подбора](docs/TUNING.md) · [сходимость верха](docs/CONVERGENCE.md) · [скорость](docs/SPEEDUP.md) · [таблица прогонов](docs/RUNS.md)
+**Версия 0.13.11** · [журнал версий](CHANGELOG.md) · [сверка со статьёй](docs/ARTICLE_COMPLIANCE.md) · [ход подбора](docs/TUNING.md) · [сходимость верха](docs/CONVERGENCE.md) · [скорость](docs/SPEEDUP.md) · [таблица прогонов](docs/RUNS.md)
 
 Реализация DAMP по статье [DAMP](docs/DAMP.pdf) и её [продолжению](docs/DAMP_continuation.md). Проверка — на MNIST: весь обучающий набор, 60 000 картинок, проходит все уровни.
 
@@ -68,6 +68,7 @@
   - [Функции API по этапам](#функции-api-по-этапам)
   - [Документация API](#документация-api)
 - [Живой дашборд](#живой-дашборд)
+  - [Снимок: дашборд без обучения](#снимок-дашборд-без-обучения)
 - [Рисунки README](#рисунки-readme)
 - [Кеш](#кеш)
 - [Логирование](#логирование)
@@ -123,6 +124,7 @@ system/damp/
 ├── decode/                 # этап 7: читатель, голоса памяти, отклики уровней, чистота слияния; эталоны и стенд bench
 ├── figures/                # рисунки команды figures, вкладки Rerun
 ├── rows_on_disk.py         # коды окон уровня во временном файле (большие наборы)
+├── snapshot.py             # граф объектов на диске без pickle: снимок обученного цикла
 ├── settings.py, cache.py, environment.py, logging.py, article_refs.py
 tools/
 ├── tuning/                 # стенд подбора: прогонщик доски, опора (base.json), журнал прогонов, разборы верха (top/)
@@ -741,7 +743,7 @@ python client/run.py bench --count 600 --sets 5 --validation 100 --test 100
 | Команда | Что делает | Ключи |
 |---|---|---|
 | `python client/run.py ladder` | цикл уровней и распознавание (этапы 1–7); готовые шаги — из [кеша](#кеш) | `--count`, `--limit`, `--split`, `--verify-cache` |
-| `python client/run.py dashboard` | [живой дашборд](#живой-дашборд), http://127.0.0.1:8765/ | `--count`, `--map-points`, `--port`, `--no-browser`, `--snapshot ФАЙЛ` |
+| `python client/run.py dashboard` | [живой дашборд](#живой-дашборд), http://127.0.0.1:8765/; `--save` / `--load` — [снимок без обучения](#снимок-дашборд-без-обучения) | `--count`, `--map-points`, `--port`, `--no-browser`, `--snapshot ФАЙЛ`, `--save ПАПКА`, `--load ПАПКА`, `--workers` |
 | `python client/run.py bench` | честное сравнение DAMP, kNN и CNN | `--count`, `--sets`, `--validation`, `--test`, `--map-points`, `--methods`, `--augment` |
 | `python client/run.py figures` | рисунки команды в `docs/`, снимок дашборда; `--rerun` — вкладки Rerun | `--rerun`, `--pinwheels` (только тесты пинвила и гиперпинвила) |
 | `python client/run.py layout` | один проход без цикла: раскладка, детекторы, база эмбеддингов | `--count`, `--label`, `--activation-samples`, `--rebuild`, `--layout-only` |
@@ -823,85 +825,87 @@ damp.recognition.vote(elements)                      # этап 7: голосо�
 
 | | Функция | Что делает | Возвращает |
 |---|---|---|---|
-| 🧩 | [`digits(train, test=0, split="test", shifts=(), train_views=None)`](client/damp_api/stages.py#L97) | цифры MNIST со штрихами: обучающие и их сдвинутые виды (§7.1.4; `None` — `LADDER_TRAIN_VIEWS`), затем проверочные и их сдвиги | `Digits` |
-| ▶️ | [`of_image(картинка)`](client/damp_api/stages.py#L124) | штрихи картинки 28×28 | список `Stimulus` |
-| ▶️ | [`sketch(цифра)`](client/damp_api/stages.py#L143) | цифра из линий её штрихов в окне Rerun | — |
-| ▶️ | [`contour_table()`](client/damp_api/stages.py#L178) | таблица: цифры 0…9 из штрихов | путь к картинке |
+| 🧩 | [`digits(train, test=0, split="test", shifts=(), train_views=None)`](client/damp_api/stages.py#L100) | цифры MNIST со штрихами: обучающие и их сдвинутые виды (§7.1.4; `None` — `LADDER_TRAIN_VIEWS`), затем проверочные и их сдвиги | `Digits` |
+| ▶️ | [`of_image(картинка)`](client/damp_api/stages.py#L127) | штрихи картинки 28×28 | список `Stimulus` |
+| ▶️ | [`sketch(цифра)`](client/damp_api/stages.py#L146) | цифра из линий её штрихов в окне Rerun | — |
+| ▶️ | [`contour_table()`](client/damp_api/stages.py#L181) | таблица: цифры 0…9 из штрихов | путь к картинке |
 
 **Этап 2. Первичное кодирование ↻** — `damp.coding`
 
 | | Функция | Что делает | Возвращает |
 |---|---|---|---|
-| 🧩 | [`sticks(digits)`](client/damp_api/stages.py#L240) | код наклона каждого штриха — элементы уровня 0 | `Elements` |
-| 🧩 | [`keyholes(keyholes)`](client/damp_api/stages.py#L255) | код каждого окна: что в нём и где (П.4–П.7) | `KeyholeCodes` |
-| ▶️ | [`encode(угол, x, y)`](client/damp_api/stages.py#L275) | код стимула первичным кодером команды `layout` | `Code` |
-| ▶️ | [`detectors_picture()`](client/damp_api/stages.py#L291) | картинка детекторов кодера: кольца угла, полосы X и Y | путь к картинке |
+| 🧩 | [`sticks(digits)`](client/damp_api/stages.py#L243) | код наклона каждого штриха — элементы уровня 0 | `Elements` |
+| 🧩 | [`keyholes(keyholes)`](client/damp_api/stages.py#L258) | код каждого окна: что в нём и где (П.4–П.7) | `KeyholeCodes` |
+| ▶️ | [`encode(угол, x, y)`](client/damp_api/stages.py#L278) | код стимула первичным кодером команды `layout` | `Code` |
+| ▶️ | [`detectors_picture()`](client/damp_api/stages.py#L294) | картинка детекторов кодера: кольца угла, полосы X и Y | путь к картинке |
 
 **Этап 3. Раскладка** — `damp.layout`
 
 | | Функция | Что делает | Возвращает |
 |---|---|---|---|
-| 🧩 | [`memory(codes, map_points=None)`](client/damp_api/stages.py#L334) | карта памяти уровня из кодов окон обучающих картинок (§5) | `Memory` |
-| ▶️ | [`build(count)`](client/damp_api/stages.py#L355) | проход без цикла: раскладка всех штрихов `count` цифр | `LayoutSummary` |
-| ▶️ | [`pinwheel()`](client/damp_api/stages.py#L370) | тест пинвила: 360 кодов угла на каждое из 2 × 2 мест | `PinwheelReport` |
-| ▶️ | [`hyperpinwheel()`](client/damp_api/stages.py#L383) | эталонный тест гиперпинвила: 4 × 4 мест × 360 углов при перекрытиях детекторов угла 0.7…0.9 (стандартный); `quick=True` — только 0.785 (быстрый) | по `PinwheelReport` на перекрытие |
+| 🧩 | [`memory(codes, map_points=None)`](client/damp_api/stages.py#L337) | карта памяти уровня из кодов окон обучающих картинок (§5) | `Memory` |
+| ▶️ | [`build(count)`](client/damp_api/stages.py#L358) | проход без цикла: раскладка всех штрихов `count` цифр | `LayoutSummary` |
+| ▶️ | [`pinwheel()`](client/damp_api/stages.py#L373) | тест пинвила: 360 кодов угла на каждое из 2 × 2 мест | `PinwheelReport` |
+| ▶️ | [`hyperpinwheel()`](client/damp_api/stages.py#L386) | эталонный тест гиперпинвила: 4 × 4 мест × 360 углов при перекрытиях детекторов угла 0.7…0.9 (стандартный); `quick=True` — только 0.785 (быстрый) | по `PinwheelReport` на перекрытие |
 
 **Этап 4. Детекторы и активации** — `damp.detectors`
 
 | | Функция | Что делает | Возвращает |
 |---|---|---|---|
-| 🧩 | [`build(memory)`](client/damp_api/stages.py#L449) | детекторы над картой по слоям порогов (§6.4) | `MapDetectors` |
-| 🧩 | [`detectors.fire(codes)`](client/damp_api/parts.py#L388) | какие детекторы сработали на каждом окне (§6.5) | `Firing` |
+| 🧩 | [`build(memory)`](client/damp_api/stages.py#L452) | детекторы над картой по слоям порогов (§6.4) | `MapDetectors` |
+| 🧩 | [`detectors.fire(codes)`](client/damp_api/parts.py#L400) | какие детекторы сработали на каждом окне (§6.5) | `Firing` |
 
 **Этап 5. Эмбеддинги** — `damp.embeddings`
 
 | | Функция | Что делает | Возвращает |
 |---|---|---|---|
-| 🧩 | [`details(firing)`](client/damp_api/stages.py#L492) | код детали каждого окна по сработавшим детекторам; детали — элементы следующего уровня | `Elements` |
-| ▶️ | [`build(count)`](client/damp_api/stages.py#L511) | проход без цикла: раскладка, детекторы и база эмбеддингов | `LayoutSummary` |
+| 🧩 | [`details(firing)`](client/damp_api/stages.py#L495) | код детали каждого окна по сработавшим детекторам; детали — элементы следующего уровня | `Elements` |
+| ▶️ | [`build(count)`](client/damp_api/stages.py#L514) | проход без цикла: раскладка, детекторы и база эмбеддингов | `LayoutSummary` |
 
 **Этап 6. Цикл ↺** — `damp.cycle`
 
 | | Функция | Что делает | Возвращает |
 |---|---|---|---|
-| 🧩 | [`level0(elements, map_points=None)`](client/damp_api/stages.py#L554) | уровень 0 — первичная раскладка штрихов: окно на штрихе, память, детекторы; штрихи с выученными кодами (`LADDER_LEVEL0`) | `Elements` |
-| 🧩 | [`keyholes(elements)`](client/damp_api/stages.py#L590) | окна внимания следующего уровня: окно на каждом элементе, растёт от уровня к уровню (П.2, П.3) | `Keyholes` |
-| 🧩 | [`step(elements)`](client/damp_api/stages.py#L619) | весь проход уровня разом: окна → коды → память → детекторы → срабатывания → детали | `Level` |
-| 🧩 | [`covers(level)`](client/damp_api/stages.py#L644) | окно уровня уже видит цифру целиком — цикл окончен | `True` / `False` |
-| 🧩 | [`trained(train=None, map_points=None, decay=None)`](client/damp_api/stages.py#L656) | обученный цикл и линейный читатель: по ним идёт любая новая картинка — путь тот же, что у картинки прогона, цифра в цифру ([дашборд](#живой-дашборд)) | `TrainedLadder` |
-| ▶️ | [`run(train, test)`](client/damp_api/stages.py#L686) | весь цикл с мерками уровней (команда `ladder`) | `CycleReport` |
+| 🧩 | [`level0(elements, map_points=None)`](client/damp_api/stages.py#L557) | уровень 0 — первичная раскладка штрихов: окно на штрихе, память, детекторы; штрихи с выученными кодами (`LADDER_LEVEL0`) | `Elements` |
+| 🧩 | [`keyholes(elements)`](client/damp_api/stages.py#L593) | окна внимания следующего уровня: окно на каждом элементе, растёт от уровня к уровню (П.2, П.3) | `Keyholes` |
+| 🧩 | [`step(elements)`](client/damp_api/stages.py#L622) | весь проход уровня разом: окна → коды → память → детекторы → срабатывания → детали | `Level` |
+| 🧩 | [`covers(level)`](client/damp_api/stages.py#L647) | окно уровня уже видит цифру целиком — цикл окончен | `True` / `False` |
+| 🧩 | [`trained(train=None, map_points=None, decay=None)`](client/damp_api/stages.py#L659) | обученный цикл и линейный читатель: по ним идёт любая новая картинка — путь тот же, что у картинки прогона, цифра в цифру ([дашборд](#живой-дашборд)) | `TrainedLadder` |
+| 🧩 | [`load(path, check=None)`](client/damp_api/stages.py#L689) | обученный цикл из снимка (`TrainedLadder.save`) без обучения, с настройками снимка и сверкой ответов на картинках t10k | `TrainedLadder` |
+| 🧩 | [`snapshots(folder)`](client/damp_api/stages.py#L723) | снимки обученного цикла в папке (вложенные папки со `snapshot.json`) — без загрузки: по этому списку дашборд даёт выбрать карту | по `SnapshotReport` на снимок |
+| ▶️ | [`run(train, test)`](client/damp_api/stages.py#L754) | весь цикл с мерками уровней (команда `ladder`) | `CycleReport` |
 
 **Этап 7. Распознавание** — `damp.recognition`
 
 | | Функция | Что делает | Возвращает |
 |---|---|---|---|
-| 🧩 | [`by_response(firing)`](client/damp_api/stages.py#L796) | ответ по отклику уровня: какие детекторы сработали на окнах картинки | доля верных `{k: …}` |
-| 🧩 | [`vote(details)`](client/damp_api/stages.py#L823) | ответ голосованием деталей: каждая голосует классами похожих обучающих | доля верных `{k: …}` |
-| 🧩 | [`linear(firings, decays=None)`](client/damp_api/stages.py#L744) | линейный читатель (§9.3): один слой softmax над самыми сильными уровнями активации детекторов уровней 1…k | доля верных `{λ: …}` |
-| ▶️ | [`evaluate(count)`](client/damp_api/stages.py#L941) | проход без цикла: точность на проверочных | `Evaluation` |
-| ▶️ | [`predict(файл, count)`](client/damp_api/stages.py#L962) | проход без цикла: цифра на картинке | `Prediction` |
-| ▶️ | [`predict_dataset(count)`](client/damp_api/stages.py#L981), [`calibrate(count)`](client/damp_api/stages.py#L1002) | точность с журналом ответов; подбор температуры softmax | `Evaluation`; (температура, точность) |
-| ▶️ | [`bench(train, sets, validation, test, map_points, methods, augment)`](client/damp_api/stages.py#L845) | честное сравнение DAMP, kNN и CNN: select/report/test, интервалы по наборам (команда `bench`) | `BenchReport` |
+| 🧩 | [`by_response(firing)`](client/damp_api/stages.py#L864) | ответ по отклику уровня: какие детекторы сработали на окнах картинки | доля верных `{k: …}` |
+| 🧩 | [`vote(details)`](client/damp_api/stages.py#L891) | ответ голосованием деталей: каждая голосует классами похожих обучающих | доля верных `{k: …}` |
+| 🧩 | [`linear(firings, decays=None)`](client/damp_api/stages.py#L812) | линейный читатель (§9.3): один слой softmax над самыми сильными уровнями активации детекторов уровней 1…k | доля верных `{λ: …}` |
+| ▶️ | [`evaluate(count)`](client/damp_api/stages.py#L1009) | проход без цикла: точность на проверочных | `Evaluation` |
+| ▶️ | [`predict(файл, count)`](client/damp_api/stages.py#L1030) | проход без цикла: цифра на картинке | `Prediction` |
+| ▶️ | [`predict_dataset(count)`](client/damp_api/stages.py#L1049), [`calibrate(count)`](client/damp_api/stages.py#L1070) | точность с журналом ответов; подбор температуры softmax | `Evaluation`; (температура, точность) |
+| ▶️ | [`bench(train, sets, validation, test, map_points, methods, augment)`](client/damp_api/stages.py#L913) | честное сравнение DAMP, kNN и CNN: select/report/test, интервалы по наборам (команда `bench`) | `BenchReport` |
 
-**Рисунки** — `damp.figures`: [`readme()`](client/damp_api/stages.py#L1030) — все рисунки README, [`structure()`](client/damp_api/stages.py#L1040) — только схема устройства проекта, `pinwheels()` — только рисунки тестов пинвила и гиперпинвила.
+**Рисунки** — `damp.figures`: [`readme()`](client/damp_api/stages.py#L1098) — все рисунки README, [`structure()`](client/damp_api/stages.py#L1108) — только схема устройства проекта, `pinwheels()` — только рисунки тестов пинвила и гиперпинвила.
 
 **Кеш шагов** — `damp.cache`: `summary()` — записи и место по шагам, `clear(шаг)` — очистить шаг или весь кеш, `size()` — байт на диске.
 
-**Сам `Damp`**: [`Damp(config=None, *, changes=None)`](client/damp_api/damp.py#L99) — подключиться; [`with_settings(ИМЯ=значение)`](client/damp_api/damp.py#L117) — тот же `Damp` со своими настройками; [`settings["ИМЯ"]`](client/damp_api/damp.py#L35) — значение настройки; [`stages`](client/damp_api/damp.py#L140) — этапы по порядку; [`version`](client/damp_api/damp.py#L135) — версия.
+**Сам `Damp`**: [`Damp(config=None, *, changes=None)`](client/damp_api/damp.py#L99) — подключиться; [`with_settings(ИМЯ=значение)`](client/damp_api/damp.py#L138) — тот же `Damp` со своими настройками; [`settings["ИМЯ"]`](client/damp_api/damp.py#L35) — значение настройки; [`stages`](client/damp_api/damp.py#L161) — этапы по порядку; [`version`](client/damp_api/damp.py#L156) — версия; [`from_snapshot(папка)`](client/damp_api/damp.py#L118) — `Damp` с настройками счёта снимка.
 
 **Что можно узнать у результатов кубиков**
 
 | Часть | Что это | Главное |
 |---|---|---|
-| [`Digits`](client/damp_api/parts.py#L75) | цифры прогона | `pictures`, `train`, `test`, `groups`, `labels`, `sticks`; [`picture(i)`](client/damp_api/parts.py#L138) — картинка, цифра и её штрихи |
-| [`Elements`](client/damp_api/parts.py#L157) | элементы уровня: штрихи или детали | `level`, `count`, `code_length`, `distinct_codes`, `ones`, `per_picture` |
-| [`Keyholes`](client/damp_api/parts.py#L200) | окна внимания уровня | `level`, `count`, `radius`, `keyhole_radius` (средний радиус окна, клеток), `picture_seen`, `per_picture`, `elements_per_keyhole` |
-| [`KeyholeCodes`](client/damp_api/parts.py#L253) | коды окон | `count`, `length`, `place_length`, `content_length`, `ones` |
-| [`Memory`](client/damp_api/parts.py#L294) | карта памяти уровня | `points`, `width`, `height`, `same_label`, `merge` (чистота слияния); [`release()`](client/damp_api/parts.py#L339) — освободить видеокарту |
-| [`MapDetectors`](client/damp_api/parts.py#L357) | детекторы над картой | `count`, `layers`, `activation_threshold`; [`fire(codes)`](client/damp_api/parts.py#L388) |
-| [`Firing`](client/damp_api/parts.py#L407) | срабатывания | `keyholes`, `fired`, `per_keyhole`, `silent` |
-| [`Level`](client/damp_api/parts.py#L446) | проход уровня целиком | `number`, `keyholes`, `codes`, `memory`, `detectors`, `firing`, `details` |
-| [`TrainedLadder`](client/damp_api/parts.py#L473) | обученный цикл и читатель (дашборд) | `levels`, `train_pictures`, `decay`; [`see(картинка)`](client/damp_api/parts.py#L511) → `Sight`; [`maps()`](client/damp_api/parts.py#L575) → `LevelMap` по уровням; [`sticks()`](client/damp_api/parts.py#L646) → `TrainingSticks` |
+| [`Digits`](client/damp_api/parts.py#L87) | цифры прогона | `pictures`, `train`, `test`, `groups`, `labels`, `sticks`; [`picture(i)`](client/damp_api/parts.py#L150) — картинка, цифра и её штрихи |
+| [`Elements`](client/damp_api/parts.py#L169) | элементы уровня: штрихи или детали | `level`, `count`, `code_length`, `distinct_codes`, `ones`, `per_picture` |
+| [`Keyholes`](client/damp_api/parts.py#L212) | окна внимания уровня | `level`, `count`, `radius`, `keyhole_radius` (средний радиус окна, клеток), `picture_seen`, `per_picture`, `elements_per_keyhole` |
+| [`KeyholeCodes`](client/damp_api/parts.py#L265) | коды окон | `count`, `length`, `place_length`, `content_length`, `ones` |
+| [`Memory`](client/damp_api/parts.py#L306) | карта памяти уровня | `points`, `width`, `height`, `same_label`, `merge` (чистота слияния); [`release()`](client/damp_api/parts.py#L351) — освободить видеокарту |
+| [`MapDetectors`](client/damp_api/parts.py#L369) | детекторы над картой | `count`, `layers`, `activation_threshold`; [`fire(codes)`](client/damp_api/parts.py#L400) |
+| [`Firing`](client/damp_api/parts.py#L419) | срабатывания | `keyholes`, `fired`, `per_keyhole`, `silent` |
+| [`Level`](client/damp_api/parts.py#L458) | проход уровня целиком | `number`, `keyholes`, `codes`, `memory`, `detectors`, `firing`, `details` |
+| [`TrainedLadder`](client/damp_api/parts.py#L485) | обученный цикл и читатель (дашборд) | `levels`, `train_pictures`, `decay`; [`see(картинка)`](client/damp_api/parts.py#L569) → `Sight`; [`maps()`](client/damp_api/parts.py#L633) → `LevelMap` по уровням; [`sticks()`](client/damp_api/parts.py#L704) → `TrainingSticks`; [`save(папка)`](client/damp_api/parts.py#L514) → `SnapshotReport`; `snapshot` — снимок, из которого загружен; [`release()`](client/damp_api/parts.py#L541) — освободить видеокарту (память строится заново при следующем `see`) |
 | **Итого** | 9 частей; все держат системные объекты внутри и отдают простые значения | |
 
 **Что можно узнать у отчёта стенда** (`damp.recognition.bench`, `damp_api/reports.py`): `BenchReport` (весь отчёт: методы, уровни, наборы, путь к JSON, разрыв DAMP − CNN), `BenchMethod` (метод и аугментация), `BenchScore` (точность по наборам и интервал), `BenchRobustness` (устойчивость к сдвигу), `BenchLevel` (мерки уровня DAMP) — все простые значения.
@@ -943,9 +947,68 @@ python client/run.py dashboard --count 2000    # больше цифр
 | Ответ | вероятности цифр 0…9 по читателю | — |
 | Уровень | рисунок с кусочками (цвет — сила детали), числа уровня, карта: цвет точки — цифра, белые — совпадения с рисунком, круги — детекторы | навести — окно кусочка, щёлкнуть — выбрать; колесо — приблизить |
 | След | по полю на уровень: выбранное, из чего собрано и куда вошло | колесо, двойной щелчок |
+| Карта (в шапке; дашборд запущен из снимка) | какой снимок обученного цикла загружен и его сверка | список: другой снимок той же папки — [выбор карты](#выбор-карты-на-странице) |
 | **Итого** | холст, ответ, по три панели на уровень, след | |
 
-Сервер (`client/dashboard/server.py`) обучает цикл кубиком `damp.cycle.trained()` — тот же цикл, что у прогона, поэтому у цифры MNIST путь тот же, цифра в цифру (`tests/test_trained_ladder.py`). Дашборд читает `config.toml`, а не опору стенда; рисунки посреди штриха считают `DASHBOARD_WORKERS` = 2 рабочих процесса.
+Сервер (`client/dashboard/server.py`) обучает цикл кубиком `damp.cycle.trained()` — тот же цикл, что у прогона, поэтому у цифры MNIST путь тот же, цифра в цифру (`tests/test_trained_ladder.py`). Дашборд читает `config.toml`, а не опору стенда (опора — `python tools/tuning/dashboard_base.py [зерно] [картинок]` или `run <номер прогона>`); рисунки посреди штриха считают `DASHBOARD_WORKERS` = 2 рабочих процесса.
+
+### Снимок: дашборд без обучения
+
+Обученный цикл сохраняется в папку и запускается из неё без обучения — на своей машине или у коллеги.
+
+```powershell
+# у себя: обучить (готовые шаги — из кеша) и записать снимок
+python client/run.py dashboard --save data/dashboard/trained-0.13.11-600     # DASHBOARD_TRAIN = 600, настройки config.toml
+$env:DAMP_CONFIG = 'data/variants-2026-12-04/growth/tune3/cfg/fav-l0.toml'    # другой файл настроек — вариант подбора
+python client/run.py dashboard --save data/dashboard/trained-0.13.11-600-fav-l0 --workers 0
+python tools/tuning/dashboard_base.py run 1553 --save data/dashboard/trained-1553   # на настройках прогона стенда
+
+# у себя или у коллеги: запуск из снимка, без обучения
+python client/run.py dashboard --load data/dashboard/trained-0.13.11-600
+```
+
+```text
+trained-0.13.11-600/
+├── snapshot.json   # подпись, версия DAMP, коммит, все настройки счёта, ответы сверки (первые 100 картинок MNIST t10k)
+├── graph.json      # граф объектов обученного цикла: уровень 0 и уровни цикла, карты, детекторы, читатель, голоса памяти
+└── arrays.npz      # все массивы графа (без pickle)
+```
+
+- **Что нужно коллеге:** репозиторий на том же коммите, окружение проекта (PyTorch с CUDA, numpy, scipy, numba), папка снимка. MNIST скачается сам. Кеш и стенд не нужны: загрузка не учит цикл, а путь рисунка идёт мимо кеша (`CACHE.bypassed`). Передавать удобнее архивом — `trained-0.13.11-600.zip`, 207 МБ вместо 359 МБ папки; в git снимок не кладётся (`data/` в `.gitignore`, у GitHub предел 100 МБ на файл).
+- **Снимок читается кодом того же коммита.** Снимки ниже, записанные в ветке `tuning-250-detectors`, на коде main не проверялись.
+- **Настройки** счёта берутся из снимка, из своего `config.toml` — только машина и страница (`DASHBOARD_*`, `LOG_*`, `CACHE_*`, `RERUN_*`, `FIGURE_*`, `README_FIGURES_*`, `BENCH_*`).
+- **Сверка.** При записи цикл отвечает на первые 100 картинок t10k; при загрузке — ещё раз, ответы сравниваются до бита: класс, вероятности читателя, вердикт памяти. Разошлись — в выводе «ВНИМАНИЕ» и предупреждение `cycle.snapshot.check.warning` в журнале: другой коммит или версии библиотек.
+- **Рабочие процессы** со снимком по умолчанию не поднимаются (`--workers 0`): каждая копия цикла держит свою видеопамять.
+- **Консоль.** Когда всё загружено и порт слушается, команда пишет отдельной строкой `dashboard: ГОТОВО — … Страница: http://127.0.0.1:8765/`; о смене карты и о рабочих процессах — тоже строками `dashboard: …`. Кеш шагов со снимком выключен (`CACHE_ENABLED` — только для этого запуска): снимок запускается и там, где диска из `CACHE_DIR` нет.
+- **Запись** не меняет цикл: перед ней освобождается видеокарта, кеши строятся заново при следующем рисунке (тест `tests/test_snapshot.py`: исходный, записанный и загруженный цикл ведут картинки цифра в цифру).
+
+| Снимок | Код | Картинок | Размер: папка / zip | Запись | Загрузка со сверкой |
+|---|---|---|---|---|---|
+| **`trained-0.13.11-600`** — `config.toml` main, 5 уровней цикла | **main, 0.13.11** | 600 | 359 / 207 МБ | 53 с | чтение 3.7 с, страница через 67 с после запуска, **сверка 100 из 100** |
+| **`trained-0.13.11-600-fav-l0`** — вариант подбора `fav-l0` (гладкий старт на уровне 0 и с уровня 4, расстановка `"nearest"`, радиус 0, рост окна 1.7, без торможения), 7 уровней цикла | **main, 0.13.11** | 600 | 602 / 335 МБ | 85 с | чтение 4.8 с, страница через 107 с после запуска (параллельно шла упаковка zip), **сверка 100 из 100**; запуск со своим `config.toml` main — настройки счёта из снимка |
+| проверочный, опора стенда | ветка `tuning-250-detectors` | 100 | 53 МБ / — | 13 с | 15 с |
+| `trained-1553` — прогон стенда 1553, самые чёткие кластеры верха | ветка `tuning-250-detectors` | 20 000 | 584 / 374 МБ | 29 с | 45 с до готовой страницы, сверка 100 из 100 |
+| **Итого** | | | | | вместо обучения (у `trained-0.13.11-600` — 16 мин с пустым кешем) — около минуты; граф — JSON, массивы — npz, читаются только классы `damp` |
+
+#### Выбор карты на странице
+
+Дашборд, запущенный из снимка, показывает в шапке список «карта»: все снимки из папки загруженного (`data/dashboard/` у примера выше). Выбор другого снимка меняет обученный цикл без перезапуска: сервер освобождает видеопамять прежнего цикла, читает новый, страница перерисовывает уровни и заново считает то, что нарисовано на холсте.
+
+- **Сверка — только при первой загрузке снимка в этом запуске** (слово автора 2026-12-08): снимок отвечает на свои 100 картинок t10k, итог виден в строке состояния («сверка 100 из 100»); повторный выбор — без сверки.
+- **Снимок другой версии кода** в списке помечен «записан версией …». Если код его не читает, карта остаётся прежней, причина — в строке состояния и в консоли.
+- **Нужен запуск без рабочих процессов** (`--workers 0`, со снимком — по умолчанию) и хотя бы два снимка в папке; иначе список виден, но выключен, причина — в подсказке.
+
+| Смена карты (RTX 2060 SUPER, 2026-12-08) | Время до ответа на рисунок |
+|---|---|
+| `trained-0.13.11-600` → `trained-0.13.11-600-fav-l0`, первый раз (со сверкой 100 из 100) | 97–99 с |
+| обратно на `trained-0.13.11-600` (без сверки) | **7.5 с** |
+| снова на `trained-0.13.11-600-fav-l0` (без сверки) | 14 с |
+| `trained-1553` (записан 0.13.8, код его не читает) | отказ за 8–13 с, карта прежняя |
+| **Итого** | первый выбор карты — как запуск из снимка, дальше — секунды |
+
+Запросы страницы: `GET /api/snapshots` (список и что загружено), `POST /api/load {"name": снимок}`. Тест — `tests/test_dashboard_snapshots.py`: после возврата на прежнюю карту ответ на рисунок и модель страницы те же до бита.
+
+Из кода — `ladder.save(папка)`, `damp.cycle.load(папка)` и `damp.cycle.snapshots(папка)` ([функции API](#функции-api-по-этапам)); настройки снимка без загрузки цикла — `Damp.from_snapshot(папка)`.
 
 [↑ к содержанию](#содержание)
 
@@ -1010,6 +1073,7 @@ python client/run.py ladder --verify-cache        # пересчитать ша�
 | `ladder.merge` | чистота слияния уровня | вне статьи |
 | `layout.smooth_start`, `layout.best_of` | гладкий старт (поле `path`: плотный / блочный), выбор лучшей раскладки | вне статьи |
 | `dictionary.hash_collision` | хеш групп кодов не сошёлся — повтор с другим зерном | вне статьи |
+| `cycle.snapshot.save`, `cycle.snapshot.load`, `cycle.snapshot.check` | снимок обученного цикла: записан, загружен, сверка ответов (`.warning` — не совпали) | вне статьи |
 | `activation.lateral_inhibition` | пятна: деталей до и после | §6.4.5 |
 | `recognition.vote`, `recognition.linear` | голосование деталей; читатель | §2.2.5, §9.3 |
 | `pinwheel.result`, `pinwheel.reference` | итог теста пинвила или гиперпинвила (`test`, перекрытие детекторов угла): мест, точек, сетка, доля пустых, мерки угла и места; эталон — перекрытия рядом, вес угла в коде (`pinwheel.code_balance`) | §5.13.2 |
@@ -1054,11 +1118,13 @@ python -m unittest discover -s tests -t .
 | `test_code_dictionary.py`, `test_merge_purity.py` | отбор образцов (хеш, int8), чистота слияния |
 | `test_layout_*.py`, `test_fused_energy.py`, `test_smooth_start_large.py` | раскладка: быстрые пути, int8, лучшая из K, гладкий старт больших карт (повтор до бита) |
 | `test_cache.py`, `test_trained_ladder.py`, `test_client_api.py` | кеш бит в бит; обученный цикл = прогон; фреймворк и ссылки README на код |
+| `test_snapshot.py` | снимок: граф объектов без pickle (общие ссылки, циклы, генераторы, отказ чужим объектам); загруженный цикл = исходный до бита |
+| `test_dashboard_snapshots.py` | выбор карты в дашборде: список снимков папки, смена цикла без перезапуска, сверка только при первой загрузке, нечитаемый снимок оставляет прежнюю карту; после возврата ответы те же до бита |
 | `test_extra_pictures.py`, `test_memory_votes.py`, `test_fuzzy_search.py` | добавочные картинки; голоса памяти; нечёткий поиск |
 | `test_article_invariants.py` | кодер, раскладка, детекторы и активация по статье, тесты пинвила и гиперпинвила (места, коды, мерки места) |
 | `test_figures.py`, `test_rerun_cycle.py`, `test_logging.py`, `test_imports.py` | рисунки, Rerun, журнал, импорты |
 | `test_protocol.py`, `test_honest_measures.py`, `test_bench.py`, `test_baselines.py` | протокол и стенд `bench`; `test_protocol.py` устарел |
-| **Итого** | 36 файлов | |
+| **Итого** | 38 файлов | |
 
 [↑ к содержанию](#содержание)
 

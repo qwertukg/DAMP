@@ -13,6 +13,8 @@
 | `GET /api/status` | сколько рабочих процессов готово считать рисунки (страница шлёт столько запросов сразу) |
 | `POST /api/see` | рисунок 28×28 → путь по уровням: кусочки, зажжённые точки, сработавшие детекторы, детали (у штриха — его деталь уровня 0: сильнейшая точка первичной карты и сила); класс — ответ памяти (среднее долей голосов кусочков по уровням и согласие уровней, §7.1.13.3), голоса по уровням и вероятности линейного читателя (§9.3); с выбранной точкой карты — ещё и её кусочки |
 | `POST /api/point` | рисунок и выбранная точка карты → все кусочки рисунка, которые её зажгли, по убыванию активации |
+| `GET /api/snapshots` | карты на выбор: снимки из папки загруженного снимка (`--load`), какой загружен, их сверка в этом запуске; можно ли менять и почему нет |
+| `POST /api/load` | `{"name": снимок}` → цикл другого снимка без перезапуска; сверка — только при первой загрузке снимка в этом запуске |
 
 Рисунки считают рабочие процессы (`DASHBOARD_WORKERS`): у каждого свой обученный цикл, поэтому несколько рисунков
 идут параллельно и страница обновляется чаще. Рисунок, которым штрих закончен, считает главный процесс: его итог
@@ -24,6 +26,7 @@
 from __future__ import annotations
 
 import base64
+import gc
 import json
 import multiprocessing
 import os
@@ -32,11 +35,12 @@ import random
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from typing import Callable
 from urllib.parse import urlparse
 
 import numpy as np
 
-from damp_api import Damp, LevelMap, PrimaryMap, PrimarySight, Sight, TrainedLadder, TrainingSticks
+from damp_api import Damp, LevelMap, PrimaryMap, PrimarySight, Sight, SnapshotReport, TrainedLadder, TrainingSticks
 
 STATIC = Path(__file__).resolve().parent / "static"
 KINDS = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
@@ -259,15 +263,16 @@ class SightAnswers:
         return encoded({"ok": True, **DashboardData.point(self._path(image, False), level, index)})
 
 
-def worker(connection, changes: dict, count: "int | None", map_points: "int | None") -> None:  # noqa: ANN001
-    """Рабочий процесс: свой обученный цикл (шаги — из кеша) и ответы на рисунки по запросам главного процесса.
+def worker(connection, changes: dict, count: "int | None", map_points: "int | None", load: "str | None" = None) -> None:  # noqa: ANN001
+    """Рабочий процесс: свой обученный цикл (шаги — из кеша; load — из снимка, без сверки) и ответы на рисунки по
+    запросам главного процесса.
 
     Запрос — ("see", рисунок, точка) или ("point", рисунок, уровень, номер точки); ответ — ("ok", байты JSON) или
     ("error", причина). Главный процесс закрылся — соединение рвётся, и рабочий выходит сам.
     """
     try:
         damp = Damp(changes=changes or None, log_file=False)
-        ladder = damp.cycle.trained(count, map_points=map_points)
+        ladder = damp.cycle.load(load, check=0) if load else damp.cycle.trained(count, map_points=map_points)
         answers = SightAnswers(ladder, ladder.maps(), int(damp.settings["DASHBOARD_LIT_PER_PIECE"]))
         connection.send(("ready", ""))
     except Exception as error:  # noqa: BLE001 — причину видит главный процесс
@@ -296,8 +301,11 @@ class SightWorkers:
     главный процесс убит, соединение рвётся и рабочие выходят сами.
     """
 
-    def __init__(self, count: int, changes: dict, train: "int | None", map_points: "int | None") -> None:
+    def __init__(self, count: int, changes: dict, train: "int | None", map_points: "int | None",
+                 load: "str | None" = None, notify: "Callable[[str], None] | None" = None) -> None:
         self.count = int(count)
+        self._load = load
+        self._notify = notify
         self.ready = 0
         self.failed = ""
         self._changes = dict(changes)
@@ -320,7 +328,8 @@ class SightWorkers:
             before = os.environ.get("RERUN")
             os.environ["RERUN"] = "off"  # окно Rerun — у главного процесса
             try:
-                process = context.Process(target=worker, args=(child, self._changes, self._train, self._map_points), daemon=False)
+                process = context.Process(target=worker, args=(child, self._changes, self._train, self._map_points, self._load),
+                                          daemon=False)
                 process.start()
                 self._processes.append((process, parent))
             finally:
@@ -339,6 +348,9 @@ class SightWorkers:
             self._connections[number] = parent
             self._idle.put(number)
             self.ready += 1
+        if self._notify is not None and not self._stopped:
+            failed = f"; не поднялся: {self.failed}" if self.failed else ""
+            self._notify(f"рабочие процессы готовы — {self.ready} из {self.count}, рисунки считаются параллельно{failed}")
 
     def stop(self) -> None:
         """Закрыть рабочие процессы: соединение рвётся — рабочий выходит; кто ещё загружает цикл — снимается."""
@@ -375,10 +387,29 @@ class SightWorkers:
 class DashboardServer:
     """Обученный цикл и сервер страницы на этом компьютере (адрес 127.0.0.1: снаружи недоступен)."""
 
-    def __init__(self, damp: Damp, *, count: int | None = None, map_points: int | None = None, port: int | None = None) -> None:
+    def __init__(self, damp: Damp, *, count: int | None = None, map_points: int | None = None, port: int | None = None,
+                 load: str | None = None, save: str | None = None, label: str = "", workers: int | None = None,
+                 notify: "Callable[[str], None] | None" = None) -> None:
+        """load — папка снимка обученного цикла: цикл берётся из неё без обучения (damp — с настройками снимка,
+        `Damp.from_snapshot`), а снимки той же папки идут на выбор карты; save — записать снимок после обучения
+        (label — его подпись); workers — рабочих процессов, None — DASHBOARD_WORKERS; notify — куда сказать о
+        событиях после запуска (рабочие процессы готовы, карта сменилась): строку печатает команда."""
         self._damp = damp
         self._count = count
         self._map_points = map_points
+        self._load = load
+        self._save = save
+        self._label = str(label)
+        self._workers_wanted = int(damp.settings["DASHBOARD_WORKERS"] if workers is None else workers)
+        self._notify = notify
+        self.saved = None  # SnapshotReport записанного снимка (save)
+        # Выбор карты: снимки из папки загруженного снимка, без перезапуска. Снимок сверяется при первой загрузке в
+        # этом запуске, повторно — нет (итог сверки помнится). Пока карта меняется, пути рисунков ждут (_switch).
+        self._root = Path(load).parent if load else None
+        self._current = Path(load).name if load else ""
+        self._loading = ""
+        self._checked: dict[str, SnapshotReport] = {}
+        self._switch = threading.Lock()
         self._host = str(damp.settings["DASHBOARD_HOST"])
         self._port = int(damp.settings["DASHBOARD_PORT"] if port is None else port)
         self._ladder: TrainedLadder | None = None
@@ -395,19 +426,125 @@ class DashboardServer:
         return f"http://{self._host}:{self._port}/"
 
     def prepare(self) -> TrainedLadder:
-        """Обучить цикл (шаги — из кеша, если такой цикл уже был) и собрать карты уровней для страницы."""
-        self._ladder = self._damp.cycle.trained(self._count, map_points=self._map_points)
-        self._maps = self._ladder.maps()
-        self._answers = SightAnswers(self._ladder, self._maps, self._lit)
-        model = DashboardData.model(self._ladder, self._maps, self._ladder.sticks(), self._damp.settings)
-        self._model = json.dumps(model, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        """Обучить цикл (шаги — из кеша, если такой цикл уже был) либо взять его из снимка (load), при save — записать
+        снимок, и собрать карты уровней для страницы."""
+        if self._load:
+            ladder = self._damp.cycle.load(self._load)
+            self._checked[self._current] = ladder.snapshot
+        else:
+            ladder = self._damp.cycle.trained(self._count, map_points=self._map_points)
+        if self._save:
+            self.saved = ladder.save(self._save, label=self._label)
+        self._install(self._damp, ladder)
         # Примеры — проверочные картинки MNIST t10k (в обучении их нет); цифра — та же, что у рисунков проекта.
         settings = self._damp.settings
         self._examples = self._damp.stimuli.digits(train=1, test=int(settings["DASHBOARD_EXAMPLES"]), train_views=())
         first, last = self._examples.groups["test"]
         labels = self._examples.labels
         self._fives = [i for i in range(first, last) if labels[i] == int(settings["LADDER_FIGURE_DIGIT"])]
+        return ladder
+
+    def _install(self, damp: Damp, ladder: TrainedLadder) -> None:
+        """Цикл для страницы: карты уровней, ответы на рисунки и модель страницы (настройки страницы — у damp)."""
+        maps = ladder.maps()
+        model = DashboardData.model(ladder, maps, ladder.sticks(), damp.settings)
+        self._model = json.dumps(model, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+        self._ladder, self._maps, self._answers = ladder, maps, SightAnswers(ladder, maps, self._lit)
+
+    @property
+    def ladder(self) -> TrainedLadder | None:
+        """Обученный цикл, который сейчас отвечает странице."""
         return self._ladder
+
+    @property
+    def model(self) -> bytes:
+        """Модель страницы (`GET /api/model`) — байты JSON."""
+        return self._model
+
+    def snapshots(self) -> dict:
+        """Карты на выбор — снимки из папки загруженного снимка: какой загружен, какой грузится, их сверка в этом
+        запуске; `enabled` — можно ли менять, `reason` — почему нельзя."""
+        reason = ""
+        if self._root is None:
+            reason = "карта выбирается, когда дашборд запущен из снимка: python client/run.py dashboard --load ПАПКА"
+        elif self._workers_wanted > 0:
+            reason = "с рабочими процессами карта не меняется: запустите с --workers 0"
+        items = []
+        for report in self._damp.cycle.snapshots(str(self._root)) if self._root is not None else ():
+            name = Path(report.path).name
+            checked = self._checked.get(name)
+            items.append({
+                "name": name, "label": report.label, "pictures": report.train_pictures, "levels": report.levels,
+                "version": report.version, "commit": report.commit, "created": report.created, "megabytes": report.megabytes,
+                "check": None if checked is None else {"same": checked.same, "control": checked.control},
+            })
+        return {"enabled": not reason and len(items) > 1, "reason": reason or ("в папке один снимок" if len(items) < 2 else ""),
+                "current": self._current, "loading": self._loading, "version": self._damp.version, "items": items}
+
+    def switch(self, name: str) -> dict:
+        """Сменить карту: цикл другого снимка из той же папки, без перезапуска. Видеопамять прежнего цикла
+        освобождается до загрузки нового; не загрузится новый — отвечает прежний. Снимок сверяется при первой загрузке
+        в этом запуске, повторно — без сверки. Пока карта меняется, пути рисунков ждут. Вернуть — `snapshots()` и
+        `fresh`: была ли сверка сейчас."""
+        offered = self.snapshots()
+        if not offered["enabled"]:
+            raise ValueError(offered["reason"])
+        if name not in {item["name"] for item in offered["items"]}:
+            raise ValueError(f"в папке {self._root} нет снимка {name!r}")
+        fresh = False
+        with self._switch:  # рисунок, что уже идёт через прежний цикл, доходит до конца; следующие ждут нового
+            if name != self._current:
+                self._loading = name
+                try:
+                    fresh = self._swap(name)
+                finally:
+                    self._loading = ""
+        return {**self.snapshots(), "fresh": fresh}
+
+    def _swap(self, name: str) -> bool:
+        folder = str(self._root / name)
+        fresh = name not in self._checked
+        own = {"CACHE_ENABLED": self._damp.settings["CACHE_ENABLED"]}  # снимку кеш шагов не нужен: как у первого
+        old = self._ladder
+        if old is not None:
+            old.release()
+        try:
+            damp = Damp.from_snapshot(folder, changes=own)
+            ladder = damp.cycle.load(folder, check=None if fresh else 0)
+        except Exception as error:  # noqa: BLE001 — снимок не читается: отвечает прежний цикл
+            self._warm(old)
+            reason = self._unreadable(name, error)
+            if self._notify is not None:
+                self._notify(f"карта не сменилась — {reason}; осталась {self._current}")
+            raise RuntimeError(reason) from error
+        if fresh:
+            self._checked[name] = ladder.snapshot
+        self._install(damp, ladder)
+        self._current = name
+        if not fresh:
+            self._warm(ladder)  # сверка видеокарту уже прогрела; без неё — один пример, иначе первый рисунок ждёт секунды
+        del old
+        gc.collect()
+        if self._notify is not None:
+            report = self._checked[name]
+            check = (f"сверка на {report.control} картинках t10k — совпало {report.same} из {report.control}" if fresh
+                     else "без сверки: снимок сверен в этом запуске раньше")
+            self._notify(f"карта сменена — {name}: уровней {ladder.levels}, обучающих картинок {ladder.train_pictures}; {check}")
+        return fresh
+
+    def _warm(self, ladder: TrainedLadder | None) -> None:
+        """Один пример через цикл: память видеокарты, отпущенная при смене карты, строится до первого рисунка."""
+        if ladder is None or self._examples is None or not self._fives:
+            return
+        ladder.see(np.asarray(self._examples.picture(self._fives[0]).image, dtype=np.uint8))
+
+    def _unreadable(self, name: str, error: Exception) -> str:
+        """Почему снимок не загрузился: чаще всего он записан другой версией кода."""
+        item = next((item for item in self.snapshots()["items"] if item["name"] == name), {})
+        version = str(item.get("version", ""))
+        other = (f"записан версией {version}" + (f" (коммит {item.get('commit')})" if item.get("commit") else "") +
+                 f", а код — {self._damp.version}; " if version and version != self._damp.version else "")
+        return f"снимок {name} {other}прочитать не удалось: {type(error).__name__}: {error}"
 
     def example(self) -> dict:
         """Случайная пятёрка MNIST t10k — каждый раз другая — и её номер в MNIST."""
@@ -437,7 +574,8 @@ class DashboardServer:
             answer = self._workers.ask(("see", raw, point))
             if answer is not None:
                 return answer
-        return self._answers.see(raw, final, point)
+        with self._switch:  # карта меняется — рисунок ждёт нового цикла и через прежний уже не пойдёт
+            return self._answers.see(raw, final, point)
 
     def point(self, body: dict) -> bytes:
         """Кусочки рисунка, зажёгшие точку карты: {"image": рисунок, "level": уровень с нуля, "index": номер точки}."""
@@ -446,7 +584,8 @@ class DashboardServer:
             answer = self._workers.ask(("point", raw, level, index))
             if answer is not None:
                 return answer
-        return self._answers.point(raw, level, index)
+        with self._switch:
+            return self._answers.point(raw, level, index)
 
     def status(self) -> dict:
         """Сколько рабочих процессов готово, сколько задано и причина, если процесс не поднялся."""
@@ -455,13 +594,18 @@ class DashboardServer:
             return {"ready": 0, "workers": 0, "failed": ""}
         return {"ready": workers.ready, "workers": workers.count, "failed": workers.failed}
 
-    def serve(self) -> None:
-        """Обслуживать страницу, пока процесс не остановят (Ctrl+C). Рабочие процессы поднимаются в фоне."""
-        count = int(self._damp.settings["DASHBOARD_WORKERS"])
-        if count > 0:
-            self._workers = SightWorkers(count, self._damp.settings.changes, self._count, self._map_points)
+    def serve(self, ready: "Callable[[], None] | None" = None) -> None:
+        """Обслуживать страницу, пока процесс не остановят (Ctrl+C). Рабочие процессы поднимаются в фоне.
+
+        ready зовётся, когда порт уже слушается: страницу можно открывать (команда пишет «ГОТОВО» и открывает браузер).
+        """
+        if self._workers_wanted > 0:
+            self._workers = SightWorkers(self._workers_wanted, self._damp.settings.changes, self._count, self._map_points,
+                                         self._load, notify=self._notify)
             self._workers.start()
         http = self._http()
+        if ready is not None:
+            ready()
         try:
             http.serve_forever()
         except KeyboardInterrupt:
@@ -525,6 +669,9 @@ class DashboardServer:
                 if path == "/api/status":
                     self._json({"ok": True, **server.status()})
                     return
+                if path == "/api/snapshots":
+                    self._json({"ok": True, **server.snapshots()})
+                    return
                 if path == "/api/example":
                     try:
                         self._json({"ok": True, **server.example()})
@@ -544,7 +691,7 @@ class DashboardServer:
 
             def do_POST(self) -> None:  # noqa: N802
                 path = urlparse(self.path).path
-                if path not in ("/api/see", "/api/point"):
+                if path not in ("/api/see", "/api/point", "/api/load"):
                     self._send(404, b"", "text/plain")
                     return
                 try:
@@ -556,7 +703,15 @@ class DashboardServer:
                     return
                 try:
                     body = json.loads(self.rfile.read(length).decode("utf-8"))
+                    if path == "/api/load":
+                        try:
+                            self._json({"ok": True, **server.switch(str(body["name"]))})
+                        except Exception as error:  # noqa: BLE001 — причина уже человеческая: показать как есть
+                            self._json({"ok": False, "error": str(error)}, 400)
+                        return
                     self._send(200, server.see(body) if path == "/api/see" else server.point(body), "application/json; charset=utf-8")
+                except ValueError as error:  # нельзя менять карту, нет такого снимка, неверный рисунок
+                    self._json({"ok": False, "error": str(error)}, 400)
                 except Exception as error:  # noqa: BLE001 — странице нужна причина, а не оборванное соединение
                     self._json({"ok": False, "error": f"{type(error).__name__}: {error}"}, 500)
 
