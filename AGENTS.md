@@ -139,7 +139,8 @@ docs/                    # статья, продолжение, сверка с
 tests/                   # инварианты статьи, быстрые пути, импорты, журнал, фреймворк
 pyproject.toml           # пакеты damp (system/) и damp_api (client/), версия из damp.__version__
 CHANGELOG.md             # журнал версий
-data/  logs/             # создают прогоны; в .gitignore (MNIST скачивается сам в data/MNIST)
+data/  logs/             # создают прогоны; в .gitignore (MNIST скачивается сам в data/MNIST), кроме двух снимков дашборда
+                         # data/dashboard/trained-0.13.11-600 и …-fav-l0: они в git (dashboard --load)
 ```
 
 ## Планы

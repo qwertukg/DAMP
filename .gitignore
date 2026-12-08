@@ -1,5 +1,12 @@
 # Данные, кеши и журналы создают прогоны; MNIST torchvision скачивает сам в data/MNIST.
-data/
+# Исключение — снимки обученного цикла для дашборда (python client/run.py dashboard --load …): они лежат в git, чтобы
+# дашборд запускался сразу после клонирования, без обучения. Новый снимок попадёт в git, только если его папку
+# назвать здесь (файлы снимка — не больше 46 МиБ каждый: system/damp/snapshot.py).
+data/*
+!data/dashboard/
+data/dashboard/*
+!data/dashboard/trained-0.13.11-600/
+!data/dashboard/trained-0.13.11-600-fav-l0/
 logs/
 
 # Python

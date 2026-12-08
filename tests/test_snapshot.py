@@ -7,6 +7,7 @@ GraphSnapshot — граф объектов без pickle: значения, о�
 
 from __future__ import annotations
 
+import json
 import random
 import tempfile
 import unittest
@@ -113,6 +114,108 @@ class GraphSnapshotTest(unittest.TestCase):
         self.assertIsNone(found._active)
         self.assertTrue(found.rebuilt)
         self.assertEqual(bytes(found._bits), bytes(bits._bits))
+
+
+class SnapshotSizeTest(unittest.TestCase):
+    """Формат 2: строки, уже записанные в другом порядке, пишутся один раз; массивы — сжатыми частями ограниченного
+    размера, крупный массив — кусками; формат 1 (один arrays.npz) читается по-прежнему."""
+
+    @staticmethod
+    def _small():  # noqa: ANN205
+        """GraphSnapshot с малыми порогами: части по 64 КБ, одинаковые массивы и наборы строк — от 4 КБ."""
+        from damp.snapshot import GraphSnapshot
+
+        snapshot = GraphSnapshot()
+        snapshot.PART_BYTES, snapshot.SAME_BYTES = 64 * 1024, 4 * 1024
+        return snapshot
+
+    def test_rows_in_another_order_are_stored_once(self) -> None:
+        from damp.snapshot import GraphSnapshot
+
+        rng = np.random.default_rng(3)
+        codes = rng.integers(0, 256, (300, 40), dtype=np.uint8)
+        codes[7] = codes[11]  # одинаковые строки: порядок всё равно восстанавливается
+        order = rng.permutation(300)
+        other = np.ascontiguousarray(codes[order])
+        twin, almost = codes.copy(), other.copy()
+        almost[0, 0] ^= 1  # одна строка другая — это уже не тот набор строк
+        floats = rng.random((300, 9))
+        root = {"codes": codes, "other": other, "twin": twin, "almost": almost, "floats": floats, "turned": np.ascontiguousarray(floats[::-1])}
+        with tempfile.TemporaryDirectory() as folder:
+            counts = self._small().save(root, folder)
+            graph = json.loads((Path(folder) / "graph.json").read_text(encoding="utf-8"))
+            found = GraphSnapshot().load(folder)
+        self.assertEqual(graph["format"], 2)
+        kinds = {key: ("rows" if "$rows" in node else "nd") for key, node in graph["root"]["$dict"]}
+        self.assertEqual(kinds, {"codes": "nd", "other": "rows", "twin": "nd", "almost": "nd", "floats": "nd", "turned": "rows"})
+        nodes = dict(graph["root"]["$dict"])
+        self.assertEqual(nodes["codes"]["$nd"], nodes["twin"]["$nd"])  # байт в байт тот же массив — общий ключ
+        self.assertEqual(counts["arrays"], 5)  # codes, порядок строк other, almost, floats, порядок строк turned
+        for key, value in root.items():
+            self.assertEqual(found[key].dtype, value.dtype, key)
+            self.assertTrue(np.array_equal(found[key], value), key)
+            self.assertTrue(found[key].flags.c_contiguous and found[key].flags.writeable, key)
+        self.assertEqual(len({id(value) for value in found.values()}), len(root))  # у каждого — свой массив
+        found["twin"][0, 0] ^= 1
+        self.assertNotEqual(int(found["twin"][0, 0]), int(found["codes"][0, 0]))
+
+    def test_arrays_go_in_bounded_compressed_parts(self) -> None:
+        from damp.snapshot import GraphSnapshot
+
+        rng = np.random.default_rng(5)
+        root = {
+            "big": rng.integers(0, 256, (1000, 250), dtype=np.uint8),  # 250 КБ: кусками по первой оси
+            "long": rng.random(20000),  # 160 КБ, одномерный: тоже кусками
+            "zeros": np.zeros((200, 300), dtype=np.float32),  # сжимается почти до нуля
+            "small": [np.arange(50, dtype=np.int16) + number for number in range(40)],
+            "numbers": list(range(500)), "bytes": bytes(range(256)) * 40,
+        }
+        snapshot = self._small()
+        with tempfile.TemporaryDirectory() as folder:
+            counts = snapshot.save(root, folder)
+            parts = sorted(Path(folder).glob("arrays-*.npz"))
+            sizes = [part.stat().st_size for part in parts]
+            raw = []
+            for part in parts:
+                with np.load(part, allow_pickle=False) as arrays:
+                    raw.append(sum(int(arrays[name].nbytes) for name in arrays.files))
+            self.assertFalse((Path(folder) / "arrays.npz").exists())
+            found = GraphSnapshot().load(folder)
+            again = snapshot.save(found, folder)  # перезапись в ту же папку: прежние части не остаются
+            self.assertEqual(len(sorted(Path(folder).glob("arrays-*.npz"))), again["array_parts"])
+        self.assertEqual(len(parts), counts["array_parts"])
+        self.assertGreater(len(parts), 5)
+        self.assertLessEqual(max(raw), snapshot.PART_BYTES)  # несжатых байт в части — не больше предела
+        self.assertLess(max(sizes), snapshot.PART_BYTES + 4096)  # и файл части — тоже (сжатие данные не раздувает)
+        self.assertLess(sum(sizes), sum(raw))
+        for key in ("big", "long", "zeros"):
+            self.assertTrue(np.array_equal(found[key], root[key]), key)
+            self.assertEqual(found[key].dtype, root[key].dtype)
+        self.assertTrue(all(np.array_equal(a, b) for a, b in zip(found["small"], root["small"])))
+        self.assertEqual((found["numbers"], found["bytes"]), (root["numbers"], root["bytes"]))
+
+    def test_format_1_single_file_is_still_read(self) -> None:
+        from damp.snapshot import GraphSnapshot, SnapshotError
+
+        rng = np.random.default_rng(9)
+        root = {"codes": rng.integers(0, 256, (120, 30), dtype=np.uint8), "values": rng.random(400), "name": "формат 1"}
+        with tempfile.TemporaryDirectory() as folder:
+            GraphSnapshot().save(root, folder)
+            # Тот же граф в раскладке формата 1: один несжатый arrays.npz и номер формата 1.
+            arrays = {}
+            for part in sorted(Path(folder).glob("arrays-*.npz")):
+                with np.load(part, allow_pickle=False) as loaded:
+                    arrays.update({name: loaded[name] for name in loaded.files})
+                part.unlink()
+            np.savez(Path(folder) / "arrays.npz", **arrays)
+            graph = json.loads((Path(folder) / "graph.json").read_text(encoding="utf-8"))
+            (Path(folder) / "graph.json").write_text(json.dumps({**graph, "format": 1}), encoding="utf-8")
+            found = GraphSnapshot().load(folder)
+            (Path(folder) / "graph.json").write_text(json.dumps({**graph, "format": 3}), encoding="utf-8")
+            with self.assertRaises(SnapshotError):
+                GraphSnapshot().load(folder)
+        self.assertTrue(np.array_equal(found["codes"], root["codes"]) and np.array_equal(found["values"], root["values"]))
+        self.assertEqual(found["name"], "формат 1")
 
 
 class LadderSnapshotTest(unittest.TestCase):

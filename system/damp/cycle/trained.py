@@ -491,7 +491,8 @@ class TrainedLadder:
 
     # ------------------------------------------------------------------ снимок: сохранить и загрузить без обучения
     SNAPSHOT_META = "snapshot.json"
-    SNAPSHOT_FORMAT = 1
+    SNAPSHOT_FORMAT = 2  # 2 — массивы сжатыми частями и коды карты один раз (2026-12-08); 1 — один arrays.npz
+    SNAPSHOT_READABLE = (1, 2)
     # Кеши видеокарты, которые объекты строят сами по запросу: в снимок идут пустыми (LevelDetectors.detection,
     # Layout — расчёт энергий и распакованные коды точек).
     SNAPSHOT_TRANSIENT = {
@@ -642,8 +643,9 @@ class TrainedLadder:
             raise FileNotFoundError(f"{folder}: это не снимок обученного цикла (нет {cls.SNAPSHOT_META})")
         with open(path, encoding="utf-8") as stream:
             meta = json.load(stream)
-        if meta.get("format") != cls.SNAPSHOT_FORMAT:
-            raise ValueError(f"{folder}: формат снимка {meta.get('format')}, этот код читает {cls.SNAPSHOT_FORMAT}")
+        if meta.get("format") not in cls.SNAPSHOT_READABLE:
+            raise ValueError(f"{folder}: формат снимка {meta.get('format')}, этот код читает "
+                             f"{', '.join(str(number) for number in cls.SNAPSHOT_READABLE)}")
         return meta
 
     @classmethod
