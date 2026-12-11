@@ -21,8 +21,12 @@
   #pick[hidden] { display: none; }
   #pick b { color: var(--lit); }
   #hint { top: 10px; right: 10px; color: var(--muted); font-size: 12px; }
-  .tag { position: fixed; pointer-events: none; font-size: 12px; color: var(--muted); white-space: nowrap;
+  .tag { position: fixed; font-size: 12px; color: var(--muted); white-space: nowrap;
          text-shadow: 0 0 3px #000, 0 0 3px #000; transform: translate(6px, -50%); }
+  /* Название яруса: щелчок скрывает ярус и показывает снова. */
+  .toggle { cursor: pointer; user-select: none; }
+  .toggle:hover { color: var(--accent); }
+  .toggle.off { text-decoration: line-through; opacity: .45; }
   #progress { margin-top: 4px; color: var(--pin); }
   button.small { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; font: inherit; cursor: pointer; }
   button.small:hover { border-color: var(--accent); }
@@ -37,7 +41,7 @@
   <table id="tiers" hidden></table>
 </div>
 <div id="pick" class="panel" hidden></div>
-<div id="hint" class="panel">левая кнопка — вращать · правая или Shift — сдвигать · колесо — ближе / дальше · щелчок по узлу — его связи · Esc — снять</div>
+<div id="hint" class="panel">левая кнопка — вращать · правая или Shift — сдвигать · колесо — ближе / дальше · щелчок по узлу — его связи · Esc — снять · щелчок по названию яруса — скрыть / показать</div>
 <script src="/static/graph3d.js"></script>
 </body>
 </html>

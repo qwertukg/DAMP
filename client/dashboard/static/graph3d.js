@@ -3,7 +3,8 @@
 // точки карт уровней 0…N (место на ярусе — клетка точки на своей карте; цвет уровня 0 — угол штриха, как на дашборде,
 // выше — цифра), классы. Связи идут вниз — «из чего собран
 // узел» (GET /api/graph); щелчок по узлу показывает его дерево вниз до битов и вверх до классов (у бита — только
-// углопозиции, в которые он входит: выше они расходятся на весь граф).
+// первый показанный ярус над ним: выше связи расходятся на весь граф). Щелчок по названию яруса скрывает его (и
+// показывает снова): связи дерева идут напрямую в ближайший показанный ярус, минуя скрытые.
 
 const $ = id => document.getElementById(id);
 const HALF = 1.5;   // половина стороны яруса
@@ -98,6 +99,9 @@ function prepare(data, model) {
     tiers[t].parents = parents;
   }
   S.tiers = tiers;
+  S.hidden = tiers.map(() => false);
+  S.stamp = tiers.map(tier => new Int32Array(tier.count));  // метки обхода через скрытые ярусы
+  S.serial = 0;
   S.start = [];
   let total = 0;
   for (const tier of tiers) { S.start.push(total); total += tier.count; }
@@ -164,14 +168,25 @@ function showTiers() {
   const rows = ["<tr><th>ярус</th><th>узлов</th><th>связей вниз</th></tr>"];
   for (let t = S.tiers.length - 1; t >= 0; t--) {
     const tier = S.tiers[t];
-    rows.push(`<tr><td>${tierTitle(tier.name)}</td><td>${tier.count.toLocaleString("ru")}</td>` +
+    rows.push(`<tr><td class="toggle" data-tier="${t}" title="Щелчок — скрыть ярус (связи пойдут мимо него) или показать снова">` +
+      `${tierTitle(tier.name)}</td><td>${tier.count.toLocaleString("ru")}</td>` +
       `<td>${tier.children ? tier.children.length.toLocaleString("ru") : "—"}</td></tr>`);
   }
   $("tiers").innerHTML = rows.join("");
   $("tiers").hidden = false;
   $("progress").textContent = `обучающих картинок: ${S.stats.pictures}`;
   const tags = $("tags");
-  tags.innerHTML = S.tiers.map((tier, t) => `<div class="tag" id="tag${t}">${tierTitle(tier.name)}</div>`).join("");
+  tags.innerHTML = S.tiers.map((tier, t) => `<div class="tag toggle" id="tag${t}" data-tier="${t}" ` +
+    `title="Щелчок — скрыть ярус (связи пойдут мимо него) или показать снова">${tierTitle(tier.name)}</div>`).join("");
+  document.querySelectorAll(".toggle").forEach(item => item.addEventListener("click", () => toggle(Number(item.dataset.tier))));
+}
+
+function toggle(t) {
+  // Скрыть ярус или показать снова: его узлы не рисуются и не выбираются, связи дерева идут мимо него.
+  S.hidden[t] = !S.hidden[t];
+  document.querySelectorAll(`.toggle[data-tier="${t}"]`).forEach(item => item.classList.toggle("off", S.hidden[t]));
+  if (S.picked !== null) select(S.hidden[tierOf(S.picked)] ? -1 : S.picked);
+  S.dirty = true;
 }
 
 // ---------------------------------------------------------------- WebGL
@@ -265,7 +280,7 @@ function draw() {
   gl.disable(gl.BLEND);
   let a = [attribute(POINTS, "position", buffers.position, 3), attribute(POINTS, "colour", buffers.colour, 3),
     attribute(POINTS, "size", buffers.size, 1)];
-  gl.drawArrays(gl.POINTS, 0, S.total);
+  S.tiers.forEach((tier, t) => { if (!S.hidden[t]) gl.drawArrays(gl.POINTS, S.start[t], tier.count); });
   a.forEach(at => gl.disableVertexAttribArray(at));
   if (S.picked !== null) {
     // Дерево выбранного узла — поверх всего: связи полупрозрачными линиями, его узлы — крупнее и в полный цвет.
@@ -315,20 +330,45 @@ function tierOf(node) {
 
 function pick(px, py) {
   // Узел под курсором — тот, что виден: из накрывших курсор своим кружком — ближний к камере; не накрыл ни один —
-  // ближайший к курсору в пределах 10 пикселей.
+  // ближайший к курсору в пределах 10 пикселей. Узлы скрытых ярусов не выбираются.
   const {m} = matrix(), p = S.position;
   let covered = -1, coveredDepth = Infinity, near = -1, nearDistance = 100;
-  for (let node = 0; node < S.total; node++) {
-    const x = p[node * 3], y = p[node * 3 + 1], z = p[node * 3 + 2];
-    const w = m[3] * x + m[7] * y + m[11] * z + m[15];
-    if (w <= 0) continue;
-    const sx = ((m[0] * x + m[4] * y + m[8] * z + m[12]) / w * 0.5 + 0.5) * innerWidth;
-    const sy = (0.5 - (m[1] * x + m[5] * y + m[9] * z + m[13]) / w * 0.5) * innerHeight;
-    const d = (sx - px) ** 2 + (sy - py) ** 2, radius = Math.max(2, S.size[node] / 2);  // кружок узла, пиксели страницы
-    if (d <= radius * radius && w < coveredDepth) { covered = node; coveredDepth = w; }
-    if (d < nearDistance) { near = node; nearDistance = d; }
-  }
+  S.tiers.forEach((tier, t) => {
+    if (S.hidden[t]) return;
+    for (let node = S.start[t]; node < S.start[t] + tier.count; node++) {
+      const x = p[node * 3], y = p[node * 3 + 1], z = p[node * 3 + 2];
+      const w = m[3] * x + m[7] * y + m[11] * z + m[15];
+      if (w <= 0) continue;
+      const sx = ((m[0] * x + m[4] * y + m[8] * z + m[12]) / w * 0.5 + 0.5) * innerWidth;
+      const sy = (0.5 - (m[1] * x + m[5] * y + m[9] * z + m[13]) / w * 0.5) * innerHeight;
+      const d = (sx - px) ** 2 + (sy - py) ** 2, radius = Math.max(2, S.size[node] / 2);  // кружок узла, пиксели страницы
+      if (d <= radius * radius && w < coveredDepth) { covered = node; coveredDepth = w; }
+      if (d < nearDistance) { near = node; nearDistance = d; }
+    }
+  });
   return covered >= 0 ? covered : near;
+}
+
+function reach(k, n, marks, down) {
+  // Узлы ближайшего показанного яруса ниже (down) либо выше яруса k, связанные с узлом n — напрямую или через
+  // скрытые ярусы, только узлы дерева (marks): [ярус, номера узлов]; показанного яруса нет — null.
+  let frontier = [n], tier = k;
+  while (down ? tier > 0 : tier + 1 < S.tiers.length) {
+    const from = S.tiers[tier], next = [], to = down ? tier - 1 : tier + 1, stamp = S.stamp[to], mark = marks[to];
+    const off = down ? from.offsets : from.parentOffsets, link = down ? from.children : from.parents;
+    const serial = ++S.serial;
+    for (const m of frontier) {
+      for (let e = off[m]; e < off[m + 1]; e++) {
+        const c = link[e];
+        if (mark[c] && stamp[c] !== serial) { stamp[c] = serial; next.push(c); }
+      }
+    }
+    tier = to;
+    if (!S.hidden[tier]) return [tier, next];
+    if (!next.length) return null;
+    frontier = next;
+  }
+  return null;
 }
 
 function select(node) {
@@ -336,37 +376,47 @@ function select(node) {
   const t = tierOf(node), i = node - S.start[t], tiers = S.tiers;
   const marks = tiers.map(tier => new Uint8Array(tier.count));
   marks[t][i] = 1;
+  // Дерево: вниз — из чего собран узел, до битов; вверх — куда вошёл, до классов, у бита — только до первого
+  // показанного яруса над ним (выше связи расходятся на весь граф).
+  let frontier = [i];
+  for (let k = t; k >= 1 && frontier.length; k--) {
+    const off = tiers[k].offsets, ch = tiers[k].children, lower = marks[k - 1], next = [];
+    for (const n of frontier) {
+      for (let e = off[n]; e < off[n + 1]; e++) { const c = ch[e]; if (!lower[c]) { lower[c] = 1; next.push(c); } }
+    }
+    frontier = next;
+  }
+  frontier = [i];
+  for (let k = t; k + 1 < tiers.length && frontier.length; k++) {
+    const off = tiers[k].parentOffsets, par = tiers[k].parents, upper = marks[k + 1], next = [];
+    for (const n of frontier) {
+      for (let e = off[n]; e < off[n + 1]; e++) { const p = par[e]; if (!upper[p]) { upper[p] = 1; next.push(p); } }
+    }
+    frontier = next;
+    if (t === 0 && !S.hidden[k + 1]) break;
+  }
+  // Связи — между показанными ярусами: от каждого показанного узла дерева в ближайший показанный ярус ниже (часть
+  // дерева под выбранным) или выше (часть над ним), мимо скрытых.
   let edges = new Uint32Array(1 << 16), count = 0;
   const push = (upper, lower) => {
     if (count * 2 + 2 > edges.length) { const grown = new Uint32Array(edges.length * 2); grown.set(edges); edges = grown; }
     edges[count * 2] = upper; edges[count * 2 + 1] = lower; count++;
   };
-  // Вниз — из чего собран узел, до битов.
-  let frontier = [i];
-  for (let k = t; k >= 1 && frontier.length; k--) {
-    const off = tiers[k].offsets, ch = tiers[k].children, lower = marks[k - 1], next = [];
-    for (const n of frontier) {
-      for (let e = off[n]; e < off[n + 1]; e++) {
-        const c = ch[e];
-        push(S.start[k] + n, S.start[k - 1] + c);
-        if (!lower[c]) { lower[c] = 1; next.push(c); }
-      }
+  for (let k = t; k >= 1; k--) {
+    if (S.hidden[k]) continue;
+    for (let n = 0; n < marks[k].length; n++) {
+      if (!marks[k][n]) continue;
+      const found = reach(k, n, marks, true);
+      if (found) for (const c of found[1]) push(S.start[k] + n, S.start[found[0]] + c);
     }
-    frontier = next;
   }
-  // Вверх — куда узел вошёл, до классов; у бита — только углопозиции, в которые он входит.
-  frontier = [i];
-  for (let k = t; k + 1 < tiers.length && frontier.length; k++) {
-    const off = tiers[k].parentOffsets, par = tiers[k].parents, upper = marks[k + 1], next = [];
-    for (const n of frontier) {
-      for (let e = off[n]; e < off[n + 1]; e++) {
-        const p = par[e];
-        push(S.start[k + 1] + p, S.start[k] + n);
-        if (!upper[p]) { upper[p] = 1; next.push(p); }
-      }
+  for (let k = t; k + 1 < tiers.length; k++) {
+    if (S.hidden[k]) continue;
+    for (let n = 0; n < marks[k].length; n++) {
+      if (!marks[k][n]) continue;
+      const found = reach(k, n, marks, false);
+      if (found) for (const p of found[1]) push(S.start[found[0]] + p, S.start[k] + n);
     }
-    frontier = next;
-    if (t === 0) break;
   }
   const line = new Float32Array(count * 6), tint = new Float32Array(count * 8);
   for (let e = 0; e < count; e++) {
@@ -382,9 +432,12 @@ function select(node) {
   upload(buffers.linePosition, line);
   upload(buffers.lineColour, tint);
   S.lines = count;
-  // Узлы дерева; выбранный — последним, белым и крупнее.
+  // Узлы дерева на показанных ярусах; выбранный — последним, белым и крупнее.
   const chosen = [];
-  marks.forEach((mark, k) => { for (let n = 0; n < mark.length; n++) if (mark[n] && !(k === t && n === i)) chosen.push(S.start[k] + n); });
+  marks.forEach((mark, k) => {
+    if (S.hidden[k]) return;
+    for (let n = 0; n < mark.length; n++) if (mark[n] && !(k === t && n === i)) chosen.push(S.start[k] + n);
+  });
   chosen.push(node);
   const position = new Float32Array(chosen.length * 3), colour = new Float32Array(chosen.length * 3), size = new Float32Array(chosen.length);
   chosen.forEach((n, j) => {
@@ -417,14 +470,16 @@ function describe(t, i, marks, links) {
       what += `, окно обучающей картинки №${p} (MNIST train ${S.pictureIndex[p]})`;
     }
   }
-  const counts = [];
+  const counts = [], skipped = [];
   for (let k = S.tiers.length - 1; k >= 0; k--) {
+    if (S.hidden[k]) { skipped.push(tierTitle(S.tiers[k].name)); continue; }
     let n = 0;
     for (const v of marks[k]) n += v;
     if (n) counts.push(`${tierTitle(S.tiers[k].name)}: ${n.toLocaleString("ru")}`);
   }
   $("pick").innerHTML = `${what}<br><span class="muted">в дереве узлов — ${counts.join(" · ")}; связей — ${links.toLocaleString("ru")}` +
-    `${t === 0 ? " (у бита — только углопозиции, в которые он входит)" : ""}</span> <button class="small" id="unpick">снять</button>`;
+    `${skipped.length ? ` (мимо скрытых: ${skipped.join(", ")})` : ""}` +
+    `${t === 0 ? " (у бита — только первый показанный ярус над ним)" : ""}</span> <button class="small" id="unpick">снять</button>`;
   $("pick").hidden = false;
   $("unpick").onclick = () => select(-1);
 }
