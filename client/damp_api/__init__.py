@@ -62,7 +62,9 @@ MNIST. Проход «код → раскладка → детекторы → �
 """
 from .cache import Cache
 from .damp import Damp, Settings
-from .parts import Digits, DetectorLayer, Elements, Firing, Level, MapDetectors, Memory, KeyholeCodes, Keyholes, TrainedLadder
+from .parts import (
+    Digits, DetectorLayer, Elements, Firing, GraphBuild, Level, MapDetectors, Memory, KeyholeCodes, Keyholes, TrainedLadder,
+)
 from .reports import (
     BenchLevel,
     BenchMethod,
@@ -74,6 +76,7 @@ from .reports import (
     CycleLevel,
     CycleReport,
     Evaluation,
+    HierarchyGraph,
     LayoutSummary,
     LevelFailed,
     LevelMap,
@@ -106,6 +109,7 @@ __all__ = [
     "Firing",
     "Level",
     "TrainedLadder",
+    "GraphBuild",
     "LevelFailed",
     # простые результаты
     "Stage",
@@ -124,6 +128,7 @@ __all__ = [
     "PrimaryMap",
     "PrimarySight",
     "TrainingSticks",
+    "HierarchyGraph",
     "SnapshotReport",
     "Prediction",
     "Evaluation",

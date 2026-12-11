@@ -11,6 +11,7 @@
   <h1>DAMP <span>живой дашборд</span></h1>
   <label id="snapBox" class="snap" hidden>карта <select id="snapshot" title="Снимок обученного цикла из той же папки, что и загруженный"></select></label>
   <button id="infoButton" title="Что за карта загружена, её настройки, чем она отличается от прежней, обозначения">ⓘ карта и настройки</button>
+  <button id="graphButton" title="Граф иерархии этой карты в 3D: биты детекторов → углопозиции → точки уровней → классы; щелчок по узлу — его связи. Открывается в новой вкладке" onclick="window.open('/static/graph3d.html', '_blank')">3D граф</button>
   <span id="status" class="muted">загружаю обученный цикл…</span>
   <span class="grow"></span>
   <span id="legend"></span>

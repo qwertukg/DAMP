@@ -1,0 +1,43 @@
+<!doctype html>
+<html lang="ru">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>DAMP — граф иерархии в 3D</title>
+<link rel="stylesheet" href="/static/dashboard.css">
+<style>
+  body { display: block; overflow: hidden; }
+  #scene { position: fixed; inset: 0; width: 100vw; height: 100vh; display: block; cursor: grab; }
+  #scene.drag { cursor: grabbing; }
+  .panel { position: fixed; background: rgba(26, 29, 35, .92); border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; }
+  #head { top: 10px; left: 10px; max-width: 460px; }
+  #head h1 { font-size: 15px; margin: 0 0 4px; }
+  #head h1 span { color: var(--muted); font-weight: 400; }
+  #tiers { border-collapse: collapse; font-size: 12px; margin-top: 6px; }
+  #tiers td, #tiers th { padding: 1px 10px 1px 0; text-align: right; }
+  #tiers td:first-child, #tiers th:first-child { text-align: left; }
+  #tiers th { color: var(--muted); font-weight: 600; }
+  #pick { bottom: 10px; left: 10px; max-width: 520px; font-size: 12.5px; }
+  #pick[hidden] { display: none; }
+  #pick b { color: var(--lit); }
+  #hint { top: 10px; right: 10px; color: var(--muted); font-size: 12px; }
+  .tag { position: fixed; pointer-events: none; font-size: 12px; color: var(--muted); white-space: nowrap;
+         text-shadow: 0 0 3px #000, 0 0 3px #000; transform: translate(6px, -50%); }
+  #progress { margin-top: 4px; color: var(--pin); }
+  button.small { background: var(--panel-2); color: var(--text); border: 1px solid var(--line); border-radius: 6px; padding: 2px 8px; font: inherit; cursor: pointer; }
+  button.small:hover { border-color: var(--accent); }
+</style>
+</head>
+<body>
+<canvas id="scene"></canvas>
+<div id="tags"></div>
+<div id="head" class="panel">
+  <h1>DAMP <span>граф иерархии карты дашборда</span></h1>
+  <div id="progress">загружаю граф…</div>
+  <table id="tiers" hidden></table>
+</div>
+<div id="pick" class="panel" hidden></div>
+<div id="hint" class="panel">левая кнопка — вращать · правая или Shift — сдвигать · колесо — ближе / дальше · щелчок по узлу — его связи · Esc — снять</div>
+<script src="/static/graph3d.js"></script>
+</body>
+</html>

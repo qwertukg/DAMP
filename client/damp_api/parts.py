@@ -17,6 +17,7 @@
 | `Firing` | 4 | `MapDetectors.fire` | какие детекторы сработали на окнах (§6.5) |
 | `Level` | 2–6 | `Damp.cycle.step` | весь проход уровня разом |
 | `TrainedLadder` | 6, 7 | `Damp.cycle.trained` | обученный цикл и читатель: путь новой картинки по уровням |
+| `GraphBuild` | 6 | `TrainedLadder.graph_build` | сборка графа иерархии обученного цикла (показ в 3D) |
 
 Example:
     >>> digits = damp.stimuli.digits(train=100, test=500)
@@ -34,7 +35,8 @@ import numpy as np
 
 from ._system import system
 from .reports import (
-    LevelMap, LevelVotes, LitSummary, Picture, PrimaryMap, PrimarySight, Sight, SightLevel, SnapshotReport, Stimulus, TrainingSticks,
+    HierarchyGraph, LevelMap, LevelVotes, LitSummary, Picture, PrimaryMap, PrimarySight, Sight, SightLevel, SnapshotReport, Stimulus,
+    TrainingSticks,
 )
 
 
@@ -790,3 +792,95 @@ class TrainedLadder(_Part):
             index=np.asarray(atoms.index[:taught], dtype=np.int64),
             originals=int(groups.original_pictures),
         )
+
+    def graph_build(self) -> "GraphBuild":
+        """Сборка графа иерархии обученного цикла для показа в 3D (вне статьи: показ; связи — §6.6, П.1, П.2).
+
+        Ярусы снизу вверх: биты детекторов кодера кругов уровня 0 (пара «детектор — номер бита»), точки карты уровня 0
+        (штрихи), точки карт уровней 1…N (окна обучающих картинок), классы. Связи идут вниз, «из чего собран узел»:
+        у точки уровня 0 — биты детекторов, сработавших на её штрихе (их OR сверяется с кодом точки до бита); у точки
+        уровня n — точки уровня n − 1 элементов её окна-образца; у класса — точки верхнего уровня с этой цифрой.
+        Связей снимок не хранит: их даёт проход обучающих картинок через этот цикл, по одной картинке на `add`.
+        Узел элемента окна — его точка-образец; если код элемента слился с чужим образцом — у уровня 0 точка с тем же
+        кодом, выше — сильнейшая точка, которую он зажигает на карте своего уровня (§6.1).
+
+        Returns:
+            `GraphBuild`: `pictures` — сколько картинок пройти, `add(i)` — пройти i-ю, `finish()` — граф.
+
+        Raises:
+            ValueError: уровень 0 цикла — не штрихи с кодером кругов (`LADDER_LEVEL0`, `LADDER_LEVEL0_ENCODER`) либо
+                кодер кругов устроен иначе, чем поддержано (перекрытие кругов места, детекторы угла `halving`).
+
+        Example:
+            >>> build = ladder.graph_build()
+            >>> for index in range(build.pictures):
+            ...     build.add(index)
+            >>> graph = build.finish()
+            >>> graph.tiers, graph.counts
+        """
+        with self._session.active():
+            builder = system.ladder_graph().LadderGraphBuilder(self._ladder)
+        return GraphBuild(self._session, builder)
+
+
+def _graph_report(graph) -> HierarchyGraph:  # noqa: ANN001 — damp.cycle.ladder_graph.LadderGraph
+    """Граф системного слоя — простыми значениями."""
+    return HierarchyGraph(
+        tiers=tuple(graph.tiers), counts=tuple(int(value) for value in graph.counts),
+        offsets=tuple(np.asarray(value) for value in graph.offsets), children=tuple(np.asarray(value) for value in graph.children),
+        bit_kind=np.asarray(graph.bit_kind), bit_layer=np.asarray(graph.bit_layer), bit_detector=np.asarray(graph.bit_detector),
+        bit_index=np.asarray(graph.bit_index), bit_y=np.asarray(graph.bit_y), bit_x=np.asarray(graph.bit_x),
+        bit_angle=np.asarray(graph.bit_angle), circle_layers=int(graph.circle_layers), angle_layers=int(graph.angle_layers),
+        angle_period=float(graph.angle_period), side=int(graph.side), classes=np.asarray(graph.classes), stats=dict(graph.stats),
+    )
+
+
+class GraphBuild(_Part):
+    """Этап 6, показ. Сборка графа иерархии обученного цикла по картинке (вне статьи): её делает
+    `TrainedLadder.graph_build`.
+
+    Картинки идут по одной (`add`): между ними вызывающий может делать другую работу — дашборд пропускает вперёд рисунки.
+
+    Example:
+        >>> build = ladder.graph_build()
+        >>> for index in range(build.pictures):
+        ...     build.add(index)
+        >>> graph = build.finish("data/dashboard/graph3d/моя-карта.npz", source="моя-карта")
+    """
+
+    def __init__(self, session: Session, builder) -> None:  # noqa: ANN001
+        super().__init__(session)
+        self._builder = builder
+
+    @property
+    def pictures(self) -> int:
+        """Сколько обучающих картинок пройти: те, чьи штрихи и окна стали точками карт."""
+        return int(self._builder.total)
+
+    def add(self, index: int) -> None:
+        """Провести картинку `index` (0 … `pictures` − 1) через обученный цикл и записать связи её точек.
+
+        Args:
+            index: номер картинки среди `pictures`.
+
+        Raises:
+            RuntimeError: биты детекторов кругов не дали код штриха (кодер устроен иначе).
+        """
+        with self._session.active():
+            self._builder.add(int(index))
+
+    def finish(self, path: "str | None" = None, *, source: str = "") -> HierarchyGraph:
+        """Граф по пройденным картинкам; мерки сборки — в `stats` и событием журнала `dashboard.graph`.
+
+        Args:
+            path: записать граф в этот файл (npz; потом — `Damp.cycle.graph(path)`); `None` — не записывать.
+            source: чей это граф (снимок и его дата): вернётся из `Damp.cycle.graph`.
+
+        Returns:
+            `HierarchyGraph`.
+        """
+        with self._session.active():
+            graph = self._builder.finish()
+            if path is not None:
+                graph.save(path, source=source)
+        return _graph_report(graph)

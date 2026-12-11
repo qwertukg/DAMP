@@ -12,6 +12,7 @@
 | `CycleLevel`, `CycleReport` | уровень цикла и итог цикла | `Cycle.run` |
 | `Sight`, `SightLevel` | путь новой картинки через обученный цикл | `TrainedLadder.see` |
 | `LevelMap`, `TrainingSticks` | карты уровней обученного цикла и углопозиции обучающих картинок | `TrainedLadder.maps`, `TrainedLadder.sticks` |
+| `HierarchyGraph` | граф иерархии обученного цикла: биты детекторов → точки карт уровней → классы | `GraphBuild.finish`, `Cycle.graph` |
 | `Prediction`, `Evaluation` | ответ и точность распознавания | `Recognition.predict`, `Recognition.evaluate` |
 | `BenchScore`, `BenchRobustness`, `BenchMethod`, `BenchLevel`, `BenchReport` | честное сравнение DAMP, kNN и CNN | `Recognition.bench` |
 | `LevelFailed` | ошибка: уровень цикла не сложился | кубики цикла |
@@ -533,6 +534,55 @@ class LevelMap:
     activation_threshold: float
     field_half: int
     merge: object = None
+
+
+@dataclass(frozen=True)
+class HierarchyGraph:
+    """Граф иерархии обученного цикла (вне статьи: показ в 3D). Ярусы снизу вверх: биты, уровень 0, уровни 1…N, классы.
+
+    Узел яруса «биты» — бит детектора кодера кругов уровня 0 (пара «детектор — номер бита кода»): круг места слоя k
+    либо детектор угла слоя j. Узел яруса уровня — точка его карты в порядке раскладки (как `PrimaryMap`, `LevelMap`).
+    Узел-класс — цифра. Связи идут вниз, «из чего собран узел»: у точки уровня 0 — биты сработавших на её штрихе
+    детекторов (их OR — ровно код точки), у точки уровня n — точки уровня n − 1 элементов её окна (П.1, П.2), у класса
+    — точки верхнего уровня с этой цифрой.
+
+    Attributes:
+        tiers: имена ярусов снизу вверх: `"bits"`, `"level0"`, `"level1"`, …, `"classes"`.
+        counts: узлов в каждом ярусе.
+        offsets: по ярусу выше битов (`tiers[1:]`): начало связей каждого узла, (узлов + 1,).
+        children: по ярусу выше битов: номера узлов яруса ниже; связи узла i — `children[t][offsets[t][i]:offsets[t][i + 1]]`.
+        bit_kind: вид детектора бита: 0 — круг места, 1 — детектор угла, (B,).
+        bit_layer: слой круга (0 — круг на всю картинку) либо слой детекторов угла (0 — самый широкий), (B,).
+        bit_detector: номер круга в слое (строка · n + столбец) либо номер детектора угла в слое, (B,).
+        bit_index: номер бита в коде углопозиции, (B,).
+        bit_y: центр круга, пиксели картинки (NaN у детектора угла), (B,).
+        bit_x: то же по горизонтали, (B,).
+        bit_angle: середина участка детектора угла, градусы (NaN у круга места), (B,).
+        circle_layers: слоёв кругов кодера (детекторы угла — на кругах нижнего слоя).
+        angle_layers: слоёв детекторов угла.
+        angle_period: круг угла, градусов.
+        side: сторона картинки, пикселей.
+        classes: цифра каждого узла-класса, (C,).
+        stats: мерки сборки: сколько штрихов и окон нашли свою точку и как (своя, тот же код, сильнейшая зажжённая).
+    """
+
+    tiers: tuple[str, ...]
+    counts: tuple[int, ...]
+    offsets: tuple[object, ...]
+    children: tuple[object, ...]
+    bit_kind: object
+    bit_layer: object
+    bit_detector: object
+    bit_index: object
+    bit_y: object
+    bit_x: object
+    bit_angle: object
+    circle_layers: int
+    angle_layers: int
+    angle_period: float
+    side: int
+    classes: object
+    stats: dict = field(default_factory=dict)
 
 
 @dataclass(frozen=True)

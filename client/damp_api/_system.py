@@ -198,6 +198,13 @@ class System:
 
         return TrainedLadder
 
+    def ladder_graph(self):  # noqa: ANN201
+        """Граф иерархии обученного цикла для показа (вне статьи): модуль со сборщиком LadderGraphBuilder и графом
+        LadderGraph (save, load)."""
+        from damp.cycle import ladder_graph
+
+        return ladder_graph
+
     def snapshot_settings(self, path: str) -> tuple[dict[str, object], dict]:
         """Настройки счёта из снимка (только ключи нынешнего файла настроек) и описание снимка."""
         ladder = self.trained_ladder_class()

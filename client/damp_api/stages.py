@@ -27,7 +27,8 @@ from pathlib import Path
 
 from ._system import system
 from .parts import (
-    Digits, Elements, Firing, Level, MapDetectors, Memory, Session, KeyholeCodes, Keyholes, TrainedLadder, _snapshot_report,
+    Digits, Elements, Firing, Level, MapDetectors, Memory, Session, KeyholeCodes, Keyholes, TrainedLadder, _graph_report,
+    _snapshot_report,
 )
 from .reports import (
     Code,
@@ -39,6 +40,7 @@ from .reports import (
     BenchScore,
     CycleReport,
     Evaluation,
+    HierarchyGraph,
     LayoutSummary,
     LevelFailed,
     PinwheelReport,
@@ -770,6 +772,26 @@ class Cycle(_Stage):
             except (ValueError, KeyError, TypeError, OSError):  # другой формат или повреждённое описание
                 continue
         return tuple(found)
+
+    def graph(self, path: str) -> "tuple[HierarchyGraph, str]":
+        """Кубик. Граф иерархии обученного цикла из файла (`GraphBuild.finish(path)`) — без сборки (вне статьи: показ).
+
+        Args:
+            path: файл графа (npz).
+
+        Returns:
+            (`HierarchyGraph`, `source` — чей это граф, как записано при `finish`).
+
+        Raises:
+            FileNotFoundError: файла нет.
+            ValueError: файл другого формата.
+
+        Example:
+            >>> graph, source = damp.cycle.graph("data/dashboard/graph3d/trained-0.13.11-600-fav-l0.npz")
+            >>> graph.tiers, graph.counts
+        """
+        graph, source = system.ladder_graph().LadderGraph.load(path)
+        return _graph_report(graph), source
 
     def run(self, train: int, test: int, *, split: str = "test", map_points: int | None = None,
             shifts: tuple[tuple[int, int], ...] | None = None) -> CycleReport:

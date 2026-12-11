@@ -16,6 +16,7 @@
 | `GET /api/snapshots` | карты на выбор: снимки из папки загруженного снимка (`--load`), какой загружен, их сверка в этом запуске и ход фоновой сверки (`checking`); можно ли менять и почему нет |
 | `GET /api/settings` | настройки карты, которая сейчас отвечает: значение из снимка, значение своего `config.toml`, раздел, тег и пояснение из комментариев файла настроек; описание снимка |
 | `POST /api/load` | `{"name": снимок}` → цикл другого снимка без перезапуска; сверка — только при первой загрузке снимка в этом запуске: первая картинка сразу, остальные в фоне |
+| `GET /api/graph` | граф иерархии карты для страницы `static/graph3d.html` (3D): ярусы снизу вверх — биты детекторов кодера кругов, точки карт уровней 0…N, классы — и связи «из чего собран узел». Первый запрос запускает сборку в фоне (обучающие картинки по одной через обученный цикл, рисунки идут вперёд): пока она идёт — ход сборки (`ready: false`); у снимка граф пишется в `graph3d/<снимок>.npz` рядом с папкой снимка и при следующих запусках читается оттуда |
 
 Рисунки считают рабочие процессы (`DASHBOARD_WORKERS`): у каждого свой обученный цикл, поэтому несколько рисунков
 идут параллельно и страница обновляется чаще. Рисунок, которым штрих закончен, считает главный процесс: его итог
@@ -50,7 +51,9 @@ from urllib.parse import parse_qs, urlparse
 
 import numpy as np
 
-from damp_api import Damp, LevelMap, PrimaryMap, PrimarySight, Sight, SnapshotReport, TrainedLadder, TrainingSticks
+from damp_api import (
+    Damp, HierarchyGraph, LevelMap, PrimaryMap, PrimarySight, Sight, SnapshotReport, TrainedLadder, TrainingSticks,
+)
 
 STATIC = Path(__file__).resolve().parent / "static"
 KINDS = {".html": "text/html; charset=utf-8", ".js": "text/javascript; charset=utf-8", ".css": "text/css; charset=utf-8"}
@@ -59,6 +62,7 @@ SIDE = 28  # сторона рисунка, как у MNIST
 # двумя кадрами удваивала бы время кадра (замер 2026-12-08: рисунок 0.2–0.3 с, с картинкой сверки между кадрами — 0.5–0.6 с).
 CHECK_IDLE_SECONDS = 2.0
 BODY_LIMIT = 65536  # рисунок 28×28 в base64 — около килобайта
+GRAPH_FOLDER = "graph3d"  # графы иерархии снимков: папка рядом со снимками (data/dashboard/graph3d/<снимок>.npz)
 
 
 class ConfigNotes:
@@ -297,6 +301,39 @@ class DashboardData:
         return {"keyholes": packed(np.asarray(found.lit_keyhole)[chosen][order], "<u2"), "values": packed(values[order], "<f4")}
 
 
+    @staticmethod
+    def graph(graph: HierarchyGraph, maps: tuple[LevelMap, ...], primary: "PrimaryMap | None", sticks: TrainingSticks) -> dict:
+        """Граф иерархии для страницы 3D: по ярусу — узлы и связи вниз (начало связей узла и номера узлов яруса ниже);
+        у ярусов уровней — клетки точек на карте и цифры, у битов — детектор, номер бита и место детектора."""
+        shown: dict[str, object] = {f"level{level.number}": level for level in maps}
+        if primary is not None:
+            shown["level0"] = primary
+        tiers = []
+        for number, name in enumerate(graph.tiers):
+            tier: dict = {"name": name, "count": int(graph.counts[number])}
+            if number:
+                tier["offsets"] = packed(graph.offsets[number - 1], "<u4")
+                tier["children"] = packed(graph.children[number - 1], "<u4")
+            layout = shown.get(name)
+            if layout is not None:
+                tier.update({"height": int(layout.height), "width": int(layout.width), "cells": packed(layout.cells, "<i2"),
+                             "labels": packed(layout.labels, "u1")})
+                if isinstance(layout, LevelMap):
+                    tier["picture"] = packed(layout.point_picture, "<i4")
+            tiers.append(tier)
+        return {
+            "ok": True, "ready": True, "tiers": tiers, "classes": [int(value) for value in graph.classes],
+            "bits": {"kind": packed(graph.bit_kind, "u1"), "layer": packed(graph.bit_layer, "u1"),
+                     "detector": packed(graph.bit_detector, "<i4"), "bit": packed(graph.bit_index, "<i4"),
+                     "y": packed(graph.bit_y, "<f4"), "x": packed(graph.bit_x, "<f4"), "angle": packed(graph.bit_angle, "<f4"),
+                     "circleLayers": graph.circle_layers, "angleLayers": graph.angle_layers, "anglePeriod": graph.angle_period,
+                     "side": graph.side},
+            # Картинка точки — номер среди обучающих: её цифра и номер в MNIST train.
+            "pictureLabel": packed(sticks.labels, "u1"), "pictureIndex": packed(sticks.index, "<i4"),
+            "stats": graph.stats,
+        }
+
+
 def encoded(payload: dict) -> bytes:
     """Ответ страницы байтами JSON."""
     return json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
@@ -510,6 +547,10 @@ class DashboardServer:
         self._examples = None  # (картинки, цифры) MNIST t10k для кнопки «пример»
         self._now = damp  # Damp карты, которая сейчас отвечает: после смены карты — с настройками её снимка
         self._settings: bytes = b""  # ответ /api/settings этой карты (собирается по первому запросу)
+        # Граф иерархии карты (GET /api/graph): собирается в фоне по первому запросу; знак сборки сменился — прежняя выходит.
+        self._graph: bytes = b""
+        self._graph_token: object = None
+        self._graph_progress: dict = {"running": False, "done": 0, "total": 0, "error": "", "from": ""}
 
     @property
     def address(self) -> str:
@@ -597,6 +638,8 @@ class DashboardServer:
         self._model = json.dumps(model, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
         self._ladder, self._maps, self._answers = ladder, maps, SightAnswers(ladder, maps, self._lit)
         self._now, self._settings = damp, b""
+        self._graph, self._graph_token = b"", None  # граф прежней карты не годится: сборка (если шла) выходит
+        self._graph_progress = {"running": False, "done": 0, "total": 0, "error": "", "from": ""}
 
     LOCAL = ("DASHBOARD_", "LOG_", "CACHE_", "RERUN_", "FIGURE_", "README_FIGURES_", "BENCH_")  # настройки машины и страницы
 
@@ -626,6 +669,73 @@ class DashboardServer:
             payload = {"ok": True, "snapshot": snapshot, "config": own.settings.path.name, "version": damp.version, "settings": rows}
             self._settings = json.dumps(payload, ensure_ascii=False, separators=(",", ":"), default=str).encode("utf-8")
         return self._settings
+
+    def graph(self) -> bytes:
+        """Граф иерархии карты (`GET /api/graph`) — байты JSON. Готов — сам граф; нет — ход сборки (`ready: false`), а
+        первый запрос запускает её в фоне."""
+        if self._graph:
+            return self._graph
+        if self._graph_token is None and not self._graph_progress.get("error") and self._ladder is not None:
+            token = object()
+            self._graph_token = token
+            self._graph_progress = {"running": True, "done": 0, "total": 0, "error": "", "from": ""}
+            threading.Thread(target=self._graph_run, args=(token, self._ladder, self._maps, self._current), daemon=True).start()
+        return json.dumps({"ok": True, "ready": False, **self._graph_progress}, ensure_ascii=False).encode("utf-8")
+
+    def _graph_run(self, token: object, ladder: TrainedLadder, maps: tuple[LevelMap, ...], name: str) -> None:
+        """Фон: граф иерархии карты — из файла рядом со снимком (если он той же карты) либо сборкой: обучающие картинки
+        по одной через обученный цикл под замком смены карты, рисунки, ждущие очереди, идут вперёд. Граф снимка
+        пишется в файл: следующий запуск его не собирает."""
+        try:
+            report = ladder.snapshot
+            path = self._root / GRAPH_FOLDER / f"{name}.npz" if self._root is not None and name and report is not None else None
+            source = "" if report is None else f"{name}|{report.version}|{report.commit}|{report.created}|{report.label}"
+            graph = None
+            if path is not None and path.is_file():
+                try:
+                    found, saved = self._damp.cycle.graph(str(path))
+                    graph = found if saved == source else None
+                except (OSError, ValueError, KeyError):
+                    graph = None  # файл не читается — граф собирается заново
+                if graph is not None:
+                    self._graph_progress = {**self._graph_progress, "from": str(path)}
+            if graph is None:
+                with self._switch:
+                    if token is not self._graph_token:
+                        return
+                    build = ladder.graph_build()
+                total = build.pictures
+                self._graph_progress = {**self._graph_progress, "total": total}
+                for index in range(total):
+                    while token is self._graph_token and self._wanted:
+                        time.sleep(0.02)  # рисунок ждёт очереди — он первый
+                    with self._switch:
+                        if token is not self._graph_token:
+                            return
+                        build.add(index)
+                    self._graph_progress = {**self._graph_progress, "done": index + 1}
+                with self._switch:
+                    if token is not self._graph_token:
+                        return
+                    graph = build.finish(None if path is None else str(path), source=source)
+            with self._switch:  # первичная карта читает настройки — в очередь с рисунками
+                if token is not self._graph_token:
+                    return
+                primary = ladder.primary_map()
+            payload = DashboardData.graph(graph, maps, primary, ladder.sticks())
+            body = json.dumps(payload, ensure_ascii=False, separators=(",", ":")).encode("utf-8")
+            if token is self._graph_token:
+                self._graph = body
+                self._graph_progress = {**self._graph_progress, "running": False}
+                if self._notify is not None:
+                    links = int(graph.stats.get("links", 0))
+                    self._notify(f"граф иерархии готов: ярусов {len(graph.tiers)}, узлов {sum(graph.counts)}, связей {links}"
+                                 + (f" (файл {path})" if path is not None else ""))
+        except Exception as error:  # noqa: BLE001 — фон не должен ронять сервер: причина — на страницу и в консоль
+            if token is self._graph_token:
+                self._graph_progress = {**self._graph_progress, "running": False, "error": f"{type(error).__name__}: {error}"}
+                if self._notify is not None:
+                    self._notify(f"граф иерархии не собран: {type(error).__name__}: {error}")
 
     @property
     def ladder(self) -> TrainedLadder | None:
@@ -870,6 +980,9 @@ class DashboardServer:
                     return
                 if path == "/api/status":
                     self._json({"ok": True, **server.status()})
+                    return
+                if path == "/api/graph":
+                    self._send(200, server.graph(), "application/json; charset=utf-8")
                     return
                 if path == "/api/snapshots":
                     self._json({"ok": True, **server.snapshots()})
