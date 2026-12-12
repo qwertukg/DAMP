@@ -1,0 +1,238 @@
+<!doctype html>
+<html lang="ru">
+<title>Кодирование: детекторы над текстом</title>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#232c39;--faint:#cad1d8;--accent:#325c93;--mono:"IBM Plex Mono",Consolas,monospace;--font:Inter,"Segoe UI",system-ui,sans-serif}
+body{margin:0;background:white;color:var(--ink);font:13px var(--font)}
+main{width:100%;padding:clamp(12px,3vh,32px) 0}
+#viewport{direction:rtl;overflow:auto}
+#aligned{position:relative;min-width:100%;isolation:isolate}
+#aligned::before{content:"";position:absolute;z-index:-1;top:0;bottom:0;left:var(--axis-x);width:1px;background:#c4d3e4;pointer-events:none}
+section{direction:rtl}
+button{font:inherit;color:inherit;padding:0;border:0;background:none;cursor:pointer}
+button:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+.family-row{display:grid;grid-template-columns:var(--gutter) repeat(var(--letter-count),var(--track));grid-auto-rows:18px}
+.family-row:nth-child(3n+1):not(:first-child){margin-top:6px}
+.family-label,.position-rail{font:10px/18px var(--mono);color:#647181;direction:ltr}
+.family-label{grid-column:1;grid-row:1;justify-self:end;padding-left:12px}
+.det{align-self:start;position:relative;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);height:16px;margin:0 1px;line-height:13px;border-bottom:1px solid #bac3cc;font:11px/13px var(--mono);white-space:nowrap}
+.det::before,.det::after{content:"";position:absolute;bottom:0;width:1px;height:4px;background:#8e9aa6}
+.det::before{left:0}.det::after{right:0}
+.det span,.det strong{direction:ltr;overflow:hidden;text-overflow:ellipsis}
+.det .origin{font-weight:600;color:var(--accent)}
+.det:hover,.det[aria-pressed=true]{border-color:var(--accent);background:#edf2f8}
+#editor{position:relative;margin:9px 0 7px}
+#input{position:absolute;width:1px;height:1px;right:var(--gutter);padding:0;opacity:0;pointer-events:none}
+#positions{display:flex;align-items:center;min-height:36px}
+.position-rail{flex:0 0 var(--gutter);text-align:left;padding-left:12px}
+.position-cell{width:var(--track);flex:none;display:grid;place-items:center;border-top:1px solid #dce1e5;border-bottom:1px solid #dce1e5;height:38px}
+.pos{position:relative;min-width:27px;height:27px;border-radius:4px;direction:ltr;font:500 17px var(--mono)}
+.selected .pos{background:var(--ink);color:white}
+.pos.text-selected{outline:1px solid var(--accent)}
+#editor:focus-within .caret-before::before,#editor:focus-within .caret-after::after{content:"";position:absolute;width:1px;top:5px;bottom:5px;background:currentColor}
+.caret-before::before{right:2px}.caret-after::after{left:2px}
+.input-empty{height:32px;border-bottom:1px solid var(--faint);color:#536173}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+</style>
+<main>
+<div id="viewport"><div id="aligned">
+<section aria-label="Детекторы">
+  <div id="matrix" aria-label="Детекторы над буквами"></div>
+</section>
+<section aria-label="Поле ввода">
+  <div id="editor">
+    <textarea id="input" rows="1" dir="rtl" aria-label="Текст справа налево">мама</textarea>
+    <div id="positions" aria-label="Поле ввода по клеткам"></div>
+    <output id="detail" class="sr-only" aria-live="polite"></output>
+  </div>
+</section>
+</div></div>
+</main>
+<script>
+'use strict';
+const groups=['L1','L2','L3','C1','C2','C3','R1','R2','R3'];
+// Indices grow from right to left. An even center window takes the extra cell to the left.
+const ranges=[[0,0],[0,1],[0,2],[0,0],[0,1],[-1,1],[0,0],[-1,0],[-2,0]];
+const feature=(i,c)=>c.codePointAt(0)*9+i;
+const symbol=id=>String.fromCodePoint(Math.floor(id/9));
+const key=map=>JSON.stringify([...map].sort((a,b)=>a[0]-b[0]));
+const glyph=c=>({' ':'␣','\n':'↵','\r':'␍','\t':'⇥'})[c]??c;
+
+function build(input){
+  const text=Array.from(input),detectors=new Map();
+  const positions=text.map((c,i)=>{
+    const windows=ranges.map(([l,r],j)=>{
+      const start=Math.max(0,i+l),end=Math.min(text.length,i+r+1);
+      const raw=text.slice(start,end);
+      const counts=new Map();
+      for(const char of raw)counts.set(char,1+(counts.get(char)||0));
+      const values=new Map([...counts].map(([char,n])=>[feature(j,char),n]));
+      const tag=key(values);
+      if(!detectors.has(tag))detectors.set(tag,{kind:'detector',family:j,label:groups[j],values});
+      return {raw,counts,start,end,node:detectors.get(tag)};
+    });
+    return {label:(i+1)+' · '+glyph(c),c,i,windows};
+  });
+  return {positions};
+}
+
+const el=id=>document.getElementById(id);
+const input=el('input'),matrix=el('matrix'),positions=el('positions');
+const viewport=el('viewport'),aligned=el('aligned');
+const rail=64,minTrack=42,maxTrack=76;
+let track=minTrack,width=0,gutter=rail;
+
+function layout() {
+  const visibleWidth=Math.max(220,viewport.clientWidth);
+  const count=model.positions.length;
+  track=Math.min(maxTrack,Math.max(minTrack,Math.floor((visibleWidth-rail)/Math.max(1,count))));
+  width=Math.max(visibleWidth,rail+track*count);
+  gutter=Math.max(rail,Math.floor((width-track*count)/2));
+  viewport.style.overflowX=width>visibleWidth?'auto':'hidden';
+  aligned.style.width=width+'px';
+  aligned.style.setProperty('--data-width',track*count+'px');
+  aligned.style.setProperty('--track',track+'px');
+  aligned.style.setProperty('--gutter',gutter+'px');
+  aligned.style.setProperty('--letter-count',String(Math.max(1,count)));
+  aligned.style.setProperty('--visible-width',visibleWidth+'px');
+}
+let model,selected=1,active=null,timer;
+function control(text,style){
+  const b=document.createElement('button');
+  b.type='button';b.className=style;b.textContent=text;return b;
+}
+const cellX=i=>width-gutter-(i+.5)*track;
+let offsets=[];
+function select(p){
+  selected=p.i;active=null;update();
+}
+function rebuild(followCaret=false){
+  model=build(input.value);
+  offsets=[0];
+  for(const p of model.positions)offsets.push(offsets.at(-1)+p.c.length);
+  if(followCaret)selected=Array.from(input.value.slice(0,input.selectionStart)).length-1;
+  selected=Math.max(0,Math.min(selected,model.positions.length-1));active=null;
+  matrix.replaceChildren();positions.replaceChildren();layout();
+
+  const label=document.createElement('div');label.className='position-rail';
+  label.textContent='Текст';label.setAttribute('aria-hidden','true');positions.append(label);
+  for(const p of model.positions){
+    const b=control(glyph(p.c),'pos');
+    b.setAttribute('aria-label','Позиция '+p.label);
+    b.title='Щелчок ставит курсор.';
+    b.onclick=e=>{
+      select(p);
+      input.focus({preventScroll:true});
+      const box=b.getBoundingClientRect();
+      const boundary=e.detail&&e.clientX>box.left+box.width/2?p.i:p.i+1;
+      input.setSelectionRange(offsets[boundary],offsets[boundary]);
+      showCaret();
+    };
+    const cell=document.createElement('div');cell.className='position-cell';cell.append(b);positions.append(cell);
+  }
+  if(!model.positions.length){
+    const empty=control('Введите текст…','input-empty');
+    empty.onclick=()=>input.focus({preventScroll:true});positions.append(empty);
+  }
+  update();
+  if(followCaret)reveal(selected);
+}
+
+function reveal(index){
+  const cell=positions.querySelectorAll('.position-cell')[index];
+  if(!cell)return;
+  const visible=viewport.getBoundingClientRect(),box=cell.getBoundingClientRect();
+  if(box.left<visible.left)viewport.scrollLeft+=box.left-visible.left;
+  else if(box.right>visible.right-gutter)viewport.scrollLeft+=box.right-visible.right+gutter;
+}
+
+function showCaret(){
+  const start=input.selectionStart,end=input.selectionEnd;
+  positions.querySelectorAll('.pos').forEach((b,i)=>{
+    b.classList.toggle('caret-before',start===end&&i===0&&start===0);
+    b.classList.toggle('caret-after',start===end&&offsets[i+1]===start);
+    b.classList.toggle('text-selected',start<offsets[i+1]&&end>offsets[i]);
+  });
+}
+function update(){
+  const p=model.positions[selected];
+  aligned.style.setProperty('--axis-x',cellX(selected)+'px');
+  matrix.replaceChildren();
+  if(p){
+    groups.forEach((name,j)=>{
+      const row=document.createElement('div');row.className='family-row';
+      row.dataset.family=name;
+      const label=document.createElement('div');label.className='family-label';
+      label.textContent=name;row.append(label);
+      {
+        const {raw,counts,node,start,end}=p.windows[j];
+        const owner=p.i;
+        const b=control('','det');b.dataset.side=name[0];b.dataset.owner=owner;
+        b.dataset.family=name;b.dataset.span=end-start;
+        b.style.gridColumn=(start+2)+' / '+(end+2);
+        b.style.gridRow=1;
+        b.title=name+' · «'+raw.map(glyph).join('')+'» · ширина '+name[1];
+        b.setAttribute('aria-pressed',String(active===node));
+        b.setAttribute('aria-label','Позиция '+(owner+1)+' · '+b.title);
+        const seen=new Set();
+        raw.forEach((char,k)=>{
+          const first=!seen.has(char),multiplicity=counts.get(char);
+          const token=document.createElement(first&&multiplicity>1?'strong':'span');
+          token.textContent=glyph(char)+(first&&multiplicity>1?'×'+multiplicity:'');
+          if(start+k===owner)token.className='origin';
+          seen.add(char);b.append(token);
+        });
+        b.onclick=()=>{active=selected===owner&&active===node?null:node;selected=owner;update()};
+        row.append(b);
+      }
+      matrix.append(row);
+    });
+  }
+
+  positions.querySelectorAll('.position-cell').forEach((cell,i)=>{
+    cell.classList.toggle('selected',i===selected);
+    cell.lastElementChild.setAttribute('aria-pressed',i===selected);
+  });
+  let detail=p?'Позиция '+p.label:'Введите текст.';
+  const window=p?.windows.find(w=>w.node===active);
+  if(window)detail+=' · '+active.label+' · окно «'+window.raw.map(glyph).join('')+'»';
+  if(active?.kind==='detector') detail+=' · '+[...active.values].map(([id,n])=>glyph(symbol(id))+'×'+n).join(', ');
+  el('detail').textContent=detail;
+  showCaret();
+}
+input.addEventListener('input',()=>{clearTimeout(timer);timer=setTimeout(()=>rebuild(true),80)});
+input.addEventListener('click',showCaret);
+input.addEventListener('select',showCaret);
+input.addEventListener('focus',showCaret);
+input.addEventListener('keydown',event=>{
+  if(!['ArrowLeft','ArrowRight'].includes(event.key)||event.ctrlKey||event.metaKey||event.altKey||event.isComposing)return;
+  if(offsets.at(-1)!==input.value.length)return;
+  event.preventDefault();
+  const start=input.selectionStart,end=input.selectionEnd,backward=input.selectionDirection==='backward';
+  const endOfSelection=backward?start:end;
+  const moveLeft=event.key==='ArrowLeft';
+  const direction=moveLeft?1:-1;
+  const edge=offsets.indexOf(endOfSelection);
+  const next=offsets[Math.max(0,Math.min(offsets.length-1,edge+direction))];
+  const target=(!event.shiftKey&&start!==end)?(moveLeft?end:start):next;
+  if(event.shiftKey){
+    const anchor=backward?end:start;
+    input.setSelectionRange(Math.min(anchor,target),Math.max(anchor,target),target<anchor?'backward':'forward');
+  }else input.setSelectionRange(target,target);
+  if(model.positions.length){
+    selected=Math.max(0,Math.min(model.positions.length-1,offsets.indexOf(target)-1));
+    active=null;update();reveal(selected);
+  }
+});
+rebuild();
+let viewportWidth=viewport.clientWidth;
+new ResizeObserver(()=>{
+  if(viewportWidth===viewport.clientWidth)return;
+  viewportWidth=viewport.clientWidth;
+  layout();
+  update();
+}).observe(viewport);
+</script>
+</html>

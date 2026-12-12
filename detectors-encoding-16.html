@@ -1,0 +1,831 @@
+<!doctype html>
+<html lang="ru">
+<title>Кодирование: детекторы над текстом</title>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#232c39;--faint:#cad1d8;--accent:#325c93;--mono:"IBM Plex Mono",Consolas,monospace;--font:Inter,"Segoe UI",system-ui,sans-serif}
+body{margin:0;background:white;color:var(--ink);font:13px var(--font)}
+main{width:100%;padding:0;display:flex;flex-direction:column;max-height:100vh;max-height:100dvh}
+#viewport{min-height:0}
+.layer-control{display:flex;align-items:center;flex-wrap:wrap;gap:5px 0;margin:6px 0 3px;font:12px var(--font)}
+.layer-control label{width:52px;padding-left:6px;color:#536173}
+#layers{width:24ch;max-width:calc(100% - 58px);border:1px solid #b9c3ce;border-radius:3px;padding:4px 6px;color:var(--ink);background:white;font:12px var(--mono)}
+#layers:focus{outline:1px solid var(--accent)}
+.layer-control .auto-layer{display:inline-flex;align-items:center;gap:4px;width:auto;padding:0;margin-left:8px}
+#auto-layers{margin:0;accent-color:var(--accent)}
+#layers[aria-invalid=true]{border-color:#a44237}
+#layer-error{margin-left:6px;color:#923d34}
+.layer-control .prune{display:inline-flex;align-items:center;gap:6px;width:auto;margin-left:18px;padding:0}
+#prune{width:5ch;border:1px solid #b9c3ce;border-radius:3px;padding:3px 4px;font:12px var(--mono);color:var(--ink)}
+.layer-control .file-load{display:inline-flex;align-items:center;width:auto;margin-left:14px;padding:2px 8px;border:1px solid #b9c3ce;border-radius:3px;cursor:pointer;color:var(--ink)}
+.layer-control .file-load:hover{border-color:var(--accent)}
+.file-load input{display:none}
+#memory-info{margin-left:14px;color:#536173;font-variant-numeric:tabular-nums}
+#memory-info b{color:var(--ink);font-weight:600}
+#viewport{direction:ltr;overflow:auto;max-height:100vh;max-height:100dvh;overscroll-behavior:contain}
+#aligned{padding-top:5px}
+#aligned{position:relative;min-width:100%;isolation:isolate}
+#aligned::before{content:"";position:absolute;z-index:-1;top:0;bottom:0;left:var(--axis-x);width:1px;background:#c4d3e4;pointer-events:none}
+section{direction:ltr}
+button{font:inherit;color:inherit;padding:0;border:0;background:none;cursor:pointer}
+button:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+.family-row{display:grid;grid-template-columns:var(--gutter) repeat(var(--letter-count),var(--track));grid-auto-rows:clamp(16px,2.4vh,18px)}
+.family-band{position:relative}
+.family-band+.family-band{margin-top:clamp(1px,.45vh,4px)}
+.family-band .family-label{position:absolute;top:50%;left:6px;padding:0;transform:translateY(-50%)}
+.family-label,.position-rail{font:10px/18px var(--mono);color:#647181;direction:ltr}
+.family-label{grid-column:1;grid-row:1;justify-self:start;padding-left:6px}
+.det{align-self:start;position:relative;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);height:16px;margin:0 1px;line-height:13px;border-bottom:1px solid var(--side,#bac3cc);font:11px/13px var(--mono);white-space:nowrap}
+/* Цвет подчёркивания — сторона детектора: левые зелёные, средние жёлтые, правые красные. */
+.family-row[data-side=L]{--side:#008a17}
+.family-row[data-side=C]{--side:#f2a600}
+.family-row[data-side=R]{--side:#ec4647}
+.det::before,.det::after{content:"";position:absolute;bottom:0;width:1px;height:4px;background:var(--side,#8e9aa6)}
+.det::before{left:0}.det::after{right:0}
+/* Окно уходит за край экрана — засечки на этом конце нет. */
+.det.cut-left::before,.det.cut-right::after{display:none}
+.det span{direction:ltr;overflow:hidden;text-overflow:ellipsis}
+.det .origin{font-weight:600;color:var(--accent)}
+/* Повтор буквы в окне детектора бит не зажигает — не показывается; клетка остаётся, буквы стоят над своими местами. */
+.det .repeat{visibility:hidden}
+.det:hover,.det[aria-pressed=true]{border-color:var(--accent);background:#edf2f8}
+.det-off{align-self:center;margin:0 1px;border-bottom:1px dashed var(--side,#cdd5de)}
+.family-row.skipped .family-label{color:#8793a1}
+#editor{position:relative;margin:4px 0 2px}
+#input{position:absolute;width:1px;height:1px;left:var(--gutter);padding:0;opacity:0;pointer-events:none}
+#positions{display:flex;align-items:center;min-height:32px;cursor:text;background:linear-gradient(#dce1e5,#dce1e5) var(--gutter) 0 / calc(100% - var(--gutter)) 1px no-repeat,linear-gradient(#dce1e5,#dce1e5) var(--gutter) 100% / calc(100% - var(--gutter)) 1px no-repeat}
+.position-rail{flex:0 0 var(--gutter);text-align:left;padding-left:6px}
+.position-cell{width:var(--track);flex:none;display:grid;place-items:center;height:32px}
+.pos{position:relative;min-width:27px;height:27px;border-radius:4px;direction:ltr;font:500 17px var(--mono)}
+.selected .pos{background:var(--ink);color:white}
+.pos.text-selected{outline:1px solid var(--accent)}
+#editor:focus-within .caret-before::before,#editor:focus-within .caret-after::after{content:"";position:absolute;width:1px;top:5px;bottom:5px;background:currentColor}
+.caret-before::before{left:2px}.caret-after::after{right:2px}
+.input-empty{height:32px;border-bottom:1px solid var(--faint);color:#536173}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#bits-row,#gauss-row{display:flex;align-items:center;margin:2px 0 4px}
+#graph{display:block;direction:ltr;margin-top:6px}
+#graph .tier{font:10px var(--mono);fill:#647181}
+#graph .edge{fill:none;stroke:#858b96;opacity:.12}
+#graph .edge.mine{stroke:#3767aa;opacity:.75}
+#graph .box{fill:white;stroke:#c5cdd4}
+#graph .chosen .box{fill:#243e61;stroke:#243e61}
+#graph .node-label{font:11px var(--mono);fill:var(--ink)}
+#graph .chosen .node-label{fill:white}
+#graph .bit{fill:#d5dbe1}
+#graph .bit.used{fill:#8e9aa6}
+#graph .bit.lit{fill:var(--ink)}
+#graph .letter{font:11px var(--mono);fill:var(--ink)}
+#graph .weight{font:10px var(--mono);fill:#3767aa;paint-order:stroke;stroke:white;stroke-width:3px}
+#graph .det-box{fill:white;stroke:var(--side,#8e9aa6);stroke-width:1.5}
+#graph .det-label{font:10px var(--mono);fill:var(--ink)}
+#graph .det-edge{fill:none;stroke:var(--side,#8e9aa6);opacity:.35}
+#graph [data-side=L]{--side:#008a17}
+#graph [data-side=C]{--side:#f2a600}
+#graph [data-side=R]{--side:#ec4647}
+#graph .times{font:10px var(--mono);fill:#3767aa;paint-order:stroke;stroke:white;stroke-width:3px}
+#graph .chain{fill:none;stroke:var(--side,#8e9aa6);opacity:.9}
+#graph .chain-weight{font:10px var(--mono);fill:var(--side,#536173);paint-order:stroke;stroke:white;stroke-width:3px}
+#graph .layer{font:9px var(--mono);fill:#9aa4af}
+#graph .ghost .det-box{stroke-dasharray:3 2;opacity:.55}
+#graph .ghost .det-label{opacity:.55}
+#graph .code-edge{fill:none;stroke:#3767aa;stroke-dasharray:4 3;opacity:.8}
+#graph .code-box{fill:white;stroke:#243e61;stroke-dasharray:4 3}
+#bits,#gauss{flex:none;display:block;shape-rendering:crispEdges}
+#bits .off,#gauss .off{fill:#eef1f4}
+#bits .on,#gauss .on{fill:var(--ink)}
+#bits .letter,#gauss .letter{font:11px var(--mono);fill:var(--ink)}
+</style>
+<main>
+<div class="layer-control"><label for="layers">Слои</label><input id="layers" type="text" value="1 3 5 9 17 33" readonly autocomplete="off" spellcheck="false" aria-describedby="layer-error" title="Ширины слоёв через пробел или запятую. Боковые окна на 1 больше: кроме своих букв захватывают саму букву."><label class="auto-layer"><input id="auto-layers" type="checkbox" checked>Авто</label><span id="layer-error" role="status"></span><label class="prune" title="Чистка памяти: узлы-детекторы, которые зажглись меньше чем на k позициях текста, забываются">забыть узлы реже <input id="prune" type="number" min="1" step="1" value="2"> раз</label><label class="file-load" title="Текст из файла (UTF-8): буквы — строчные, пробелы и переводы строк подряд — один пробел">текст из файла<input id="file" type="file" accept=".txt,text/plain"></label><span id="memory-info"></span></div>
+<div id="viewport"><div id="aligned">
+<section aria-label="Детекторы">
+  <div id="matrix" aria-label="Детекторы над буквами"></div>
+</section>
+<section aria-label="Поле ввода">
+  <div id="editor">
+    <textarea id="input" rows="1" dir="ltr" aria-label="Текст">съешь же ещё этих мягких французских булок, да выпей чаю. широкая электрификация южных губерний даст мощный толчок подъёму сельского хозяйства. в чащах юга жил бы цитрус? да, но фальшивый экземпляр!</textarea>
+    <div id="positions" aria-label="Поле ввода по клеткам"></div>
+    <output id="detail" class="sr-only" aria-live="polite"></output>
+  </div>
+</section>
+<section aria-label="Биты">
+  <div id="bits-row"><div class="position-rail" aria-hidden="true">Биты</div><svg id="bits" role="img" aria-label="Биты символов выбранной позиции"></svg></div>
+  <div id="gauss-row"><div class="position-rail" aria-hidden="true">Гаусс</div><svg id="gauss" role="img" aria-label="Те же линии колоколом: самая высокая под курсором"></svg></div>
+  <svg id="graph" role="img" aria-label="Граф: узлы-коды и узлы-биты"></svg>
+</section>
+</div></div>
+</main>
+<script>
+'use strict';
+// Версия 15: то же, что версия 14, но для текста любой длины («Война и мир» — 1.9 млн символов).
+// Текст — массив номеров символов и списки мест каждого символа; набор букв любого окна считается по спискам (двоичный
+// поиск) и только для выбранной позиции. Память (узлы-детекторы, чистка, нижние узлы) строит фоновый поток двумя
+// проходами по тексту — наборы хешами в числовых массивах; страница спрашивает у него только узлы выбранной позиции.
+const el=id=>document.getElementById(id);
+const layerInput=el('layers'),autoLayers=el('auto-layers'),pruneInput=el('prune'),fileInput=el('file');
+const input=el('input'),matrix=el('matrix'),positions=el('positions'),viewport=el('viewport'),aligned=el('aligned');
+const glyph=c=>({' ':'␣','\n':'↵','\r':'␍','\t':'⇥'})[c]??c;
+const svgNS='http://www.w3.org/2000/svg';
+function svg(tag,attrs,parent){
+  const node=document.createElementNS(svgNS,tag);
+  for(const [name,value] of Object.entries(attrs))node.setAttribute(name,value);
+  if(parent)parent.append(node);
+  return node;
+}
+function control(text,style){
+  const b=document.createElement('button');
+  b.type='button';b.className=style;b.textContent=text;return b;
+}
+const number=x=>x.toLocaleString('ru-RU');
+
+// ===================================================================== хеш и символы
+// Хеш — как text_hash в system/damp/encoding/text_code.py (FNV-1a и перемешивание), 32 бита.
+function hash32(key){
+  let v=2166136261;
+  for(const ch of key)v=Math.imul(v^ch.codePointAt(0),16777619)>>>0;
+  v=Math.imul(v^(v>>>16),0x7FEB352D)>>>0;
+  v=Math.imul(v^(v>>>15),0x846CA68B)>>>0;
+  return (v^(v>>>16))>>>0;
+}
+// У каждого символа свой случайный бит из BITS: хеш ключа символа, умноженный на длину кода; занятый другим символом —
+// следующий свободный. Алфавит растёт по мере появления символов; у символа ещё два случайных числа — ключ набора букв.
+const BITS=256;
+const symbols=[],symbolIndex=new Map(),keyA=[],keyB=[];
+const symbolBits=new Map(),bitSymbols=new Map();
+function symbolBit(c){
+  if(!symbolBits.has(c)){
+    let bit=Math.floor(hash32('symbol/0/'+c)/4294967296*BITS);
+    while(bitSymbols.has(bit))bit=(bit+1)%BITS;
+    symbolBits.set(c,bit);bitSymbols.set(bit,c);
+  }
+  return symbolBits.get(c);
+}
+function symbolOf(c){
+  let k=symbolIndex.get(c);
+  if(k===undefined){
+    k=symbols.length;symbols.push(c);symbolIndex.set(c,k);
+    keyA.push(hash32('a/'+c));keyB.push(hash32('b/'+c));
+    symbolBit(c);
+  }
+  return k;
+}
+
+// ===================================================================== текст
+let text=new Int32Array(0),n=0,offsets=new Int32Array(1),occStart=new Int32Array(1),occ=new Int32Array(0),textVersion=0;
+function setText(value){
+  const chars=Array.from(value);
+  n=chars.length;text=new Int32Array(n);offsets=new Int32Array(n+1);
+  for(let i=0;i<n;i++){text[i]=symbolOf(chars[i]);offsets[i+1]=offsets[i]+chars[i].length;}
+  // Списки мест символов: места символа c — occ[occStart[c] … occStart[c+1]).
+  const A=symbols.length;
+  occStart=new Int32Array(A+1);
+  for(let i=0;i<n;i++)occStart[text[i]+1]++;
+  for(let c=0;c<A;c++)occStart[c+1]+=occStart[c];
+  occ=new Int32Array(n);
+  const fill=occStart.slice(0,A);
+  for(let i=0;i<n;i++)occ[fill[text[i]]++]=i;
+  textVersion++;
+}
+function lowerBound(c,x){
+  let lo=occStart[c],hi=occStart[c+1];
+  while(lo<hi){const m=(lo+hi)>>1;if(occ[m]<x)lo=m+1;else hi=m;}
+  return lo;
+}
+const countIn=(c,a,b)=>a<b?lowerBound(c,b)-lowerBound(c,a):0;
+const hasIn=(c,a,b)=>{if(a>=b)return false;const k=lowerBound(c,a);return k<occStart[c+1]&&occ[k]<b;};
+// Место в строке поля ввода (в единицах UTF-16) → граница между символами.
+function boundaryAt(offset){
+  let lo=0,hi=n;
+  while(lo<hi){const m=(lo+hi+1)>>1;if(offsets[m]<=offset)lo=m;else hi=m-1;}
+  return lo;
+}
+
+// ===================================================================== слои детекторов
+let widths=[],groups=[],ranges=[];
+function parseWidths(value){
+  const tokens=value.trim().split(/[\s,;]+/).filter(Boolean);
+  if(!tokens.length||tokens.some(t=>!/^\d+$/.test(t)))return null;
+  const sizes=tokens.map(Number);
+  if(sizes.some(w=>!Number.isSafeInteger(w)||w<1||w%2===0))return null;
+  return [...new Set(sizes)].sort((a,b)=>a-b);
+}
+function automaticWidths(length){
+  const sizes=[1];
+  for(let span=2;sizes.at(-1)<length;span*=2)sizes.push(span+1);
+  return sizes;
+}
+function configure(sizes){
+  widths=sizes;groups=[];ranges=[];
+  for(const side of ['L','C','R'])for(const w of sizes){
+    // Боковое окно на всех слоях устроено как на слое 1: свои w букв в сторону и сама буква, то есть на 1 больше.
+    const reach=w,radius=(w-1)/2;
+    groups.push(side+w);
+    if(side==='L')ranges.push([-reach,0]);
+    else if(side==='R')ranges.push([0,reach]);
+    else ranges.push([-radius,radius]);
+  }
+}
+configure(parseWidths(layerInput.value));
+// Набор букв куска [s, e): короткий — перебором, длинный — по спискам мест символов. Ключ — как в фоновом потоке.
+const SCAN=512;
+function letterSet(s,e){
+  const letters=[];
+  if(e-s<=SCAN){
+    const seen=new Uint8Array(symbols.length);
+    for(let k=s;k<e;k++){const c=text[k];if(!seen[c]){seen[c]=1;letters.push(c);}}
+    letters.sort((a,b)=>a-b);
+  }else for(let c=0;c<symbols.length;c++)if(hasIn(c,s,e))letters.push(c);
+  let h1=0,h2=0;
+  for(const c of letters){h1^=keyA[c];h2^=keyB[c];}
+  return {letters,key:(h1>>>0)*2097152+(h2&0x1FFFFF)};
+}
+// Окна позиции i: по сторонам, слои снизу вверх; окно, совпавшее с нижним (у края текста), — не детектор.
+let windowCache={i:-1,version:-1,widths:null,windows:null};
+function windowsAt(i){
+  if(windowCache.i===i&&windowCache.version===textVersion&&windowCache.widths===widths)return windowCache.windows;
+  const out=[];
+  for(let side=0;side<3;side++){
+    let ps=-1,pe=-1,lower=null;
+    for(let level=0;level<widths.length;level++){
+      const j=side*widths.length+level,[l,r]=ranges[j];
+      const start=Math.max(0,i+l),end=Math.min(n,i+r+1);
+      if(start===ps&&end===pe){out[j]={j,side,level,start,end,live:false,duplicateOf:lower.name};continue;}
+      ps=start;pe=end;
+      out[j]=lower={j,side,level,start,end,live:true,name:groups[j],...letterSet(start,end)};
+    }
+  }
+  windowCache={i,version:textVersion,widths,windows:out};
+  return out;
+}
+// Сколько детекторов позиции зажгли бит символа (детектор зажигает бит буквы один раз).
+function litCounts(windows){
+  const lit=new Map();
+  for(const w of windows)if(w.live)for(const c of w.letters)lit.set(c,(lit.get(c)||0)+1);
+  return lit;
+}
+// Цепочки сторон позиции снизу вверх; одинаковые наборы подряд слиты (count, members).
+function chainsOf(windows){
+  const out=[[],[],[]];
+  for(const w of windows){
+    if(!w.live)continue;
+    const chain=out[w.side],last=chain.at(-1);
+    if(last&&last.key===w.key){last.count++;last.members.push(w.name);continue;}
+    chain.push({key:w.key,letters:w.letters,members:[w.name],count:1,level:w.level});
+  }
+  return out;
+}
+// Показывать ли букву окна: повтор буквы бит не зажигает и не показывается — показано вхождение, ближайшее к позиции
+// (при равном расстоянии — левое).
+function nearest(c,k,p,s,e){
+  const d=Math.abs(k-p);
+  if(d===0)return true;
+  if(countIn(c,Math.max(s,p-d+1),Math.min(e,p+d))>0)return false;
+  return !(k>p&&p-d>=s&&text[p-d]===c);
+}
+// Буквы окна с числом повторов — для подсказки: «в×2, у».
+function letterList(w){
+  return w.letters.map(c=>{const m=countIn(c,w.start,w.end);return glyph(symbols[c])+(m>1?'×'+m:'');}).join(', ');
+}
+
+// ===================================================================== фоновый поток: память
+// Тот же расчёт, что в скриптах замеров: окна скользят по тексту, набор букв окна — хеш (исключающее ИЛИ случайных чисел
+// символов) и маска; проход 1 — узлы и сколько позиций их зажгли; проход 2 — у оставшихся (не реже k) самый крупный
+// оставшийся нижний узел.
+function workerMain(){
+  'use strict';
+  function hash32(key){
+    let v=2166136261;
+    for(const ch of key)v=Math.imul(v^ch.codePointAt(0),16777619)>>>0;
+    v=Math.imul(v^(v>>>16),0x7FEB352D)>>>0;
+    v=Math.imul(v^(v>>>15),0x846CA68B)>>>0;
+    return (v^(v>>>16))>>>0;
+  }
+  let text=null,n=0,A=0,W=1,L=0,rangeL=null,rangeR=null,keyA=null,keyB=null,version=0,k=2;
+  let ids=new Map(),cap=0,N=0,masks=null,size=null,used=null,level=null,sides=null,seenAt=null,lowerOf=null;
+  function allocate(c){
+    const grow=(old,Type,per,fill)=>{const x=new Type(c*per);if(fill!==undefined)x.fill(fill);if(old)x.set(old.subarray(0,Math.min(old.length,c*per)));return x;};
+    masks=grow(masks,Uint32Array,W);size=grow(size,Int32Array,1);used=grow(used,Int32Array,1);
+    level=grow(level,Int8Array,1);sides=grow(sides,Uint8Array,1);seenAt=grow(seenAt,Int32Array,1,-1);cap=c;
+  }
+  function sweep(stage,visit){
+    const G=3*L,counts=new Int32Array(G*A),a=new Int32Array(G),b=new Int32Array(G);
+    const h1=new Uint32Array(G),h2=new Uint32Array(G),mask=new Uint32Array(G*W),distinct=new Int32Array(G);
+    for(let i=0;i<n;i++){
+      if((i&65535)===0)postMessage({type:'progress',version,stage,done:i/n});
+      for(let side=0;side<3;side++){
+        let ps=-1,pe=-1;
+        for(let lv=0;lv<L;lv++){
+          const g=side*L+lv,base=g*A;
+          const start=Math.max(0,i+rangeL[g]),end=Math.min(n,i+rangeR[g]+1);
+          while(b[g]<end){const c=text[b[g]++];if(counts[base+c]++===0){h1[g]^=keyA[c];h2[g]^=keyB[c];mask[g*W+(c>>5)]^=1<<(c&31);distinct[g]++;}}
+          while(a[g]<start){const c=text[a[g]++];if(--counts[base+c]===0){h1[g]^=keyA[c];h2[g]^=keyB[c];mask[g*W+(c>>5)]^=1<<(c&31);distinct[g]--;}}
+          if(start===ps&&end===pe)continue;
+          ps=start;pe=end;
+          visit(i,side,lv,h1[g]*2097152+(h2[g]&0x1FFFFF),g,mask,distinct[g]);
+        }
+        visit(i,side,-1);
+      }
+    }
+  }
+  function pass1(){
+    ids=new Map();N=0;cap=0;masks=size=used=level=sides=seenAt=null;allocate(4096);
+    sweep('узлы',(i,side,lv,key,g,mask,d)=>{
+      if(lv<0)return;
+      let id=ids.get(key);
+      if(id===undefined){
+        if(N===cap)allocate(cap*2);
+        id=N++;ids.set(key,id);
+        for(let w=0;w<W;w++)masks[id*W+w]=mask[g*W+w];
+        size[id]=d;level[id]=lv;
+      }
+      if(lv<level[id])level[id]=lv;
+      sides[id]|=1<<side;
+      if(seenAt[id]!==i){seenAt[id]=i;used[id]++;}
+    });
+  }
+  function pass2(){
+    lowerOf=new Int32Array(N).fill(-2);  // −2 — не встречен в цепочке; −1 — без нижнего
+    const last=[-1,-1,-1];
+    sweep('нижние',(i,side,lv,key)=>{
+      if(lv<0){last[side]=-1;return;}
+      const id=ids.get(key);
+      if(used[id]<k)return;
+      const down=last[side],was=lowerOf[id];
+      if(id===down)return;
+      if(was===-2||(down>=0&&(was===-1||size[down]>size[was])))lowerOf[id]=down;
+      last[side]=id;
+    });
+    let nodes=0,letters=0,links=0;
+    for(let id=0;id<N;id++){
+      if(used[id]<k)continue;
+      nodes++;
+      const d=lowerOf[id];
+      letters+=size[id]-(d>=0?size[d]:0);
+      if(d>=0)links++;
+    }
+    postMessage({type:'built',version,k,nodes,forgotten:N-nodes,letters,links,total:N});
+  }
+  function nodeInfo(id){
+    const letters=[];
+    for(let w=0;w<W;w++){let m=masks[id*W+w];while(m){const t=m&-m;m^=t;letters.push(w*32+31-Math.clz32(t));}}
+    return {id,used:used[id],kept:used[id]>=k,level:level[id],sides:sides[id],letters,lower:lowerOf[id]};
+  }
+  onmessage=({data:msg})=>{
+    if(msg.type==='build'){
+      version=msg.version;k=msg.k;text=msg.text;n=text.length;A=msg.symbols.length;W=Math.max(1,Math.ceil(A/32));
+      keyA=Uint32Array.from(msg.symbols,c=>hash32('a/'+c));keyB=Uint32Array.from(msg.symbols,c=>hash32('b/'+c));
+      L=msg.ranges.length/3;rangeL=Int32Array.from(msg.ranges,r=>r[0]);rangeR=Int32Array.from(msg.ranges,r=>r[1]);
+      pass1();pass2();
+    }else if(msg.type==='prune'){
+      version=msg.version;k=msg.k;pass2();
+    }else if(msg.type==='query'){
+      const found=[],nodes=new Map();
+      for(const key of msg.keys){
+        const id=ids.get(key);
+        found.push(id===undefined?-1:id);
+        for(let x=id===undefined||used[id]<k?-1:id;x>=0&&!nodes.has(x);x=lowerOf[x])nodes.set(x,nodeInfo(x));
+      }
+      postMessage({type:'answer',version,req:msg.req,keys:msg.keys,found,nodes:[...nodes.values()]});
+    }
+  };
+}
+const workerUrl=URL.createObjectURL(new Blob(['('+workerMain.toString()+')()'],{type:'text/javascript'}));
+let worker=null,mem={version:0,state:'none',stage:'',done:0,stats:null},buildTimer=0,queryReq=0,answer=null;
+const pruneK=()=>Math.max(1,Math.floor(Number(pruneInput.value)||1));
+function startWorker(){
+  worker=new Worker(workerUrl);
+  worker.onmessage=({data:msg})=>{
+    if(msg.version!==mem.version)return;  // ответ на прежний текст или порог
+    if(msg.type==='progress'){mem.stage=msg.stage;mem.done=msg.done;memoryInfo();}
+    else if(msg.type==='built'){mem.state='ready';mem.stats=msg;memoryInfo();requestGraph();}
+    else if(msg.type==='answer'&&msg.req===queryReq){answer=msg;drawGraph();}
+  };
+}
+// Построить память заново (текст или слои изменились): прежний расчёт обрывается.
+function buildMemory(){
+  clearTimeout(buildTimer);
+  mem.version++;mem.state='building';mem.stage='узлы';mem.done=0;answer=null;
+  memoryInfo();drawGraph();
+  const version=mem.version;
+  buildTimer=setTimeout(()=>{
+    if(worker)worker.terminate();
+    startWorker();
+    worker.postMessage({type:'build',version,k:pruneK(),text:text.slice(),symbols:symbols.slice(),ranges});
+  },n>50000?600:0);
+}
+// Сменился порог k: только второй проход.
+function pruneMemory(){
+  if(mem.state!=='ready'){buildMemory();return;}
+  mem.version++;mem.state='building';mem.stage='нижние';mem.done=0;answer=null;
+  memoryInfo();drawGraph();
+  worker.postMessage({type:'prune',version:mem.version,k:pruneK()});
+}
+function requestGraph(){
+  if(mem.state!=='ready'||!n)return;
+  const keys=[...new Set(windowsAt(selected).filter(w=>w.live).map(w=>w.key))];
+  worker.postMessage({type:'query',version:mem.version,req:++queryReq,keys});
+}
+function memoryInfo(){
+  const head='символов <b>'+number(n)+'</b> · ';
+  if(mem.state==='building'){el('memory-info').innerHTML=head+'память строится: '+mem.stage+' '+Math.round(100*mem.done)+' %';return;}
+  const m=mem.stats;
+  if(!m){el('memory-info').innerHTML=head;return;}
+  el('memory-info').innerHTML=head+'память: узлов <b>'+number(m.nodes)+'</b> (забыто '+number(m.forgotten)+' из '+number(m.total)+') · связей <b>'
+    +number(m.letters+m.links)+'</b> = новые буквы '+number(m.letters)+' + к нижним '+number(m.links);
+}
+
+// ===================================================================== раскладка и строка текста
+// Выбранная позиция всегда в средней клетке, текст сдвигается под ней; рисуются только видимые клетки.
+const track=40;
+let gutter=52,width=0,half=1,selected=0,active=-1,pendingFrame=0,lastWindowKey='';
+const cellX=column=>gutter+(column+.5)*track;
+function layout(){
+  gutter=Math.max(52,34+18*String(widths.at(-1)).length);
+  half=Math.max(1,Math.floor((viewport.clientWidth-gutter-track)/(2*track)));
+  const span=2*half+1;
+  width=Math.max(viewport.clientWidth,gutter+track*span);
+  aligned.style.width=width+'px';
+  aligned.style.setProperty('--track',track+'px');
+  aligned.style.setProperty('--gutter',gutter+'px');
+  aligned.style.setProperty('--letter-count',String(span));
+  aligned.style.setProperty('--axis-x',cellX(half)+'px');
+  lastWindowKey='';
+}
+function select(i){selected=i;active=-1;update();}
+function rebuild(followCaret=false){
+  setText(input.value);
+  if(autoLayers.checked){
+    const sizes=automaticWidths(n),label=sizes.join(' ');
+    if(layerInput.value!==label||widths.join(' ')!==label){layerInput.value=label;configure(sizes);}
+  }
+  if(followCaret)selected=boundaryAt(input.selectionStart)-1;
+  selected=Math.max(0,Math.min(selected,n-1));active=-1;
+  layout();
+  buildMemory();
+  update();
+}
+function drawText(){
+  positions.replaceChildren();
+  const label=document.createElement('div');label.className='position-rail';
+  label.textContent='Текст';label.setAttribute('aria-hidden','true');positions.append(label);
+  if(!n){
+    const empty=control('Введите текст…','input-empty');
+    empty.onclick=()=>input.focus({preventScroll:true});positions.append(empty);
+    return;
+  }
+  for(let k=selected-half;k<=selected+half;k++){
+    const cell=document.createElement('div');cell.className='position-cell';cell.dataset.k=k;
+    if(k>=0&&k<n){
+      const c=symbols[text[k]],b=control(glyph(c),'pos');
+      b.dataset.i=k;
+      b.setAttribute('aria-label','Позиция '+(k+1)+' · '+glyph(c));
+      b.setAttribute('aria-pressed',String(k===selected));
+      b.title='Щелчок ставит букву в середину.';
+      b.onclick=e=>{
+        const box=b.getBoundingClientRect();
+        const boundary=e.detail&&e.clientX<box.left+box.width/2?k:k+1;
+        select(k);
+        input.focus({preventScroll:true});
+        input.setSelectionRange(offsets[boundary],offsets[boundary]);
+        showCaret();
+      };
+      cell.append(b);
+      if(k===selected)cell.classList.add('selected');
+    }
+    positions.append(cell);
+  }
+}
+function showCaret(){
+  const start=input.selectionStart,end=input.selectionEnd;
+  positions.querySelectorAll('.pos').forEach(b=>{
+    const i=Number(b.dataset.i);
+    b.classList.toggle('caret-before',start===end&&i===0&&start===0);
+    b.classList.toggle('caret-after',start===end&&offsets[i+1]===start);
+    b.classList.toggle('text-selected',start<offsets[i+1]&&end>offsets[i]);
+  });
+}
+
+// ===================================================================== детекторы над текстом
+function drawMatrix(windows){
+  const key=selected+'/'+half+'/'+textVersion+'/'+widths.join(' ');
+  if(key===lastWindowKey)return;
+  lastWindowKey=key;
+  matrix.replaceChildren();
+  if(!n)return;
+  const p=selected,lo=p-half,hi=p+half+1;  // видимые позиции [lo, hi)
+  for(let level=widths.length-1;level>=0;level--){
+    const band=document.createElement('div');
+    band.className='family-band';band.dataset.width=widths[level];
+    matrix.append(band);
+    for(let side=0;side<3;side++){
+      const j=side*widths.length+level,w=windows[j],name=groups[j],row=document.createElement('div');
+      row.className='family-row';row.dataset.family=name;row.dataset.side='LCR'[side];
+      const label=document.createElement('div');
+      label.className='family-label';label.textContent=name;
+      label.style.marginLeft=side*(String(widths[level]).length+1.5)+'ch';
+      row.append(label);band.append(row);
+      const from=Math.max(w.start,lo),to=Math.min(w.end,hi);
+      const gridColumn=(from-lo+2)+' / '+(to-lo+2);
+      if(!w.live){
+        const line=document.createElement('span');
+        line.className='det-off';line.style.gridColumn=gridColumn;line.style.gridRow='1';
+        const reason=name+' повторяет '+w.duplicateOf+' · то же окно, новых букв нет';
+        row.classList.add('skipped');row.title=reason;row.setAttribute('aria-label',reason);
+        row.append(line);
+        continue;
+      }
+      const b=control('','det');
+      if(w.start<lo)b.classList.add('cut-left');
+      if(w.end>hi)b.classList.add('cut-right');
+      b.dataset.layer=j;
+      b.style.gridColumn=gridColumn;b.style.gridRow='1';
+      b.style.gridTemplateColumns='repeat('+(to-from)+',minmax(0,1fr))';
+      b.title=name+' · '+letterList(w)+' · ширина '+(ranges[j][1]-ranges[j][0]+1);
+      b.setAttribute('aria-label','Позиция '+(p+1)+' · '+b.title);
+      for(let k=from;k<to;k++){
+        const token=document.createElement('span');
+        token.style.gridColumn=String(k-from+1);token.style.gridRow='1';
+        token.textContent=glyph(symbols[text[k]]);
+        if(k===p)token.className='origin';
+        else if(!nearest(text[k],k,p,w.start,w.end))token.className='repeat';
+        b.append(token);
+      }
+      b.onclick=()=>{active=active===j?-1:j;update();};
+      row.append(b);
+    }
+  }
+}
+function update(){
+  const windows=n?windowsAt(selected):[];
+  drawText();
+  drawMatrix(windows);
+  for(const b of matrix.querySelectorAll('.det'))b.setAttribute('aria-pressed',String(Number(b.dataset.layer)===active));
+  el('detail').textContent=n?'Позиция '+(selected+1)+' · '+glyph(symbols[text[selected]]):'Введите текст.';
+  showCaret();
+  drawBits(windows);
+  // Граф перерисуется, когда поток ответит; пока памяти нет — заглушка.
+  if(mem.state==='ready')requestGraph();else drawGraph();
+}
+
+// ===================================================================== полосы «Биты» и «Гаусс»
+const PER_DETECTOR=4,LINE=2,LABEL_ROW=13,LABEL_WIDTH=7;
+const stripSize=()=>Math.max(BITS,viewport.clientWidth-gutter-8);  // не меньше пикселя на бит
+// Строки подписей: подпись, которой не хватает места рядом с соседней, уходит в следующую строку.
+function labelRows(items,width){
+  const ends=[];
+  for(const item of [...items].sort((a,b)=>a.x-b.x)){
+    let row=0;
+    while(row<ends.length&&ends[row]>item.x-width/2-1)row++;
+    ends[row]=item.x+width/2;
+    item.row=row;
+  }
+  return ends.length;
+}
+function drawBits(windows){
+  const strip=el('bits'),body=PER_DETECTOR*groups.length,size=stripSize(),scale=size/BITS;
+  strip.replaceChildren();
+  const bars=[...litCounts(windows)].map(([c,count])=>{const s=symbols[c],bit=symbolBit(s);return {c:s,count,bit,x:Math.floor(bit*scale)};}).sort((a,b)=>a.x-b.x);
+  bars.forEach((bar,k)=>{
+    bar.width=Math.max(1,Math.min(LINE,k+1<bars.length?bars[k+1].x-bar.x-1:LINE));
+    bar.centre=bar.x+bar.width/2;
+  });
+  const rows=labelRows(bars.map(bar=>Object.assign(bar,{x0:bar.x,x:bar.centre})),LABEL_WIDTH);
+  bars.forEach(bar=>{bar.x=bar.x0;});
+  const top=LABEL_ROW*Math.max(1,rows),height=top+body;
+  strip.setAttribute('width',size);strip.setAttribute('height',height);
+  svg('rect',{class:'off',y:top,width:size,height:body},strip);
+  for(const bar of bars){
+    const title=glyph(bar.c)+' · бит '+bar.bit+' · детекторов '+bar.count;
+    const cell=svg('rect',{class:'on',x:bar.x,y:top,width:bar.width,height:PER_DETECTOR*bar.count},strip);
+    svg('title',{},cell).textContent=title;
+    const letter=svg('text',{class:'letter',x:bar.centre,y:top-3-bar.row*LABEL_ROW,'text-anchor':'middle'},strip);
+    letter.textContent=glyph(bar.c);
+    svg('title',{},letter).textContent=title;
+  }
+  drawGauss(bars,size,body);
+}
+// Те же линии колоколом вниз: самая высокая посередине под курсором, следующие по убыванию высоты поочерёдно слева и
+// справа (при равной высоте — сначала меньший номер бита).
+const GAUSS_STEP=LABEL_WIDTH+3;
+function drawGauss(bars,size,body){
+  const strip=el('gauss'),top=LABEL_ROW,height=top+body;
+  strip.replaceChildren();
+  strip.setAttribute('width',size);strip.setAttribute('height',height);
+  svg('rect',{class:'off',y:top,width:size,height:body},strip);
+  const centre=(half+.5)*track;
+  [...bars].sort((a,b)=>b.count-a.count||a.bit-b.bit).forEach((bar,k)=>{
+    const x=Math.round(centre+(k%2?-1:1)*Math.ceil(k/2)*GAUSS_STEP);
+    const title=glyph(bar.c)+' · бит '+bar.bit+' · детекторов '+bar.count;
+    const cell=svg('rect',{class:'on',x:x-LINE/2,y:top,width:LINE,height:PER_DETECTOR*bar.count},strip);
+    svg('title',{},cell).textContent=title;
+    const letter=svg('text',{class:'letter',x,y:top-3,'text-anchor':'middle'},strip);
+    letter.textContent=glyph(bar.c);
+    svg('title',{},letter).textContent=title;
+  });
+}
+
+// ===================================================================== вложенный граф с чисткой
+// Узел-детектор = набор букв; узлы, зажжённые меньше чем на k позициях текста, забыты (§8.3.7); оставшийся узел
+// ссылается на самый крупный оставшийся нижний узел и на биты только новых букв. Код позиции не хранится: это узлы,
+// зажжённые на позиции (пунктир «код → узел», вес — сколько детекторов позиции слилось в узел). Сплошная рамка —
+// зажжённые узлы, пунктирная — узлы, до которых доходят их ссылки на нижние.
+const GRAPH={codeY:24,detTop:66,rowStep:30,row:11};
+const detectorName=members=>{const all=members.join(' ');return all.length<=9?all:members[0]+'…';};
+function drawGraph(){
+  const graph=el('graph');
+  graph.replaceChildren();
+  const size=stripSize(),scale=size/BITS,full=gutter+size;
+  const bitX=b=>gutter+Math.floor(b*scale)+LINE/2;
+  const levels=widths.length,bitY=GRAPH.detTop+(levels-1)*GRAPH.rowStep+90;
+  const rowY=level=>GRAPH.detTop+(levels-1-level)*GRAPH.rowStep;  // широкие — сверху
+  svg('text',{x:6,y:GRAPH.codeY+4,class:'tier'},graph).textContent='Код';
+  svg('text',{x:6,y:rowY(levels-1)+4,class:'tier'},graph).textContent='Детекторы';
+  svg('text',{x:6,y:bitY+4,class:'tier'},graph).textContent='Биты';
+  for(const [level,w] of widths.entries())svg('text',{x:gutter-8,y:rowY(level)+3,'text-anchor':'end',class:'layer'},graph).textContent=w;
+  const letters=[...bitSymbols].map(([bit,c])=>({bit,c,x:bitX(bit)}));
+  const letterRows=labelRows(letters,LABEL_WIDTH);
+  graph.setAttribute('width',full);
+  graph.setAttribute('height',bitY+16+letterRows*GRAPH.row);
+  const edges=svg('g',{},graph),labels=svg('g',{},graph),nodes=svg('g',{},graph);
+  const codeX=cellX(half);
+  if(n&&(mem.state!=='ready'||!answer)){
+    svg('text',{x:codeX,y:GRAPH.codeY+4,'text-anchor':'middle',class:'tier'},labels).textContent=mem.state==='ready'?'…':'память строится';
+  }
+  let lit=new Map();
+  if(n&&answer){
+    const info=new Map(answer.nodes.map(x=>[x.id,x]));
+    const idOf=new Map(answer.keys.map((key,k)=>[key,answer.found[k]]));
+    // Зажжённые узлы (оставшиеся в памяти): вес — сколько детекторов позиции слилось в узел.
+    const fired=new Map();
+    chainsOf(windowsAt(selected)).forEach((chain,side)=>{
+      for(const item of chain){
+        const id=idOf.get(item.key),x=info.get(id);
+        if(!x||!x.kept)continue;
+        let f=fired.get(id);
+        if(!f)fired.set(id,f={count:0,members:[],sides:new Set()});
+        f.count+=item.count;f.members.push(...item.members);f.sides.add('LCR'[side]);
+      }
+    });
+    const sidesOf=mask=>new Set(['L','C','R'].filter((c,k)=>mask&(1<<k)));
+    const centre=codeX,spread=Math.min(320,(full-gutter)/3.2),sideX={L:centre-spread,C:centre,R:centre+spread};
+    const shownNodes=new Map();
+    for(const x of answer.nodes){
+      const f=fired.get(x.id);
+      shownNodes.set(x.id,{...x,fired:!!f,sides:f?f.sides:sidesOf(x.sides),members:f?f.members:null});
+    }
+    const newLetters=node=>{
+      const down=node.lower>=0?shownNodes.get(node.lower):null,base=new Set(down?down.letters:[]);
+      return node.letters.filter(c=>!base.has(c));
+    };
+    // Места: ряд — самый узкий слой, где набор встречался; колонка — стороны; совпавшие места раздвигаются.
+    const spots=new Map();
+    for(const node of shownNodes.values()){
+      node.y=rowY(node.level);
+      node.base=[...node.sides].reduce((sum,c)=>sum+sideX[c],0)/node.sides.size;
+      const spot=node.y+':'+Math.round(node.base),list=spots.get(spot)||[];
+      list.push(node);spots.set(spot,list);
+    }
+    for(const list of spots.values())list.forEach((node,k)=>{node.x=node.base+(k-(list.length-1)/2)*44;});
+    const curve=(x1,y1,x2,y2)=>{const mid=(y1+y2)/2;return 'M'+x1+' '+y1+' C'+x1+' '+mid+' '+x2+' '+mid+' '+x2+' '+y2;};
+    const sideMark=node=>node.sides.size===1?[...node.sides][0]:'';
+    for(const [id,f] of fired){
+      const node=shownNodes.get(id);
+      const path=svg('path',{d:curve(codeX,GRAPH.codeY+9,node.x,node.y-9),class:'code-edge','stroke-width':0.6+0.4*f.count},edges);
+      svg('title',{},path).textContent='код → '+f.members.join(' ')+' · вес '+f.count;
+      if(f.count>1)svg('text',{class:'times',x:node.x,y:node.y-13,'text-anchor':'middle'},labels).textContent='×'+f.count;
+    }
+    for(const node of shownNodes.values()){
+      if(node.lower>=0){
+        const to=shownNodes.get(node.lower);
+        const link=svg('path',{d:curve(node.x,node.y+8,to.x,to.y-8),class:'chain','data-side':sideMark(node),'stroke-width':1.2},edges);
+        svg('title',{},link).textContent='нижний узел · новых букв '+newLetters(node).length;
+      }
+      for(const c of newLetters(node)){
+        const bit=symbolBit(symbols[c]);
+        const link=svg('path',{d:curve(node.x,node.y+8,bitX(bit),bitY-4),class:'det-edge','data-side':sideMark(node)},edges);
+        svg('title',{},link).textContent='новая буква '+glyph(symbols[c])+' → бит '+bit;
+      }
+    }
+    // Вес бита — сколько оставшихся детекторов позиции его зажгли.
+    for(const [id,f] of fired)for(const c of shownNodes.get(id).letters)lit.set(c,(lit.get(c)||0)+f.count);
+    const weights=[...lit].map(([c,weight])=>({weight,x:bitX(symbolBit(symbols[c]))}));
+    labelRows(weights,LABEL_WIDTH+2);
+    for(const w of weights)svg('text',{class:'weight',x:w.x,y:bitY-9-w.row*GRAPH.row,'text-anchor':'middle'},labels).textContent=w.weight;
+    for(const node of shownNodes.values()){
+      const name=node.members?detectorName(node.members):[...node.sides].join('')+' ·'+node.letters.length;
+      const boxWidth=Math.max(22,name.length*6+8);
+      const g=svg('g',{'data-side':sideMark(node),class:node.fired?'':'ghost'},nodes);
+      svg('title',{},g).textContent=(node.members?node.members.join(' '):'не зажжён на позиции')+' · зажжён на '+number(node.used)
+        +' позициях · букв '+node.letters.length+': '+node.letters.map(c=>glyph(symbols[c])).join(' ')
+        +' · новые: '+newLetters(node).map(c=>glyph(symbols[c])).join(' ')+(node.lower>=0?'':' · нижнего нет');
+      svg('rect',{x:node.x-boxWidth/2,y:node.y-8,width:boxWidth,height:16,rx:8,class:'det-box'},g);
+      svg('text',{x:node.x,y:node.y+4,'text-anchor':'middle',class:'det-label'},g).textContent=name;
+    }
+  }
+  if(n){
+    const g=svg('g',{},nodes);
+    svg('title',{},g).textContent='код позиции '+(selected+1)+' «'+glyph(symbols[text[selected]])+'» — не хранится: это узлы, зажжённые на позиции';
+    svg('rect',{x:codeX-18,y:GRAPH.codeY-8,width:36,height:16,rx:3,class:'code-box'},g);
+    svg('text',{x:codeX,y:GRAPH.codeY+4,'text-anchor':'middle',class:'node-label'},g).textContent='код';
+  }
+  // Узлы-биты: все BITS; биты символов — крупнее, биты зажжённых узлов — тёмные.
+  const litBits=new Set([...lit.keys()].map(c=>symbolBit(symbols[c])));
+  for(let bit=0;bit<BITS;bit++){
+    const used=bitSymbols.has(bit);
+    const dot=svg('circle',{cx:bitX(bit),cy:bitY,r:used?3:1.2,class:'bit'+(used?' used':'')+(litBits.has(bit)?' lit':'')},nodes);
+    svg('title',{},dot).textContent='бит '+bit+(used?' · '+glyph(bitSymbols.get(bit)):'');
+  }
+  for(const l of letters)svg('text',{class:'letter',x:l.x,y:bitY+16+l.row*GRAPH.row,'text-anchor':'middle'},nodes).textContent=glyph(l.c);
+}
+
+// ===================================================================== управление
+positions.addEventListener('click',event=>{
+  const cell=event.target.closest('.position-cell');
+  if(!cell||event.target.closest('.pos')||!n)return;
+  const k=Number(cell.dataset.k);
+  const boundary=k<0?0:k>=n?n:event.clientX>cell.getBoundingClientRect().left+track/2?k+1:k;
+  select(Math.max(0,Math.min(n-1,k)));
+  input.focus({preventScroll:true});
+  input.setSelectionRange(offsets[boundary],offsets[boundary]);
+  showCaret();
+});
+input.addEventListener('input',()=>{
+  if(!pendingFrame)pendingFrame=requestAnimationFrame(()=>{pendingFrame=0;rebuild(true);});
+});
+input.addEventListener('click',showCaret);
+input.addEventListener('select',showCaret);
+input.addEventListener('focus',showCaret);
+input.addEventListener('keydown',event=>{
+  if(!['ArrowLeft','ArrowRight'].includes(event.key)||event.ctrlKey||event.metaKey||event.altKey||event.isComposing)return;
+  if(offsets[n]!==input.value.length)return;
+  event.preventDefault();
+  const start=input.selectionStart,end=input.selectionEnd,backward=input.selectionDirection==='backward';
+  const moveLeft=event.key==='ArrowLeft';
+  const edge=boundaryAt(backward?start:end);
+  const next=offsets[Math.max(0,Math.min(n,edge+(moveLeft?-1:1)))];
+  const target=(!event.shiftKey&&start!==end)?(moveLeft?start:end):next;
+  if(event.shiftKey){
+    const anchor=backward?end:start;
+    input.setSelectionRange(Math.min(anchor,target),Math.max(anchor,target),target<anchor?'backward':'forward');
+  }else input.setSelectionRange(target,target);
+  if(n){selected=Math.max(0,Math.min(n-1,boundaryAt(target)-1));active=-1;update();}
+});
+let manualLayers='1 3 5 9 17';
+autoLayers.addEventListener('change',()=>{
+  layerInput.readOnly=autoLayers.checked;
+  if(autoLayers.checked){layerInput.setAttribute('aria-invalid','false');el('layer-error').textContent='';}
+  else{layerInput.value=manualLayers;configure(parseWidths(manualLayers));}
+  rebuild();
+});
+layerInput.addEventListener('input',()=>{
+  if(autoLayers.checked)return;
+  const sizes=parseWidths(layerInput.value);
+  layerInput.setAttribute('aria-invalid',String(!sizes));
+  el('layer-error').textContent=sizes?'':'Введите положительные нечётные ширины через пробел.';
+  if(!sizes)return;
+  manualLayers=layerInput.value;
+  if(sizes.length===widths.length&&sizes.every((w,i)=>w===widths[i]))return;
+  configure(sizes);
+  rebuild();
+});
+pruneInput.addEventListener('input',()=>{if(n)pruneMemory();});
+// Текст из файла или по ссылке: буквы — строчные, пробелы и переводы строк подряд — один пробел (как в замерах на
+// «Войне и мире»).
+const normalise=value=>String(value).toLowerCase().replace(/\s+/g,' ');
+fileInput.addEventListener('change',()=>{
+  const file=fileInput.files[0];
+  if(!file)return;
+  el('memory-info').textContent='читаю '+file.name+'…';
+  const reader=new FileReader();
+  reader.onload=()=>{
+    input.value=normalise(reader.result);
+    selected=0;fileInput.value='';
+    rebuild();
+  };
+  reader.readAsText(file,'utf-8');
+});
+rebuild();
+// Текст по умолчанию — «Война и мир» (автор 2026-12-05: «по умолчанию теперь для всего используй этот текст:
+// warandpeace.txt»), по той же ссылке, что у браузерной версии (client/browser/page.js, DEFAULT_LINK). Пока книга
+// грузится — панграммы; не загрузилась (нет интернета) — остаются панграммы, книгу можно выбрать кнопкой «текст из файла».
+const BOOK_LINK='https://gist.githubusercontent.com/romaklimenko/c95f3a864828f7f034b7a33d1676e420/raw/55f9027799b5b3c67e2f7cb3d6a7154f707ff08a/warandpeace.txt';
+el('memory-info').textContent='загружаю «Войну и мир»…';
+fetch(BOOK_LINK).then(r=>{if(!r.ok)throw new Error(r.status);return r.text();}).then(book=>{
+  input.value=normalise(book);selected=0;rebuild();
+}).catch(()=>{
+  memoryInfo();
+  el('memory-info').insertAdjacentText('afterbegin','«Война и мир» не загрузилась — выберите файл кнопкой «текст из файла» · ');
+});
+let lastWidth=viewport.clientWidth,lastHeight=window.innerHeight;
+function resize(){
+  if(lastWidth===viewport.clientWidth&&lastHeight===window.innerHeight)return;
+  lastWidth=viewport.clientWidth;lastHeight=window.innerHeight;
+  layout();
+  update();
+}
+new ResizeObserver(resize).observe(viewport);
+window.addEventListener('resize',resize);
+</script>
+</html>

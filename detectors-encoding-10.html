@@ -1,0 +1,653 @@
+<!doctype html>
+<html lang="ru">
+<title>Кодирование: наше и по статье</title>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#232c39;--faint:#cad1d8;--accent:#325c93;--mono:"IBM Plex Mono",Consolas,monospace;--font:Inter,"Segoe UI",system-ui,sans-serif}
+body{margin:0;background:white;color:var(--ink);font:13px var(--font)}
+main{width:100%;padding:0;display:flex;flex-direction:column;max-height:100vh;max-height:100dvh}
+#viewport{min-height:0}
+.layer-control{display:flex;align-items:center;flex-wrap:wrap;gap:5px 0;margin:6px 0 3px;font:12px var(--font)}
+.layer-control label{width:52px;padding-left:6px;color:#536173}
+#layers{width:24ch;max-width:calc(100% - 58px);border:1px solid #b9c3ce;border-radius:3px;padding:4px 6px;color:var(--ink);background:white;font:12px var(--mono)}
+#layers:focus{outline:1px solid var(--accent)}
+.layer-control .auto-layer{display:inline-flex;align-items:center;gap:4px;width:auto;padding:0;margin-left:8px}
+#auto-layers{margin:0;accent-color:var(--accent)}
+#layers[aria-invalid=true]{border-color:#a44237}
+#layer-error{margin-left:6px;color:#923d34}
+#viewport{direction:ltr;overflow:auto;max-height:100vh;max-height:100dvh;overscroll-behavior:contain}
+#aligned{padding-top:5px}
+#aligned{position:relative;min-width:100%;isolation:isolate}
+#aligned::before{content:"";position:absolute;z-index:-1;top:0;bottom:0;left:var(--axis-x);width:1px;background:#c4d3e4;pointer-events:none}
+section{direction:ltr}
+button{font:inherit;color:inherit;padding:0;border:0;background:none;cursor:pointer}
+button:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+.family-row{display:grid;grid-template-columns:var(--gutter) repeat(var(--letter-count),var(--track));grid-auto-rows:clamp(16px,2.4vh,18px)}
+.family-band{position:relative}
+.family-band+.family-band{margin-top:clamp(1px,.45vh,4px)}
+.family-band .family-label{position:absolute;top:50%;left:6px;padding:0;transform:translateY(-50%)}
+.family-label,.position-rail{font:10px/18px var(--mono);color:#647181;direction:ltr}
+.family-label{grid-column:1;grid-row:1;justify-self:start;padding-left:6px}
+.det{align-self:start;position:relative;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);height:16px;margin:0 1px;line-height:13px;border-bottom:1px solid var(--side,#bac3cc);font:11px/13px var(--mono);white-space:nowrap}
+/* Цвет подчёркивания — сторона детектора: левые зелёные, средние жёлтые, правые красные. */
+.family-row[data-side=L]{--side:#008a17}
+.family-row[data-side=C]{--side:#f2a600}
+.family-row[data-side=R]{--side:#ec4647}
+.det::before,.det::after{content:"";position:absolute;bottom:0;width:1px;height:4px;background:var(--side,#8e9aa6)}
+.det::before{left:0}.det::after{right:0}
+/* Окно уходит за край экрана — засечки на этом конце нет. */
+.det.cut-left::before,.det.cut-right::after{display:none}
+.det span{direction:ltr;overflow:hidden;text-overflow:ellipsis}
+.det .origin{font-weight:600;color:var(--accent)}
+/* Повтор буквы в окне детектора бит не зажигает — не показывается; клетка остаётся, буквы стоят над своими местами. */
+.det .repeat{visibility:hidden}
+.det:hover,.det[aria-pressed=true]{border-color:var(--accent);background:#edf2f8}
+.det-off{align-self:center;margin:0 1px;border-bottom:1px dashed var(--side,#cdd5de)}
+.family-row.skipped .family-label{color:#8793a1}
+#editor{position:relative;margin:4px 0 2px}
+#input{position:absolute;width:1px;height:1px;left:var(--gutter);padding:0;opacity:0;pointer-events:none}
+#positions{display:flex;align-items:center;min-height:32px;cursor:text;background:linear-gradient(#dce1e5,#dce1e5) var(--gutter) 0 / calc(100% - var(--gutter)) 1px no-repeat,linear-gradient(#dce1e5,#dce1e5) var(--gutter) 100% / calc(100% - var(--gutter)) 1px no-repeat}
+.position-rail{flex:0 0 var(--gutter);text-align:left;padding-left:6px}
+.position-cell{width:var(--track);flex:none;display:grid;place-items:center;height:32px}
+.pos{position:relative;min-width:27px;height:27px;border-radius:4px;direction:ltr;font:500 17px var(--mono)}
+.selected .pos{background:var(--ink);color:white}
+.pos.text-selected{outline:1px solid var(--accent)}
+#editor:focus-within .caret-before::before,#editor:focus-within .caret-after::after{content:"";position:absolute;width:1px;top:5px;bottom:5px;background:currentColor}
+.caret-before::before{left:2px}.caret-after::after{right:2px}
+.input-empty{height:32px;border-bottom:1px solid var(--faint);color:#536173}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#bits-row,#gauss-row,.strip-row{display:flex;align-items:center;margin:2px 0 4px}
+.strip{flex:none;display:block;shape-rendering:crispEdges}
+.strip .off{fill:#eef1f4}
+.strip .on{fill:var(--ink)}
+.strip .letter{font:11px var(--mono);fill:var(--ink)}
+.strip-info{margin:0 0 8px var(--gutter);font:11px var(--font);color:#536173;font-variant-numeric:tabular-nums}
+.strip-info b{color:var(--ink);font-weight:600}
+#bits,#gauss{flex:none;display:block;shape-rendering:crispEdges}
+#bits .off,#gauss .off{fill:#eef1f4}
+#bits .on,#gauss .on{fill:var(--ink)}
+#bits .letter,#gauss .letter{font:11px var(--mono);fill:var(--ink)}
+</style>
+<main>
+<div class="layer-control"><label for="layers">Слои</label><input id="layers" type="text" value="1 3 5 9 17 33" readonly autocomplete="off" spellcheck="false" aria-describedby="layer-error" title="Ширины слоёв через пробел или запятую. Боковые окна на 1 больше: кроме своих букв захватывают саму букву."><label class="auto-layer"><input id="auto-layers" type="checkbox" checked>Авто</label><span id="layer-error" role="status"></span></div>
+<div id="viewport"><div id="aligned">
+<section aria-label="Детекторы">
+  <div id="matrix" aria-label="Детекторы над буквами"></div>
+</section>
+<section aria-label="Поле ввода">
+  <div id="editor">
+    <textarea id="input" rows="1" dir="ltr" aria-label="Текст">съешь же ещё этих мягких французских булок, да выпей чаю. широкая электрификация южных губерний даст мощный толчок подъёму сельского хозяйства. в чащах юга жил бы цитрус? да, но фальшивый экземпляр!</textarea>
+    <div id="positions" aria-label="Поле ввода по клеткам"></div>
+    <output id="detail" class="sr-only" aria-live="polite"></output>
+  </div>
+</section>
+<section aria-label="Биты">
+  <div id="bits-row"><div class="position-rail" aria-hidden="true">Биты</div><svg id="bits" role="img" aria-label="Биты символов выбранной позиции"></svg></div>
+  <div class="strip-info" id="bits-info"></div>
+  <div id="gauss-row"><div class="position-rail" aria-hidden="true">Гаусс</div><svg id="gauss" role="img" aria-label="Те же линии колоколом: самая высокая под курсором"></svg></div>
+  <div class="strip-row"><div class="position-rail" aria-hidden="true" title="По статье: окно вокруг позиции">Ст. окно</div><svg id="art-window" class="strip" role="img" aria-label="Код по статье: окно вокруг позиции"></svg></div>
+  <div class="strip-info" id="art-window-info"></div>
+  <div class="strip-row"><div class="position-rail" aria-hidden="true" title="По статье: слово, акцент на начало">Ст. начало</div><svg id="art-head" class="strip" role="img" aria-label="Код по статье: слово, акцент на начало"></svg></div>
+  <div class="strip-info" id="art-head-info"></div>
+  <div class="strip-row"><div class="position-rail" aria-hidden="true" title="По статье: слово, акцент на конец">Ст. конец</div><svg id="art-tail" class="strip" role="img" aria-label="Код по статье: слово, акцент на конец"></svg></div>
+  <div class="strip-info" id="art-tail-info"></div>
+</section>
+</div></div>
+</main>
+<script>
+'use strict';
+const layerInput=document.getElementById('layers');
+const autoLayers=document.getElementById('auto-layers');
+let widths=[],groups=[],ranges=[];
+function parseWidths(value){
+  const tokens=value.trim().split(/[\s,;]+/).filter(Boolean);
+  if(!tokens.length||tokens.some(t=>!/^\d+$/.test(t)))return null;
+  const sizes=tokens.map(Number);
+  if(sizes.some(w=>!Number.isSafeInteger(w)||w<1||w%2===0))return null;
+  return [...new Set(sizes)].sort((a,b)=>a-b);
+}
+function automaticWidths(length){
+  const sizes=[1];
+  for(let span=2;sizes.at(-1)<length;span*=2)sizes.push(span+1);
+  return sizes;
+}
+function configure(sizes){
+  widths=sizes;
+  groups=[];
+  ranges=[];
+  for(const side of ['L','C','R'])for(const w of sizes){
+    // Боковое окно на всех слоях устроено как на слое 1: свои w букв в сторону и сама буква, то есть на 1 больше.
+    const reach=w,radius=(w-1)/2;
+    groups.push(side+w);
+    if(side==='L')ranges.push([-reach,0]);
+    else if(side==='R')ranges.push([0,reach]);
+    else ranges.push([-radius,radius]);
+  }
+}
+configure(parseWidths(layerInput.value));
+const feature=(i,c)=>groups[i]+':'+c.codePointAt(0);
+const glyph=c=>({' ':'␣','\n':'↵','\r':'␍','\t':'⇥'})[c]??c;
+
+function build(input){
+  const text=Array.from(input),detectors=new Map();
+  const windowsByPosition=text.map(()=>[]);
+  const lowerByPosition=Array(text.length),detectorSets=new Map();
+  let nextSetId=0;
+  for(const [j,[l,r]] of ranges.entries()){
+    const first=j%widths.length===0,name=groups[j];
+    const counts=new Map(),familyNodes=new Map(),familySets=new Map();
+    let left=0,right=0;
+    for(let i=0;i<text.length;i++){
+      const start=Math.max(0,i+l),end=Math.min(text.length,i+r+1);
+      // The window moves only to the right. Maintain its set as characters enter and leave.
+      while(right<end){
+        const char=text[right++];
+        counts.set(char,(counts.get(char)||0)+1);
+      }
+      while(left<start){
+        const char=text[left++],count=counts.get(char)-1;
+        if(count)counts.set(char,count);else counts.delete(char);
+      }
+      const lower=first?null:lowerByPosition[i];
+      const inherited=lower?detectorSets.get(lower):null;
+      // Без дедупликации букв: окно — это все его буквы с повторами.
+      // Слой повторяет нижний, только если это то же самое окно (так бывает у края текста).
+      if(inherited&&end-start===inherited.total){
+        windowsByPosition[i].push({start,end,node:null,duplicateOf:lower.label});
+        continue;
+      }
+      const entries=[...counts].sort((a,b)=>a[0]<b[0]?-1:1),tag=JSON.stringify(entries);
+      let set=familySets.get(tag);
+      if(!set){
+        set={id:nextSetId++,counts:new Map(entries),total:end-start};
+        familySets.set(tag,set);
+      }
+      // Equal sets can inherit different narrower windows.
+      const structure=(lower?.id??-1)+':'+set.id;
+      let node=familyNodes.get(structure);
+      if(!node){
+        node={kind:'detector',id:detectors.size,family:j,label:name,lower,size:set.total,counts:set.counts};
+        familyNodes.set(structure,node);
+        detectors.set(node.id,node);
+        detectorSets.set(node,set);
+      }
+      lowerByPosition[i]=node;
+      windowsByPosition[i].push({start,end,node});
+    }
+  }
+  const positions=text.map((c,i)=>({label:(i+1)+' · '+glyph(c),c,i,windows:windowsByPosition[i]}));
+  return {positions};
+}
+// Буквы детектора с числом повторов: «в×2, у».
+function letterList(node,separator=', '){
+  return [...node.counts].map(([char,count])=>glyph(char)+(count>1?'×'+count:'')).join(separator);
+}
+const el=id=>document.getElementById(id);
+const input=el('input'),matrix=el('matrix'),positions=el('positions');
+const viewport=el('viewport'),aligned=el('aligned');
+const track=40;
+// Выбранная позиция всегда в средней клетке, текст сдвигается под ней. Рисуются только видимые клетки: half клеток по
+// каждую сторону от выбранной — поэтому длина текста ходьбе стрелками не мешает.
+let gutter=52,width=0,half=1;
+let model,selected=0,active=null,pendingFrame=0;
+let lastWindowPosition=null;
+const cellX=column=>gutter+(column+.5)*track;
+
+function layout() {
+  gutter=Math.max(52,34+18*String(widths.at(-1)).length);
+  half=Math.max(1,Math.floor((viewport.clientWidth-gutter-track)/(2*track)));
+  const span=2*half+1;
+  width=Math.max(viewport.clientWidth,gutter+track*span);
+  aligned.style.width=width+'px';
+  aligned.style.setProperty('--track',track+'px');
+  aligned.style.setProperty('--gutter',gutter+'px');
+  aligned.style.setProperty('--letter-count',String(span));
+  aligned.style.setProperty('--axis-x',cellX(half)+'px');
+  lastWindowPosition=null;
+}
+function control(text,style){
+  const b=document.createElement('button');
+  b.type='button';b.className=style;b.textContent=text;return b;
+}
+let offsets=[];
+function select(i){
+  selected=i;active=null;update();
+}
+function rebuild(followCaret=false){
+  if(autoLayers.checked){
+    const sizes=automaticWidths(Array.from(input.value).length);
+    const label=sizes.join(' ');
+    if(layerInput.value!==label){layerInput.value=label;configure(sizes);}
+  }
+  model=build(input.value);
+  for(const q of model.positions)symbolBit(q.c);
+  offsets=[0];
+  for(const p of model.positions)offsets.push(offsets.at(-1)+p.c.length);
+  if(followCaret)selected=Array.from(input.value.slice(0,input.selectionStart)).length-1;
+  selected=Math.max(0,Math.min(selected,model.positions.length-1));active=null;
+  layout();
+  update();
+}
+
+// Строка текста: видимые клетки вокруг выбранной позиции; клик по букве ставит её в середину.
+function drawText(){
+  positions.replaceChildren();
+  const label=document.createElement('div');label.className='position-rail';
+  label.textContent='Текст';label.setAttribute('aria-hidden','true');positions.append(label);
+  if(!model.positions.length){
+    const empty=control('Введите текст…','input-empty');
+    empty.onclick=()=>input.focus({preventScroll:true});positions.append(empty);
+    return;
+  }
+  for(let k=selected-half;k<=selected+half;k++){
+    const cell=document.createElement('div');cell.className='position-cell';cell.dataset.k=k;
+    const p=model.positions[k];
+    if(p){
+      const b=control(glyph(p.c),'pos');
+      b.dataset.i=k;
+      b.setAttribute('aria-label','Позиция '+p.label);
+      b.setAttribute('aria-pressed',String(k===selected));
+      b.title='Щелчок ставит букву в середину.';
+      b.onclick=e=>{
+        const box=b.getBoundingClientRect();
+        const boundary=e.detail&&e.clientX<box.left+box.width/2?p.i:p.i+1;
+        select(p.i);
+        input.focus({preventScroll:true});
+        input.setSelectionRange(offsets[boundary],offsets[boundary]);
+        showCaret();
+      };
+      cell.append(b);
+      if(k===selected)cell.classList.add('selected');
+    }
+    positions.append(cell);
+  }
+}
+
+function showCaret(){
+  const start=input.selectionStart,end=input.selectionEnd;
+  positions.querySelectorAll('.pos').forEach(b=>{
+    const i=Number(b.dataset.i);
+    b.classList.toggle('caret-before',start===end&&i===0&&start===0);
+    b.classList.toggle('caret-after',start===end&&offsets[i+1]===start);
+    b.classList.toggle('text-selected',start<offsets[i+1]&&end>offsets[i]);
+  });
+}
+function update(){
+  const p=model.positions[selected];
+  drawText();
+  if(lastWindowPosition!==p){
+    lastWindowPosition=p;
+    matrix.replaceChildren();
+    const lo=selected-half,hi=selected+half+1;  // видимые позиции [lo, hi)
+    if(p)for(let level=widths.length-1;level>=0;level--){
+      const band=document.createElement('div');
+      band.className='family-band';band.dataset.width=widths[level];
+      matrix.append(band);
+      for(let side=0;side<3;side++){
+        const j=side*widths.length+level,{node,start,end,duplicateOf}=p.windows[j];
+        const name=groups[j],row=document.createElement('div');
+        row.className='family-row';
+        row.dataset.family=name;
+        row.dataset.side='LCR'[side];
+        const label=document.createElement('div');
+        label.className='family-label';
+        label.textContent=name;
+        row.append(label);
+        label.style.marginLeft=side*(String(widths[level]).length+1.5)+'ch';
+        band.append(row);
+
+        // Видимая часть окна.
+        const from=Math.max(start,lo),to=Math.min(end,hi);
+        const gridColumn=(from-lo+2)+' / '+(to-lo+2);
+        if(!node){
+          const line=document.createElement('span');
+          line.className='det-off';
+          line.style.gridColumn=gridColumn;
+          line.style.gridRow='1';
+          const reason=name+' повторяет '+duplicateOf+' · то же окно, новых букв нет';
+          row.classList.add('skipped');
+          row.title=reason;
+          row.setAttribute('aria-label',reason);
+          row.append(line);
+          continue;
+        }
+
+        const b=control('','det');
+        if(start<lo)b.classList.add('cut-left');
+        if(end>hi)b.classList.add('cut-right');
+        b.dataset.family=name;
+        b.dataset.layer=j;
+        b.dataset.span=end-start;
+        b.style.gridColumn=gridColumn;
+        b.style.gridRow='1';
+        b.style.gridTemplateColumns='repeat('+(to-from)+',minmax(0,1fr))';
+        b.title=name+' · '+letterList(node)+' · ширина '+(ranges[j][1]-ranges[j][0]+1);
+        b.setAttribute('aria-label','Позиция '+(p.i+1)+' · '+b.title);
+        // Без дедупликации: в ряду детектора стоит каждая буква его окна, повторы тоже. Показана только буква, зажёгшая
+        // бит: детектор встречает буквы от позиции наружу (при равном расстоянии — сначала левую), повтор бит не зажигает.
+        const order=[];
+        for(let k=start;k<end;k++)order.push(k);
+        order.sort((a,b)=>Math.abs(a-p.i)-Math.abs(b-p.i)||a-b);
+        const litAt=new Set(),met=new Set();
+        for(const k of order){
+          const c=model.positions[k].c;
+          if(!met.has(c)){met.add(c);litAt.add(k);}
+        }
+        for(let k=from;k<to;k++){
+          const token=document.createElement('span');
+          token.style.gridColumn=String(k-from+1);
+          token.style.gridRow='1';
+          token.textContent=glyph(model.positions[k].c);
+          if(k===p.i)token.className='origin';
+          else if(!litAt.has(k))token.className='repeat';
+          b.append(token);
+        }
+        b.onclick=()=>{active=active===node?null:node;update();};
+        row.append(b);
+      }
+    }
+  }
+  if(p)for(const b of matrix.querySelectorAll('.det')){
+    b.setAttribute('aria-pressed',String(p.windows[b.dataset.layer].node===active));
+  }
+  let detail=p?'Позиция '+p.label:'Введите текст.';
+  if(active?.kind==='detector'){
+    detail+=' · '+active.label+' · буквы '+letterList(active);
+  }
+  el('detail').textContent=detail;
+  showCaret();
+  drawBits(p);
+}
+const svgNS='http://www.w3.org/2000/svg';
+function svg(tag,attrs,parent){
+  const node=document.createElementNS(svgNS,tag);
+  for(const [name,value] of Object.entries(attrs))node.setAttribute(name,value);
+  if(parent)parent.append(node);
+  return node;
+}
+// У каждого символа свой случайный бит из BITS. Случайный бит — хеш ключа символа, умноженный на длину кода
+// (как text_hash в system/damp/encoding/text_code.py); бит, уже занятый другим символом, — следующий свободный.
+const BITS=256,symbolBits=new Map(),bitSymbols=new Map();
+function textHash(key){
+  let v=2166136261;
+  for(const ch of key)v=Math.imul(v^ch.codePointAt(0),16777619)>>>0;
+  v=Math.imul(v^(v>>>16),0x7FEB352D)>>>0;
+  v=Math.imul(v^(v>>>15),0x846CA68B)>>>0;
+  return ((v^(v>>>16))>>>0)/4294967296;
+}
+function symbolBit(c){
+  if(!symbolBits.has(c)){
+    let bit=Math.floor(textHash('symbol/0/'+c)*BITS);
+    while(bitSymbols.has(bit))bit=(bit+1)%BITS;
+    symbolBits.set(c,bit);bitSymbols.set(bit,c);
+  }
+  return symbolBits.get(c);
+}
+// Полоса бит: каждый детектор выбранной позиции зажигает биты своих букв; букву, встреченную второй раз, детектор не
+// зажигает. Высота линии бита — сколько детекторов зажгли его бит (PER_DETECTOR пикселей на детектор), линии растут от
+// верха полосы вниз. Ширина линии — LINE пикселей; если следующий горящий бит стоит ближе, линия уже, чтобы между
+// линиями оставался зазор. Окно, которое повторяет нижнее (детектора нет, пунктир), бит не зажигает.
+const PER_DETECTOR=4,LINE=2;
+// Подписи линий — их буквы сверху. Подпись, которой не хватает места рядом с соседней, встаёт строкой выше.
+const LABEL_ROW=13,LABEL_WIDTH=7;
+function drawBits(p){
+  const strip=el('bits'),body=PER_DETECTOR*groups.length;  // полоса — под все детекторы позиции
+  const size=Math.max(BITS,viewport.clientWidth-gutter-8),scale=size/BITS;  // не меньше пикселя на бит
+  strip.replaceChildren();
+  const lit=oursCounts(p);  // символ → сколько детекторов зажгли его бит
+  const bars=[...lit].map(([c,count])=>{const bit=symbolBit(c);return {c,count,bit,x:Math.floor(bit*scale)};}).sort((a,b)=>a.x-b.x);
+  const rowEnds=[];  // правый край последней подписи в каждой строке подписей
+  bars.forEach((bar,k)=>{
+    bar.width=Math.max(1,Math.min(LINE,k+1<bars.length?bars[k+1].x-bar.x-1:LINE));  // до следующей линии — хотя бы пиксель зазора
+    const centre=bar.x+bar.width/2;
+    let row=0;
+    while(row<rowEnds.length&&rowEnds[row]>centre-LABEL_WIDTH/2-1)row++;
+    rowEnds[row]=centre+LABEL_WIDTH/2;
+    bar.row=row;bar.centre=centre;
+  });
+  const top=LABEL_ROW*Math.max(1,rowEnds.length),height=top+body;
+  strip.setAttribute('width',size);strip.setAttribute('height',height);
+  svg('rect',{class:'off',y:top,width:size,height:body},strip);
+  for(const bar of bars){
+    const tall=PER_DETECTOR*bar.count;
+    const cell=svg('rect',{class:'on',x:bar.x,y:top,width:bar.width,height:tall},strip);
+    svg('title',{},cell).textContent=glyph(bar.c)+' · бит '+bar.bit+' · детекторов '+bar.count;
+    const letter=svg('text',{class:'letter',x:bar.centre,y:top-3-bar.row*LABEL_ROW,'text-anchor':'middle'},strip);
+    letter.textContent=glyph(bar.c);
+    svg('title',{},letter).textContent=glyph(bar.c)+' · бит '+bar.bit+' · детекторов '+bar.count;
+  }
+  drawGauss(bars,size,body);
+  oursInfo(p);
+  drawArticle(p,size);
+}
+// Наш код позиции: символ → сколько детекторов позиции зажгли его бит (повтор буквы в окне не зажигает).
+function oursCounts(p){
+  const lit=new Map();
+  if(p)for(const w of p.windows){
+    if(!w.node)continue;
+    for(const c of w.node.counts.keys())lit.set(c,(lit.get(c)||0)+1);
+  }
+  return lit;
+}
+const oursBinary=p=>new Map([...oursCounts(p).keys()].map(c=>[symbolBit(c),1]));
+const oursWeighted=p=>new Map([...oursCounts(p)].map(([c,n])=>[symbolBit(c),n]));
+// Косинус двух кодов «бит → вес» (у битовых кодов вес 1).
+function cosine(a,b){
+  let dot=0,na=0,nb=0;
+  for(const [k,v] of a){na+=v*v;const u=b.get(k);if(u)dot+=v*u;}
+  for(const v of b.values())nb+=v*v;
+  return na&&nb?dot/Math.sqrt(na*nb):0;
+}
+const fmt=x=>x.toFixed(2);
+const percent=n=>(100*n/BITS).toFixed(1).replace('.',',')+' %';
+// Сходство кода позиции с кодами соседних позиций (слева и справа); у края текста соседа нет — «—».
+function neighbours(code){
+  const left=selected>0?fmt(cosine(code(selected),code(selected-1))):'—';
+  const right=selected+1<model.positions.length?fmt(cosine(code(selected),code(selected+1))):'—';
+  return 'сходство с соседями ← <b>'+left+'</b> → <b>'+right+'</b>';
+}
+function oursInfo(p){
+  if(!p){el('bits-info').textContent='';return;}
+  const ones=oursCounts(p).size,at=i=>model.positions[i];
+  el('bits-info').innerHTML='наш код · единиц <b>'+ones+'</b> из '+BITS+' ('+percent(ones)+') · '
+    +neighbours(i=>oursBinary(at(i)))+' · с высотами: '+neighbours(i=>oursWeighted(at(i))).replace('сходство с соседями ','');
+}
+// Вторая полоса — те же линии колоколом вниз: самая высокая посередине под курсором, следующие по убыванию высоты
+// поочерёдно слева и справа (при равной высоте — сначала меньший номер бита), с шагом GAUSS_STEP.
+const GAUSS_STEP=LABEL_WIDTH+3;
+function drawGauss(bars,size,body){
+  const strip=el('gauss'),top=LABEL_ROW,height=top+body;
+  strip.replaceChildren();
+  strip.setAttribute('width',size);strip.setAttribute('height',height);
+  svg('rect',{class:'off',y:top,width:size,height:body},strip);
+  const centre=(half+.5)*track;  // ось курсора
+  [...bars].sort((a,b)=>b.count-a.count||a.bit-b.bit).forEach((bar,k)=>{
+    const x=Math.round(centre+(k%2?-1:1)*Math.ceil(k/2)*GAUSS_STEP);
+    const tall=PER_DETECTOR*bar.count;
+    const cell=svg('rect',{class:'on',x:x-LINE/2,y:top,width:LINE,height:tall},strip);
+    svg('title',{},cell).textContent=glyph(bar.c)+' · бит '+bar.bit+' · детекторов '+bar.count;
+    const letter=svg('text',{class:'letter',x,y:top-3,'text-anchor':'middle'},strip);
+    letter.textContent=glyph(bar.c);
+    svg('title',{},letter).textContent=glyph(bar.c)+' · бит '+bar.bit+' · детекторов '+bar.count;
+  });
+}
+// ===================================================================== кодирование по статье (для сравнения)
+// Код «символ × место» (§2.3.5: «h₀|e₁|l₂|l₃|o₄»; §7.1.4.1: f : ℕ × 𝕌 → 𝒞): у каждой пары «место, символ» свой набор
+// случайных бит, берутся первые σ (§7.1.4.1: saturation limit σᵢ); всё через OR (§2.2.1). Совпадения бит разных пар не
+// исправляются — паразитное сходство, как в §4.2.1. Длина кода — та же, что у нашего (BITS).
+const pairCache=new Map();
+function pairBits(family,place,c,sigma){
+  const key=family+'/'+place+'/'+c;
+  let bits=pairCache.get(key);
+  if(!bits||bits.length<sigma){
+    bits=[];
+    for(let k=0;k<Math.max(sigma,8);k++){
+      let b=Math.floor(textHash(key+'/'+k)*BITS);
+      while(bits.includes(b))b=(b+1)%BITS;
+      bits.push(b);
+    }
+    pairCache.set(key,bits);
+  }
+  return bits.slice(0,sigma);
+}
+// Окно вокруг позиции (перенос статьи на нашу постановку): место — смещение d от позиции; σ убывает с |d| по нормальному
+// распределению (§7.1.4.2: «σᵢ ∝ CDF(i)·σmax», «We used the normal distribution»; здесь — 2·(1 − Φ(|d|/s))·σmax),
+// хвост — 1 бит (§7.1.4.3: «1 bit per character is sufficient to encode the tail»).
+const WINDOW={sigmaMax:7,spread:3,radius:16};
+function erf(x){  // Абрамовиц — Стиган 7.1.26
+  const t=1/(1+0.3275911*Math.abs(x));
+  const y=1-(((((1.061405429*t-1.453152027)*t)+1.421413741)*t-0.284496736)*t+0.254829592)*t*Math.exp(-x*x);
+  return x>=0?y:-y;
+}
+const windowSigma=d=>Math.max(1,Math.round(WINDOW.sigmaMax*2*(1-0.5*(1+erf(Math.abs(d)/WINDOW.spread/Math.SQRT2)))));
+function articleWindow(i){  // бит → символ (первый, кто его зажёг)
+  const out=new Map();
+  for(let d=-WINDOW.radius;d<=WINDOW.radius;d++){
+    const q=model.positions[i+d];
+    if(!q)continue;
+    for(const b of pairBits('window',d,q.c,windowSigma(d)))if(!out.has(b))out.set(b,q.c);
+  }
+  return out;
+}
+// Слово под позицией — буквы подряд. σ по месту в слове — таблица 2 (§7.1.4.3), для 10 и длиннее — её последняя строка,
+// дальше 1 бит. Два кода (§7.1.4.5): акцент на начало — место i от начала; акцент на конец — обратный индекс
+// j = |s| − i − 1 (для σ и для места — моё прочтение: иначе окончания слов разной длины не совпадут). Разбиения на
+// фрагменты (§7.1.4.4) нет — нужен словарь токенов (§7.1.3); слово целиком — один фрагмент.
+const TABLE2={1:[7],2:[7,5],3:[7,5,3],4:[8,7,3,2],5:[6,5,4,3,2],6:[6,5,4,3,2,1],7:[6,5,4,3,2,1,1],8:[6,5,4,3,2,1,1,1],9:[5,5,3,3,3,1,1,1,1]};
+const TEN=[5,5,3,3,3,2,1,1,1];
+const wordSigma=(length,i)=>length<10?TABLE2[length][i]:(i<TEN.length?TEN[i]:1);
+const LETTER=/\p{L}/u;
+function wordAt(i){
+  const q=model.positions[i];
+  if(!q||!LETTER.test(q.c))return null;
+  let a=i,b=i+1;
+  while(a>0&&LETTER.test(model.positions[a-1].c))a--;
+  while(b<model.positions.length&&LETTER.test(model.positions[b].c))b++;
+  return {start:a,end:b,word:model.positions.slice(a,b).map(x=>x.c)};
+}
+function articleWord(i,accent){  // бит → символ
+  const w=wordAt(i),out=new Map();
+  if(!w)return out;
+  const n=w.word.length;
+  w.word.forEach((c,k)=>{
+    const place=accent==='head'?k:n-k-1;
+    for(const b of pairBits(accent,place,c,wordSigma(n,place)))if(!out.has(b))out.set(b,c);
+  });
+  return out;
+}
+const ARTICLE_LINE=16;  // коды статьи битовые: у линий одна высота
+function drawBinary(strip,bits,size){
+  strip.replaceChildren();
+  const scale=size/BITS;
+  const bars=[...bits].map(([bit,c])=>({bit,c,x:Math.floor(bit*scale)})).sort((a,b)=>a.x-b.x);
+  const rowEnds=[];
+  bars.forEach((bar,k)=>{
+    bar.width=Math.max(1,Math.min(LINE,k+1<bars.length?bars[k+1].x-bar.x-1:LINE));
+    bar.centre=bar.x+bar.width/2;
+    let row=0;
+    while(row<rowEnds.length&&rowEnds[row]>bar.centre-LABEL_WIDTH/2-1)row++;
+    rowEnds[row]=bar.centre+LABEL_WIDTH/2;
+    bar.row=row;
+  });
+  const top=LABEL_ROW*Math.max(1,rowEnds.length);
+  strip.setAttribute('width',size);strip.setAttribute('height',top+ARTICLE_LINE);
+  svg('rect',{class:'off',y:top,width:size,height:ARTICLE_LINE},strip);
+  for(const bar of bars){
+    const cell=svg('rect',{class:'on',x:bar.x,y:top,width:bar.width,height:ARTICLE_LINE},strip);
+    svg('title',{},cell).textContent=glyph(bar.c)+' · бит '+bar.bit;
+    const letter=svg('text',{class:'letter',x:bar.centre,y:top-3-bar.row*LABEL_ROW,'text-anchor':'middle'},strip);
+    letter.textContent=glyph(bar.c);
+  }
+}
+function drawArticle(p,size){
+  const parts=[['art-window',i=>articleWindow(i)],['art-head',i=>articleWord(i,'head')],['art-tail',i=>articleWord(i,'tail')]];
+  for(const [id,code] of parts){
+    const bits=p?code(selected):new Map();
+    drawBinary(el(id),bits,size);
+    if(!p){el(id+'-info').textContent='';continue;}
+    let head;
+    if(id==='art-window')head='окно ±'+WINDOW.radius+', σ '+windowSigma(0)+'…1';
+    else{
+      const w=wordAt(selected);
+      head=w?'слово «'+w.word.join('')+'»':'не буква — слова нет';
+    }
+    el(id+'-info').innerHTML=head+' · единиц <b>'+bits.size+'</b> из '+BITS+' ('+percent(bits.size)+') · '+neighbours(i=>new Map([...code(i).keys()].map(b=>[b,1])));  // у бита — вес 1
+  }
+}
+positions.addEventListener('click',event=>{
+  const cell=event.target.closest('.position-cell');
+  if(!cell||event.target.closest('.pos'))return;
+  const n=model.positions.length;
+  if(!n)return;
+  const k=Number(cell.dataset.k);
+  const boundary=k<0?0:k>=n?n:event.clientX>cell.getBoundingClientRect().left+track/2?k+1:k;
+  select(Math.max(0,Math.min(n-1,k)));
+  input.focus({preventScroll:true});
+  input.setSelectionRange(offsets[boundary],offsets[boundary]);
+  showCaret();
+});
+input.addEventListener('input',()=>{
+  if(!pendingFrame)pendingFrame=requestAnimationFrame(()=>{
+    pendingFrame=0;rebuild(true);
+  });
+});
+input.addEventListener('click',showCaret);
+input.addEventListener('select',showCaret);
+input.addEventListener('focus',showCaret);
+input.addEventListener('keydown',event=>{
+  if(!['ArrowLeft','ArrowRight'].includes(event.key)||event.ctrlKey||event.metaKey||event.altKey||event.isComposing)return;
+  if(offsets.at(-1)!==input.value.length)return;
+  event.preventDefault();
+  const start=input.selectionStart,end=input.selectionEnd,backward=input.selectionDirection==='backward';
+  const endOfSelection=backward?start:end;
+  const moveLeft=event.key==='ArrowLeft';
+  const direction=moveLeft?-1:1;
+  const edge=offsets.indexOf(endOfSelection);
+  const next=offsets[Math.max(0,Math.min(offsets.length-1,edge+direction))];
+  const target=(!event.shiftKey&&start!==end)?(moveLeft?start:end):next;
+  if(event.shiftKey){
+    const anchor=backward?end:start;
+    input.setSelectionRange(Math.min(anchor,target),Math.max(anchor,target),target<anchor?'backward':'forward');
+  }else input.setSelectionRange(target,target);
+  if(model.positions.length){
+    selected=Math.max(0,Math.min(model.positions.length-1,offsets.indexOf(target)-1));
+    active=null;update();
+  }
+});
+let manualLayers='1 3 5 9 17';
+autoLayers.addEventListener('change',()=>{
+  layerInput.readOnly=autoLayers.checked;
+  if(autoLayers.checked){
+    layerInput.setAttribute('aria-invalid','false');
+    el('layer-error').textContent='';
+  }else{
+    layerInput.value=manualLayers;
+    configure(parseWidths(manualLayers));
+  }
+  rebuild();
+});
+layerInput.addEventListener('input',()=>{
+  if(autoLayers.checked)return;
+  const sizes=parseWidths(layerInput.value);
+  layerInput.setAttribute('aria-invalid',String(!sizes));
+  el('layer-error').textContent=sizes?'':'Введите положительные нечётные ширины через пробел.';
+  if(!sizes)return;
+  manualLayers=layerInput.value;
+  if(sizes.length===widths.length&&sizes.every((w,i)=>w===widths[i]))return;
+  if(pendingFrame){cancelAnimationFrame(pendingFrame);pendingFrame=0;}
+  configure(sizes);
+  rebuild();
+});
+rebuild();
+let lastWidth=viewport.clientWidth,lastHeight=window.innerHeight;
+function resize(){
+  if(lastWidth===viewport.clientWidth&&lastHeight===window.innerHeight)return;
+  lastWidth=viewport.clientWidth;lastHeight=window.innerHeight;
+  layout();
+  update();
+}
+new ResizeObserver(resize).observe(viewport);
+window.addEventListener('resize',resize);
+</script>
+</html>
