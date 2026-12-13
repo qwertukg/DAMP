@@ -1,0 +1,4 @@
+# Сборка Gradle и Kotlin — не хранится
+.gradle/
+.kotlin/
+build/

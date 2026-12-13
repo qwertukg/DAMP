@@ -1,0 +1,1255 @@
+<!doctype html>
+<html lang="ru">
+<title>Кодирование: детекторы над текстом</title>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1">
+<style>
+*{box-sizing:border-box}
+:root{color-scheme:light;--ink:#232c39;--faint:#cad1d8;--accent:#325c93;--mono:"IBM Plex Mono",Consolas,monospace;--font:Inter,"Segoe UI",system-ui,sans-serif}
+body{margin:0;background:white;color:var(--ink);font:13px var(--font)}
+main{width:100%;padding:0;display:flex;flex-direction:column;max-height:100vh;max-height:100dvh}
+#viewport{min-height:0}
+.layer-control{display:flex;align-items:center;flex-wrap:wrap;gap:5px 0;margin:6px 0 3px;font:12px var(--font)}
+.layer-control label{width:52px;padding-left:6px;color:#536173}
+#layers{width:24ch;max-width:calc(100% - 58px);border:1px solid #b9c3ce;border-radius:3px;padding:4px 6px;color:var(--ink);background:white;font:12px var(--mono)}
+#layers:focus{outline:1px solid var(--accent)}
+.layer-control .auto-layer{display:inline-flex;align-items:center;gap:4px;width:auto;padding:0;margin-left:8px}
+#auto-layers{margin:0;accent-color:var(--accent)}
+#layers[aria-invalid=true]{border-color:#a44237}
+#layer-error{margin-left:6px;color:#923d34}
+.layer-control .prune{display:inline-flex;align-items:center;gap:6px;width:auto;margin-left:18px;padding:0}
+#prune{width:5ch;border:1px solid #b9c3ce;border-radius:3px;padding:3px 4px;font:12px var(--mono);color:var(--ink)}
+.layer-control .file-load{display:inline-flex;align-items:center;width:auto;margin-left:14px;padding:2px 8px;border:1px solid #b9c3ce;border-radius:3px;cursor:pointer;color:var(--ink)}
+.layer-control .file-load:hover{border-color:var(--accent)}
+.file-load input{display:none}
+#memory-info{margin-left:14px;color:#536173;font-variant-numeric:tabular-nums}
+#memory-info b{color:var(--ink);font-weight:600}
+#viewport{direction:ltr;overflow:auto;max-height:100vh;max-height:100dvh;overscroll-behavior:contain}
+#aligned{padding-top:5px}
+#aligned{position:relative;min-width:100%;isolation:isolate}
+#aligned::before{content:"";position:absolute;z-index:-1;top:0;bottom:0;left:var(--axis-x);width:1px;background:#c4d3e4;pointer-events:none}
+section{direction:ltr}
+button{font:inherit;color:inherit;padding:0;border:0;background:none;cursor:pointer}
+button:focus-visible{outline:1px solid var(--accent);outline-offset:-1px}
+.family-row{display:grid;grid-template-columns:var(--gutter) repeat(var(--letter-count),var(--track));grid-auto-rows:clamp(16px,2.4vh,18px)}
+.family-band{position:relative}
+.family-band+.family-band{margin-top:clamp(1px,.45vh,4px)}
+.family-band .family-label{position:absolute;top:50%;left:6px;padding:0;transform:translateY(-50%)}
+.family-label,.position-rail{font:10px/18px var(--mono);color:#647181;direction:ltr}
+.family-label{grid-column:1;grid-row:1;justify-self:start;padding-left:6px}
+.det{align-self:start;position:relative;display:grid;grid-auto-flow:column;grid-auto-columns:minmax(0,1fr);height:16px;margin:0 1px;line-height:13px;border-bottom:1px solid var(--side,#bac3cc);font:11px/13px var(--mono);white-space:nowrap}
+/* Цвет подчёркивания — сторона детектора: левые зелёные, средние жёлтые, правые красные. */
+.family-row[data-side=L]{--side:#008a17}
+.family-row[data-side=C]{--side:#f2a600}
+.family-row[data-side=R]{--side:#ec4647}
+.det::before,.det::after{content:"";position:absolute;bottom:0;width:1px;height:4px;background:var(--side,#8e9aa6)}
+.det::before{left:0}.det::after{right:0}
+/* Окно уходит за край экрана — засечки на этом конце нет. */
+.det.cut-left::before,.det.cut-right::after{display:none}
+.det span{direction:ltr;overflow:hidden;text-overflow:ellipsis}
+.det .origin{font-weight:600;color:var(--accent)}
+/* Повтор буквы в окне детектора бит не зажигает — не показывается; клетка остаётся, буквы стоят над своими местами. */
+.det .repeat{visibility:hidden}
+.det:hover,.det[aria-pressed=true]{border-color:var(--accent);background:#edf2f8}
+.det-off{align-self:center;margin:0 1px;border-bottom:1px dashed var(--side,#cdd5de)}
+.family-row.skipped .family-label{color:#8793a1}
+#editor{position:relative;margin:4px 0 2px}
+#input{position:absolute;width:1px;height:1px;left:var(--gutter);padding:0;opacity:0;pointer-events:none}
+#positions{display:flex;align-items:center;min-height:32px;cursor:text;background:linear-gradient(#dce1e5,#dce1e5) var(--gutter) 0 / calc(100% - var(--gutter)) 1px no-repeat,linear-gradient(#dce1e5,#dce1e5) var(--gutter) 100% / calc(100% - var(--gutter)) 1px no-repeat}
+.position-rail{flex:0 0 var(--gutter);text-align:left;padding-left:6px}
+.position-cell{width:var(--track);flex:none;display:grid;place-items:center;height:32px}
+.pos{position:relative;min-width:27px;height:27px;border-radius:4px;direction:ltr;font:500 17px var(--mono)}
+.selected .pos{background:var(--ink);color:white}
+.pos.text-selected{outline:1px solid var(--accent)}
+#editor:focus-within .caret-before::before,#editor:focus-within .caret-after::after{content:"";position:absolute;width:1px;top:5px;bottom:5px;background:currentColor}
+.caret-before::before{left:2px}.caret-after::after{right:2px}
+.input-empty{height:32px;border-bottom:1px solid var(--faint);color:#536173}
+.sr-only{position:absolute;width:1px;height:1px;overflow:hidden;clip-path:inset(50%);white-space:nowrap}
+#bits-row,#gauss-row{display:flex;align-items:center;margin:2px 0 4px}
+#graph{display:block;direction:ltr;margin-top:6px}
+#graph .tier{font:10px var(--mono);fill:#647181}
+#graph .edge{fill:none;stroke:#858b96;opacity:.12}
+#graph .edge.mine{stroke:#3767aa;opacity:.75}
+#graph .box{fill:white;stroke:#c5cdd4}
+#graph .chosen .box{fill:#243e61;stroke:#243e61}
+#graph .node-label{font:11px var(--mono);fill:var(--ink)}
+#graph .chosen .node-label{fill:white}
+#graph .bit{fill:#d5dbe1}
+#graph .bit.used{fill:#8e9aa6}
+#graph .bit.lit{fill:var(--ink)}
+#graph .letter{font:11px var(--mono);fill:var(--ink)}
+#graph .weight{font:10px var(--mono);fill:#3767aa;paint-order:stroke;stroke:white;stroke-width:3px}
+#graph .det-box{fill:white;stroke:var(--side,#8e9aa6);stroke-width:1.5}
+#graph .det-label{font:10px var(--mono);fill:var(--ink)}
+#graph .det-edge{fill:none;stroke:var(--side,#8e9aa6);opacity:.35}
+#graph [data-side=L]{--side:#008a17}
+#graph [data-side=C]{--side:#f2a600}
+#graph [data-side=R]{--side:#ec4647}
+#graph .times{font:10px var(--mono);fill:#3767aa;paint-order:stroke;stroke:white;stroke-width:3px}
+#graph .chain{fill:none;stroke:var(--side,#8e9aa6);opacity:.9}
+#graph .chain-weight{font:10px var(--mono);fill:var(--side,#536173);paint-order:stroke;stroke:white;stroke-width:3px}
+#graph .layer{font:9px var(--mono);fill:#9aa4af}
+#graph .ghost .det-box{stroke-dasharray:3 2;opacity:.55}
+#graph .ghost .det-label{opacity:.55}
+#graph .code-edge{fill:none;stroke:#3767aa;stroke-dasharray:4 3;opacity:.8}
+#graph .code-box{fill:white;stroke:#243e61;stroke-dasharray:4 3}
+#graph .fuzzy .det-box{stroke:#3767aa;stroke-dasharray:2 2}
+#graph .code-edge.fuzzy{opacity:.45}
+#search-info{margin-left:14px;color:#3767aa;font-variant-numeric:tabular-nums}
+#bits,#gauss{flex:none;display:block;shape-rendering:crispEdges}
+#bits .off,#gauss .off{fill:#eef1f4}
+#bits .on,#gauss .on{fill:var(--ink)}
+#bits .letter,#gauss .letter{font:11px var(--mono);fill:var(--ink)}
+</style>
+<main>
+<div class="layer-control"><label for="layers">Слои</label><input id="layers" type="text" value="1 3 5 9 17 33" readonly autocomplete="off" spellcheck="false" aria-describedby="layer-error" title="Ширины слоёв через пробел или запятую. Боковые окна на 1 больше: кроме своих букв захватывают саму букву."><label class="auto-layer"><input id="auto-layers" type="checkbox" checked>Авто</label><span id="layer-error" role="status"></span><label class="prune" title="Чистка памяти: узлы-детекторы, которые зажглись меньше чем на k позициях текста, забываются">забыть узлы реже <input id="prune" type="number" min="1" step="1" value="2"> раз</label><label class="file-load" title="Текст из файла (UTF-8): буквы — строчные, пробелы и переводы строк подряд — один пробел">текст из файла<input id="file" type="file" accept=".txt,text/plain"></label><span id="memory-info"></span><span id="search-info"></span></div>
+<div id="viewport"><div id="aligned">
+<section aria-label="Детекторы">
+  <div id="matrix" aria-label="Детекторы над буквами"></div>
+</section>
+<section aria-label="Поле ввода">
+  <div id="editor">
+    <textarea id="input" rows="1" dir="ltr" aria-label="Текст">съешь же ещё этих мягких французских булок, да выпей чаю. широкая электрификация южных губерний даст мощный толчок подъёму сельского хозяйства. в чащах юга жил бы цитрус? да, но фальшивый экземпляр!</textarea>
+    <div id="positions" aria-label="Поле ввода по клеткам"></div>
+    <output id="detail" class="sr-only" aria-live="polite"></output>
+  </div>
+</section>
+<section aria-label="Биты">
+  <div id="bits-row"><div class="position-rail" aria-hidden="true">Биты</div><svg id="bits" role="img" aria-label="Биты символов выбранной позиции"></svg></div>
+  <div id="gauss-row"><div class="position-rail" aria-hidden="true">Гаусс</div><svg id="gauss" role="img" aria-label="Те же линии колоколом: самая высокая под курсором"></svg></div>
+  <svg id="graph" role="img" aria-label="Граф: узлы-коды и узлы-биты"></svg>
+</section>
+</div></div>
+</main>
+<script>
+'use strict';
+// Кодирование текста детекторами (версия 23: от базы 20 — узел ссылается на уже сработавшие узлы более узкого слоя вместо
+// «нижний + новые буквы»; узлы, переходы и поиск — как в базе). Устройство, данные, алгоритмы и замеры — docs/DETECTORS_ENCODING.md;
+// тест — tests/test_detectors_encoding.py (сверка быстрых путей с прямым расчётом, tools/text/detectors_encoding_check.js).
+// Главный поток: текст — массив номеров символов и списки мест каждого символа; окна выбранной позиции и их наборы букв
+// считаются по спискам (двоичный поиск); рисунок — детекторы над текстом, полосы бит, граф. Память и поиск в ней — в
+// фоновом потоке (workerMain); страница спрашивает у него только узлы выбранной позиции.
+const el=id=>document.getElementById(id);
+const layerInput=el('layers'),autoLayers=el('auto-layers'),pruneInput=el('prune'),fileInput=el('file');
+const input=el('input'),matrix=el('matrix'),positions=el('positions'),viewport=el('viewport'),aligned=el('aligned');
+const glyph=c=>({' ':'␣','\n':'↵','\r':'␍','\t':'⇥'})[c]??c;
+const svgNS='http://www.w3.org/2000/svg';
+function svg(tag,attrs,parent){
+  const node=document.createElementNS(svgNS,tag);
+  for(const [name,value] of Object.entries(attrs))node.setAttribute(name,value);
+  if(parent)parent.append(node);
+  return node;
+}
+function control(text,style){
+  const b=document.createElement('button');
+  b.type='button';b.className=style;b.textContent=text;return b;
+}
+const number=x=>x.toLocaleString('ru-RU');
+
+// ===================================================================== хеш и символы
+// Хеш — как text_hash в system/damp/encoding/text_code.py (FNV-1a и перемешивание), 32 бита.
+function hash32(key){
+  let v=2166136261;
+  for(const ch of key)v=Math.imul(v^ch.codePointAt(0),16777619)>>>0;
+  v=Math.imul(v^(v>>>16),0x7FEB352D)>>>0;
+  v=Math.imul(v^(v>>>15),0x846CA68B)>>>0;
+  return (v^(v>>>16))>>>0;
+}
+// У каждого символа свой случайный бит из BITS: хеш ключа символа, умноженный на длину кода; занятый другим символом —
+// следующий свободный. Когда символов больше, чем бит, свободных нет — символ делит свой бит с прежним (раньше поиск
+// свободного бита здесь шёл по кругу без конца). Алфавит растёт по мере появления символов.
+const BITS=256;
+const symbols=[],symbolIndex=new Map();
+const symbolBits=new Map(),bitSymbols=new Map();
+function symbolBit(c){
+  if(!symbolBits.has(c)){
+    let bit=Math.floor(hash32('symbol/0/'+c)/4294967296*BITS);
+    if(bitSymbols.size<BITS)while(bitSymbols.has(bit))bit=(bit+1)%BITS;
+    symbolBits.set(c,bit);
+    if(!bitSymbols.has(bit))bitSymbols.set(bit,c);
+  }
+  return symbolBits.get(c);
+}
+function symbolOf(c){
+  let k=symbolIndex.get(c);
+  if(k===undefined){
+    k=symbols.length;symbols.push(c);symbolIndex.set(c,k);
+    symbolBit(c);
+  }
+  return k;
+}
+
+// ===================================================================== текст
+let text=new Int32Array(0),n=0,offsets=new Int32Array(1),occStart=new Int32Array(1),occ=new Int32Array(0),textVersion=0;
+function setText(value){
+  const chars=Array.from(value);
+  n=chars.length;text=new Int32Array(n);offsets=new Int32Array(n+1);
+  for(let i=0;i<n;i++){text[i]=symbolOf(chars[i]);offsets[i+1]=offsets[i]+chars[i].length;}
+  // Списки мест символов: места символа c — occ[occStart[c] … occStart[c+1]).
+  const A=symbols.length;
+  occStart=new Int32Array(A+1);
+  for(let i=0;i<n;i++)occStart[text[i]+1]++;
+  for(let c=0;c<A;c++)occStart[c+1]+=occStart[c];
+  occ=new Int32Array(n);
+  const fill=occStart.slice(0,A);
+  for(let i=0;i<n;i++)occ[fill[text[i]]++]=i;
+  textVersion++;
+}
+function lowerBound(c,x){
+  let lo=occStart[c],hi=occStart[c+1];
+  while(lo<hi){const m=(lo+hi)>>1;if(occ[m]<x)lo=m+1;else hi=m;}
+  return lo;
+}
+const countIn=(c,a,b)=>a<b?lowerBound(c,b)-lowerBound(c,a):0;
+const hasIn=(c,a,b)=>{if(a>=b)return false;const k=lowerBound(c,a);return k<occStart[c+1]&&occ[k]<b;};
+// Место в строке поля ввода (в единицах UTF-16) → граница между символами.
+function boundaryAt(offset){
+  let lo=0,hi=n;
+  while(lo<hi){const m=(lo+hi+1)>>1;if(offsets[m]<=offset)lo=m;else hi=m-1;}
+  return lo;
+}
+
+// ===================================================================== слои детекторов
+let widths=[],groups=[],ranges=[];
+function parseWidths(value){
+  const tokens=value.trim().split(/[\s,;]+/).filter(Boolean);
+  if(!tokens.length||tokens.some(t=>!/^\d+$/.test(t)))return null;
+  const sizes=tokens.map(Number);
+  if(sizes.some(w=>!Number.isSafeInteger(w)||w<1||w%2===0))return null;
+  return [...new Set(sizes)].sort((a,b)=>a-b);
+}
+function automaticWidths(length){
+  const sizes=[1];
+  for(let span=2;sizes.at(-1)<length;span*=2)sizes.push(span+1);
+  return sizes;
+}
+function configure(sizes){
+  widths=sizes;groups=[];ranges=[];
+  for(const side of ['L','C','R'])for(const w of sizes){
+    // Боковое окно на всех слоях устроено как на слое 1: свои w букв в сторону и сама буква, то есть на 1 больше.
+    const reach=w,radius=(w-1)/2;
+    groups.push(side+w);
+    if(side==='L')ranges.push([-reach,0]);
+    else if(side==='R')ranges.push([0,reach]);
+    else ranges.push([-radius,radius]);
+  }
+}
+// Набор букв куска [s, e) по возрастанию номера символа: короткий — перебором, длинный — по спискам мест символов.
+const SCAN=512;
+function letterSet(s,e){
+  const letters=[];
+  if(e-s<=SCAN){
+    const seen=new Uint8Array(symbols.length);
+    for(let k=s;k<e;k++){const c=text[k];if(!seen[c]){seen[c]=1;letters.push(c);}}
+    letters.sort((a,b)=>a-b);
+  }else for(let c=0;c<symbols.length;c++)if(hasIn(c,s,e))letters.push(c);
+  return {letters};
+}
+// Окна позиции i: по сторонам, слои снизу вверх; окно, совпавшее с нижним (у края текста), — не детектор.
+let windowCache={i:-1,version:-1,widths:null,windows:null};
+function windowsAt(i){
+  if(windowCache.i===i&&windowCache.version===textVersion&&windowCache.widths===widths)return windowCache.windows;
+  const out=[];
+  for(let side=0;side<3;side++){
+    let ps=-1,pe=-1,lower=null;
+    for(let level=0;level<widths.length;level++){
+      const j=side*widths.length+level,[l,r]=ranges[j];
+      const start=Math.max(0,i+l),end=Math.min(n,i+r+1);
+      if(start===ps&&end===pe){out[j]={j,side,level,start,end,live:false,duplicateOf:lower.name};continue;}
+      ps=start;pe=end;
+      out[j]=lower={j,side,level,start,end,live:true,name:groups[j],...letterSet(start,end)};
+    }
+  }
+  windowCache={i,version:textVersion,widths,windows:out};
+  return out;
+}
+// Сколько детекторов позиции зажгли бит символа (детектор зажигает бит буквы один раз).
+function litCounts(windows){
+  const lit=new Map();
+  for(const w of windows)if(w.live)for(const c of w.letters)lit.set(c,(lit.get(c)||0)+1);
+  return lit;
+}
+// Показывать ли букву окна: повтор буквы бит не зажигает и не показывается — показано вхождение, ближайшее к позиции
+// (при равном расстоянии — левое).
+function nearest(c,k,p,s,e){
+  const d=Math.abs(k-p);
+  if(d===0)return true;
+  if(countIn(c,Math.max(s,p-d+1),Math.min(e,p+d))>0)return false;
+  return !(k>p&&p-d>=s&&text[p-d]===c);
+}
+// Буквы окна с числом повторов — для подсказки: «в×2, у».
+function letterList(w){
+  return w.letters.map(c=>{const m=countIn(c,w.start,w.end);return glyph(symbols[c])+(m>1?'×'+m:'');}).join(', ');
+}
+
+// ===================================================================== фоновый поток: память и поиск
+function workerMain(){
+  'use strict';
+  // Фоновый поток: память детекторов и поиск в ней. Описание устройства — docs/DETECTORS_ENCODING.md.
+  //
+  // Память. Узел-детектор — набор букв окна. Обучение — один проход по тексту: узлы, сколько позиций зажгли каждый
+  // (used), переходы «нижний → верхний» между соседними окнами цепочки стороны и начала цепочек; у перехода и у начала
+  // запоминаются стороны (L, C, R), где они встретились. Чистка — по графу: узлы, зажжённые реже k позиций, забываются,
+  // их верхние соединяются с их оставшимися нижними (мост) только в пределах одной стороны; при k ≤ 2 это то же, что два
+  // прохода по тексту (забытый узел стоит на одной позиции, в каждой цепочке — один раз). При k от 3 мост неточен — два
+  // прохода. Поиск без таблицы «набор → узел»: подъём по цепочке окон позиции среди верхних последнего точного узла;
+  // нет точного — поиск по близости кодов (косинус наборов) от кандидатов.
+  //
+  // Быстрые пути (результат тот же, что у прямого расчёта, — тест tests/test_detectors_encoding.py):
+  //   - узел окна ищется, только если набор окна мог измениться с прошлой позиции (флаг dirty на окно);
+  //   - таблица «набор → узел» и множество переходов — открытая адресация на массивах чисел; в ячейке таблицы — номер
+  //     узла и 16-битный отпечаток, набор сверяется по маске узла; адрес — хеш, умноженный на размер и делённый на 2^32;
+  //   - переход не вставляется, если у окна он тот же, что на прошлой позиции;
+  //   - одна копия переходов (все «нижний → верхний» со сторонами); мост — обходом вверх при чистке и при поиске;
+  //   - стороны перехода — в трёх старших битах номера узла (номер — 29 бит, до 536 млн узлов): отдельного массива нет;
+  //   - массивы узлов обрезаются по числу узлов.
+  //
+  // Состав узла (версия 23): узел ссылается не на «нижний + новые буквы», а на узлы более узкого слоя, уже сработавшие —
+  // на этой позиции или на прежних. Окно [s, e) — объединение окон L самого широкого слоя u, что короче его: L_u, что
+  // начинается в s, и L_u, что кончается в e − 1 (при «Авто» их два: L9(i) = L5(i) ∪ L5(i − 4)); окно, короче любого L, —
+  // его буквы (узлы-буквы). Окна разбираются по правому краю (окно прочитано целиком — его части уже сработали), каждое
+  // место один раз; состав пишется у первого разобранного окна узла — его части всегда другие узлы (иначе узел встретился
+  // бы раньше). Номера окон L прежних позиций — кольца по слоям. После чистки забытая часть заменяется своим составом
+  // (спуск к более узким слоям), до оставшихся узлов или букв. Узлы, переходы и поиск — как в версии 20.
+  function hash32(key){
+    let v=2166136261;
+    for(const ch of key)v=Math.imul(v^ch.codePointAt(0),16777619)>>>0;
+    v=Math.imul(v^(v>>>16),0x7FEB352D)>>>0;
+    v=Math.imul(v^(v>>>15),0x846CA68B)>>>0;
+    return (v^(v>>>16))>>>0;
+  }
+  const pop=x=>{x-=(x>>>1)&0x55555555;x=(x&0x33333333)+((x>>>2)&0x33333333);return(((x+(x>>>4))&0x0F0F0F0F)*0x01010101)>>>24;};
+  const mix=(a,b)=>{let h=(Math.imul(a,0x9E3779B1)^Math.imul(b,0x85EBCA77))>>>0;return (h^(h>>>15))>>>0;};
+  const TAU=0.8,FALLBACK=1000,ALL_SIDES=7,ID_BITS=29,ID_MASK=(1<<ID_BITS)-1;
+  const LOAD=0.8,PAIR_LOAD=0.75,TWO32=4294967296;
+  let text=null,n=0,A=0,W=1,L=0,rangeL=null,rangeR=null,keyA=null,keyB=null,version=0,k=2,learned=false;
+  // Узлы: маска букв (W слов), число букв, число позиций, самый узкий слой, стороны, метка позиции (только при обучении),
+  // стороны, где узел начинал цепочку.
+  let cap=0,N=0,masks=null,size=null,used=null,level=null,sides=null,seenAt=null,start1=null;
+  // Таблица «набор → узел» (только при обучении): номер узла и отпечаток набора.
+  let tcap=0,tid=null,tfp=null,tscale=0;
+  // Множество переходов (только при обучении): верхний со сторонами в старших битах, нижний.
+  let pcap=0,pu=null,pd=null,pcount=0,pscale=0;
+  // Переходы «нижний → верхние» (CSR): в элементе — номер верхнего и стороны (старшие биты); после одного прохода —
+  // все, после двух — между оставшимися.
+  let upOff=null,upAdj=null;
+  // После чистки: самый крупный оставшийся нижний (−1 — нет, −2 — не встречен), входы цепочек по буквам.
+  let lowerOf=null,entryOff=null,entryAdj=null;
+  // Состав узла: две части (−1 — нет), остальные части (окно не делится на две — при ручных ширинах) — в compRest; узел
+  // каждой буквы; anomalies — окна, чей состав не записан (должно быть 0); halvesSame / halvesOther — у скольких повторных
+  // окон части те же, что в записанном составе (только для замеров, halvesStat).
+  let compA=null,compB=null,compRest=new Map(),letterNode=null,anomalies=0,halvesStat=false,halvesSame=0,halvesOther=0;
+
+  const lettersOf=(id,f)=>{for(let w=0;w<W;w++){let m=masks[id*W+w];while(m){const t=m&-m;m^=t;f(w*32+31-Math.clz32(t));}}};
+  function allocate(c){
+    const SizeArray=A>65535?Uint32Array:Uint16Array;
+    const grow=(old,Type,per,fill)=>{const x=new Type(c*per);if(fill!==undefined)x.fill(fill);if(old)x.set(old.subarray(0,Math.min(old.length,c*per)));return x;};
+    masks=grow(masks,Uint32Array,W);size=grow(size,SizeArray,1);used=grow(used,Int32Array,1);level=grow(level,Int8Array,1);
+    sides=grow(sides,Uint8Array,1);seenAt=grow(seenAt,Int32Array,1,-1);start1=grow(start1,Uint8Array,1);
+    compA=grow(compA,Int32Array,1,-1);compB=grow(compB,Int32Array,1,-1);cap=c;
+  }
+  function trim(){
+    masks=masks.slice(0,N*W);size=size.slice(0,N);used=used.slice(0,N);level=level.slice(0,N);sides=sides.slice(0,N);start1=start1.slice(0,N);
+    compA=compA.slice(0,N);compB=compB.slice(0,N);
+    seenAt=null;cap=N;
+  }
+  // ---------------------------------------------------------------- таблица «набор → узел»
+  function tableInit(c){tcap=c;tscale=c/TWO32;tid=new Int32Array(c).fill(-1);tfp=new Uint16Array(c);}
+  const fingerprint=(a,b)=>(a^(b<<11))&0xFFFF;
+  // Ячейка набора (маска m с отступом o, хеш a, b): занятая этим набором или первая пустая.
+  function slotOf(a,b,m,o){
+    const fp=fingerprint(a,b);
+    let h=(mix(a,b)*tscale)|0;
+    for(;;){
+      const id=tid[h];
+      if(id<0)return h;
+      if(tfp[h]===fp){
+        let same=true;
+        for(let w=0;w<W;w++)if(masks[id*W+w]!==m[o+w]){same=false;break;}
+        if(same)return h;
+      }
+      if(++h===tcap)h=0;
+    }
+  }
+  function nodeHash(id){let a=0,b=0;lettersOf(id,c=>{a^=keyA[c];b^=keyB[c];});return [a>>>0,b&0x1FFFFF];}
+  function tablePut(s,id,a,b){tid[s]=id;tfp[s]=fingerprint(a,b);}
+  function tableGrow(){
+    const old=tid;
+    tableInit(Math.ceil(tcap*1.5));
+    for(const id of old)if(id>=0){const [a,b]=nodeHash(id);tablePut(slotOf(a,b,masks,id*W),id,a,b);}
+  }
+  // ---------------------------------------------------------------- множество переходов
+  // pu[h] — верхний (младшие 29 бит) и стороны (старшие 3), −1 — пусто.
+  function pairInit(c){pcap=c;pscale=c/TWO32;pu=new Int32Array(c).fill(-1);pd=new Int32Array(c);pcount=0;}
+  function pairAdd(u,d,side){
+    if(pcount>=PAIR_LOAD*pcap){
+      const ou=pu,od=pd;
+      pairInit(Math.ceil(pcap*1.5));
+      for(let h=0;h<ou.length;h++)if(ou[h]!==-1)pairAdd(ou[h]&ID_MASK,od[h],ou[h]>>>ID_BITS);
+    }
+    let h=(mix(u,d)*pscale)|0;
+    while(pu[h]!==-1){if((pu[h]&ID_MASK)===u&&pd[h]===d){pu[h]|=side<<ID_BITS;return;}if(++h===pcap)h=0;}
+    pu[h]=u|(side<<ID_BITS);pd[h]=d;pcount++;
+  }
+  // Переходы — в CSR «нижний → верхние» (верхний со сторонами в старших битах); верхние в строке по возрастанию номера:
+  // сначала раскладка по верхним, затем по нижним с перебором верхних по возрастанию.
+  function pairsToUp(){
+    const byOff=new Int32Array(N+1);
+    for(let h=0;h<pcap;h++)if(pu[h]!==-1)byOff[(pu[h]&ID_MASK)+1]++;
+    for(let x=0;x<N;x++)byOff[x+1]+=byOff[x];
+    const byDown=new Int32Array(byOff[N]),bySide=new Uint8Array(byOff[N]);
+    {const fill=byOff.slice(0,N);for(let h=0;h<pcap;h++)if(pu[h]!==-1){const e=fill[pu[h]&ID_MASK]++;byDown[e]=pd[h];bySide[e]=pu[h]>>>ID_BITS;}}
+    pu=pd=null;
+    upOff=new Int32Array(N+1);
+    for(const d of byDown)upOff[d+1]++;
+    for(let x=0;x<N;x++)upOff[x+1]+=upOff[x];
+    upAdj=new Int32Array(upOff[N]);
+    const fill=upOff.slice(0,N);
+    for(let u=0;u<N;u++)for(let e=byOff[u];e<byOff[u+1];e++)upAdj[fill[byDown[e]]++]=u|(bySide[e]<<ID_BITS);
+  }
+  // ---------------------------------------------------------------- проход по тексту
+  // mode: 'learn' — узлы и все переходы; 'count' — только узлы (первый из двух проходов); 'kept' — переходы между
+  // оставшимися и нижний (второй из двух проходов). Узел окна ищется, только если набор окна мог измениться (dirty);
+  // переход вставляется, только если у окна он не тот же, что на прошлой позиции.
+  function sweep(mode,stage){
+    const G=3*L,counts=new Int32Array(G*A),a=new Int32Array(G),b=new Int32Array(G);
+    const h1=new Uint32Array(G),h2=new Uint32Array(G),mask=new Uint32Array(G*W),distinct=new Int32Array(G);
+    const dirty=new Uint8Array(G).fill(1),gid=new Int32Array(G).fill(-1);
+    const lastUp=new Int32Array(G).fill(-1),lastDown=new Int32Array(G).fill(-2);
+    const learnMode=mode==='learn',countMode=mode!=='kept';
+    // Состав (пишется, пока узлы считаются): кольца номеров окон L по слоям — на столько позиций назад, сколько нужно
+    // частям (окно, что делится по слою u, не длиннее окна L слоя u + 1), и окон C — до их правого края.
+    const sizeL=new Int32Array(L),rsL=new Int32Array(L),rsC=new Int32Array(L),ringL=[],ringC=[];
+    let parts=new Int32Array(64),pn=0;  // части разбираемого окна
+    const lastL=new Int32Array(L).fill(-1),lastC=new Int32Array(L).fill(-1);  // узел окна на прошлой позиции
+    const pL=new Int32Array(L),pC=new Int32Array(L);  // ячейка колец для текущей позиции (i по модулю размера кольца)
+    if(countMode){
+      for(let u=0;u<L;u++)sizeL[u]=rangeR[u]-rangeL[u]+1;
+      for(let u=0;u<L;u++){
+        rsL[u]=u<L-1?Math.min(n+1,sizeL[u+1]-sizeL[u]+1):1;ringL.push(new Int32Array(rsL[u]).fill(-1));
+        rsC[u]=Math.min(n+1,rangeR[L+u]+1);ringC.push(new Int32Array(rsC[u]).fill(-1));
+      }
+    }
+    // Части окна [s, e), разбираемого на позиции j = e − 1, — parts[0 … pn) без повторов.
+    function put(id){
+      for(let t=0;t<pn;t++)if(parts[t]===id)return;
+      if(pn===parts.length){const x=new Int32Array(pn*2);x.set(parts);parts=x;}
+      parts[pn++]=id;
+    }
+    function piecesOf(s,e,j){
+      const len=e-s;
+      let u=-1;
+      for(let x=0;x<L&&sizeL[x]<len;x++)u=x;
+      pn=0;
+      if(u<0){for(let p=s;p<e;p++)put(letterNode[text[p]]);return;}
+      const sz=sizeL[u],ring=ringL[u],rs=rsL[u];
+      for(let p=s+sz-1;;p=Math.min(p+sz,e-1)){
+        if(j-p>=rs)throw new Error('часть окна вне кольца');
+        put(ring[p%rs]);
+        if(p>=e-1)break;
+      }
+    }
+    // Окно узла X: первое — записать состав; повторное — сверить части с записанными (только для замеров).
+    function settle(X,s,e,j){
+      if(X<0)return;
+      const have=compA[X]>=0;
+      if(have&&!halvesStat||size[X]<2)return;
+      piecesOf(s,e,j);
+      if(!have){
+        let bad=pn<2;
+        for(let t=0;t<pn;t++)if(parts[t]===X||parts[t]<0)bad=true;
+        if(bad){anomalies++;return;}
+        compA[X]=parts[0];compB[X]=parts[1];
+        if(pn>2)compRest.set(X,Array.from(parts.subarray(2,pn)));
+      }else{
+        const rest=compRest.get(X);
+        let same=pn===2+(rest?rest.length:0);
+        for(let t=0;same&&t<pn;t++){const y=parts[t];same=y===compA[X]||y===compB[X]||(!!rest&&rest.includes(y));}
+        if(same)halvesSame++;else halvesOther++;
+      }
+    }
+    // Окна, прочитанные целиком на позиции j: L (кончаются в j) и C (центр j − h); место [0, j + 1) — один раз. Узел
+    // окна тот же, что на прошлой позиции, — уже разобран (кроме замера половин).
+    function settleAt(j){
+      let zero=false;
+      for(let lv=0;lv<L;lv++){
+        let s=j+rangeL[lv];
+        if(s<=0){if(zero)continue;zero=true;s=0;}
+        const X=ringL[lv][pL[lv]];
+        if(X===lastL[lv]&&!halvesStat)continue;
+        lastL[lv]=X;
+        if(X>=0&&(compA[X]<0||halvesStat))settle(X,s,j+1,j);
+      }
+      for(let lv=0;lv<L;lv++){
+        const h=rangeR[L+lv],c=j-h;
+        if(h===0||c<0)continue;
+        let s=c-h;
+        if(s<=0){if(zero)continue;zero=true;s=0;}
+        const X=ringC[lv][pC[lv]+1===rsC[lv]?0:pC[lv]+1];  // центр j − h: кольцо C — на h + 1 позиций
+        if(X===lastC[lv]&&!halvesStat)continue;
+        lastC[lv]=X;
+        if(X>=0&&(compA[X]<0||halvesStat))settle(X,s,j+1,j);
+      }
+    }
+    // Окна, обрезанные концом текста (R и C у конца), — хвосты [s, n): узел хвоста — по таблице, с самого короткого.
+    function settleTail(){
+      const sMin=Math.max(0,n-1-rangeR[3*L-1]),m=new Uint32Array(W),seen=new Uint8Array(A);
+      let ha=0,hb=0;
+      for(let s=n-1;s>=sMin;s--){
+        const c=text[s];
+        if(seen[c])continue;
+        seen[c]=1;ha^=keyA[c];hb^=keyB[c];m[c>>5]|=1<<(c&31);
+        const X=tid[slotOf(ha>>>0,hb&0x1FFFFF,m,0)];
+        if(X>=0&&compA[X]<0)settle(X,s,n,n-1);
+      }
+    }
+    for(let i=0;i<n;i++){
+      if((i&65535)===0)postMessage({type:'progress',version,stage,done:i/n});
+      for(let side=0;side<3;side++){
+        const sideBit=1<<side;
+        let ps=-1,pe=-1,down=-1,spanId=-1;
+        for(let lv=0;lv<L;lv++){
+          const g=side*L+lv,base=g*A;
+          let start=i+rangeL[g],end=i+rangeR[g]+1;
+          if(start<0)start=0;
+          if(end>n)end=n;
+          while(b[g]<end){const c=text[b[g]++];if(counts[base+c]++===0){h1[g]^=keyA[c];h2[g]^=keyB[c];mask[g*W+(c>>5)]^=1<<(c&31);distinct[g]++;dirty[g]=1;}}
+          while(a[g]<start){const c=text[a[g]++];if(--counts[base+c]===0){h1[g]^=keyA[c];h2[g]^=keyB[c];mask[g*W+(c>>5)]^=1<<(c&31);distinct[g]--;dirty[g]=1;}}
+          if(start===ps&&end===pe){  // то же окно, что у нижнего слоя, — не детектор
+            if(countMode){if(side===0)ringL[lv][pL[lv]]=spanId;else if(side===1)ringC[lv][pC[lv]]=spanId;}
+            continue;
+          }
+          ps=start;pe=end;
+          let id=gid[g];
+          if(dirty[g]){
+            const ka=h1[g],kb=h2[g]&0x1FFFFF,s=slotOf(ka,kb,mask,g*W);
+            id=tid[s];
+            if(id<0){
+              if(!countMode)throw new Error('набор не найден во втором проходе');
+              if(N===cap)allocate(Math.ceil(cap*1.5));
+              id=N++;tablePut(s,id,ka,kb);
+              for(let w=0;w<W;w++)masks[id*W+w]=mask[g*W+w];
+              size[id]=distinct[g];level[id]=lv;
+              if(distinct[g]===1)for(let w=0;w<W;w++)if(mask[g*W+w]){letterNode[w*32+31-Math.clz32(mask[g*W+w])]=id;break;}
+              if(N>LOAD*tcap)tableGrow();
+            }
+            gid[g]=id;dirty[g]=0;
+          }
+          spanId=id;
+          if(countMode){if(side===0)ringL[lv][pL[lv]]=id;else if(side===1)ringC[lv][pC[lv]]=id;}
+          if(countMode){
+            if(lv<level[id])level[id]=lv;
+            sides[id]|=sideBit;
+            if(seenAt[id]!==i){seenAt[id]=i;used[id]++;}
+            if(!learnMode)continue;
+          }else if(used[id]<k)continue;  // забытый — в цепочке его нет
+          if(id===down)continue;  // тот же набор, что у нижнего, — тот же узел
+          if(down>=0){
+            if(lastUp[g]!==id||lastDown[g]!==down){
+              pairAdd(id,down,sideBit);lastUp[g]=id;lastDown[g]=down;
+              if(!learnMode){const was=lowerOf[id];if(was<0||size[down]>size[was])lowerOf[id]=down;}
+            }
+          }else{
+            start1[id]|=sideBit;
+            if(!learnMode&&lowerOf[id]===-2)lowerOf[id]=-1;
+          }
+          down=id;
+        }
+      }
+      if(countMode){
+        settleAt(i);
+        for(let lv=0;lv<L;lv++){if(++pL[lv]===rsL[lv])pL[lv]=0;if(++pC[lv]===rsC[lv])pC[lv]=0;}
+      }
+    }
+    if(countMode)settleTail();
+  }
+  function begin(){
+    N=0;cap=0;masks=size=used=level=sides=seenAt=start1=null;lowerOf=null;
+    compA=compB=null;compRest=new Map();letterNode=new Int32Array(A).fill(-1);anomalies=0;halvesSame=0;halvesOther=0;
+    allocate(Math.max(4096,2*n));  // узлов — около двух на символ текста
+    tableInit(Math.max(1<<16,Math.ceil(2*n/LOAD)));
+  }
+  function learn(){
+    begin();
+    pairInit(Math.max(1<<16,Math.ceil(10*n/PAIR_LOAD)));  // переходов — около десяти на символ текста
+    sweep('learn','обучение');
+    tid=tfp=null;trim();pairsToUp();text=null;
+  }
+  function twoPasses(){
+    begin();
+    sweep('count','узлы');
+    start1=new Uint8Array(cap);lowerOf=new Int32Array(cap).fill(-2);
+    pairInit(Math.max(1<<16,Math.ceil(10*n/PAIR_LOAD)));
+    sweep('kept','переходы');
+    tid=tfp=null;trim();lowerOf=lowerOf.slice(0,N);pairsToUp();text=null;
+  }
+  // ---------------------------------------------------------------- мост: обход вверх через забытые узлы
+  // Из узла x (маска сторон mask) вверх: оставшийся верхний — f(u) (каждый один раз); забытый проходится насквозь, но
+  // только по переходам тех же сторон, что привели к нему, — иначе мост соединил бы цепочки разных сторон, которых не было
+  // (у края текста забытый узел может стоять сразу в двух цепочках). f вернул false — обход прекращается.
+  // Метки обхода: stamp — номер обхода, bridgeSeen — пройденные стороны забытого (биты 0–2) и «уже выдан» (бит 3).
+  const bridgeStack=[],bridgeMask=[],GIVEN=8;
+  let stamp=null,bridgeSeen=null,stampNow=0;
+  function bridgeInit(){stamp=new Int32Array(N).fill(-1);bridgeSeen=new Uint8Array(N);stampNow=0;}
+  function bridgedUppers(x,mask,f){
+    stampNow++;
+    bridgeStack.length=0;bridgeMask.length=0;bridgeStack.push(x);bridgeMask.push(mask);
+    while(bridgeStack.length){
+      const y=bridgeStack.pop(),m=bridgeMask.pop();
+      for(let e=upOff[y];e<upOff[y+1];e++){
+        const packed=upAdj[e],s=(packed>>>ID_BITS)&m;
+        if(!s)continue;
+        const u=packed&ID_MASK,seen=stamp[u]===stampNow?bridgeSeen[u]:0;
+        if(used[u]>=k){
+          if(seen&GIVEN)continue;
+          stamp[u]=stampNow;bridgeSeen[u]=GIVEN;
+          if(f(u)===false)return;
+        }else{
+          const fresh=s&~seen;
+          if(!fresh)continue;
+          stamp[u]=stampNow;bridgeSeen[u]=seen|fresh;
+          bridgeStack.push(u);bridgeMask.push(fresh);
+        }
+      }
+    }
+  }
+  // ---------------------------------------------------------------- чистка
+  // Самый крупный оставшийся нижний (при равном размере — случайный по хешу пары, как и в версии 18), входы, числа.
+  function prune(){
+    postMessage({type:'progress',version,stage:'чистка',done:0});
+    const kept=x=>used[x]>=k,firstOf=new Uint8Array(N);
+    bridgeInit();
+    let nodes=0,transitions=0;
+    if(learned){
+      lowerOf=new Int32Array(N).fill(-1);
+      for(let z=0;z<N;z++){
+        if((z&262143)===0)postMessage({type:'progress',version,stage:'чистка',done:z/N});
+        if(kept(z)){
+          nodes++;
+          if(start1[z])firstOf[z]=1;
+          bridgedUppers(z,ALL_SIDES,u=>{transitions++;const l=lowerOf[u];if(l<0||size[z]>size[l]||(size[z]===size[l]&&mix(z,u)>mix(l,u)))lowerOf[u]=z;});
+        }else if(start1[z])bridgedUppers(z,start1[z],u=>{firstOf[u]=1;});  // начало цепочки забыто — первые оставшиеся над ним
+      }
+    }else{
+      for(let z=0;z<N;z++)if(kept(z)){nodes++;if(start1[z])firstOf[z]=1;}
+      transitions=upAdj.length;
+    }
+    entryOff=new Int32Array(A+1);
+    for(let id=0;id<N;id++)if(firstOf[id]&&kept(id))lettersOf(id,c=>{entryOff[c+1]++;});
+    for(let c=0;c<A;c++)entryOff[c+1]+=entryOff[c];
+    entryAdj=new Int32Array(entryOff[A]);
+    {const fill=entryOff.slice(0,A);for(let id=0;id<N;id++)if(firstOf[id]&&kept(id))lettersOf(id,c=>{entryAdj[fill[c]++]=id;});}
+    let letters=0,links=0;
+    for(let id=0;id<N;id++){
+      if(!kept(id))continue;
+      const d=lowerOf[id];
+      letters+=size[id]-(d>=0?size[d]:0);
+      if(d>=0)links++;
+    }
+    // Состав оставшихся: ссылки на оставшиеся узлы и на буквы (у узла-буквы — его буква; у забытой части без состава —
+    // её буквы); partsDeeper — узлы, где пришлось спуститься через забытую часть.
+    let partNodes=0,partLetters=0,partsDirect=0,partsDeeper=0,partsMissing=0;
+    {
+      const stampN=new Int32Array(N).fill(-1),stampA=new Int32Array(A).fill(-1),stack=[];
+      for(let x=0;x<N;x++){
+        if(!kept(x))continue;
+        if(size[x]===1){partLetters++;continue;}
+        if(compA[x]<0){partsMissing++;partLetters+=size[x];continue;}
+        let deeper=false;
+        stack.length=0;childrenOf(x,stack);
+        while(stack.length){
+          const y=stack.pop();
+          if(kept(y)){if(stampN[y]!==x){stampN[y]=x;partNodes++;}continue;}
+          deeper=true;
+          if(size[y]===1||compA[y]<0){lettersOf(y,c=>{if(stampA[c]!==x){stampA[c]=x;partLetters++;}});continue;}
+          childrenOf(y,stack);
+        }
+        if(deeper)partsDeeper++;else partsDirect++;
+      }
+    }
+    postMessage({type:'built',version,k,nodes,forgotten:N-nodes,letters,links,total:N,transitions,entries:entryAdj.length,learned,
+      partNodes,partLetters,partsDirect,partsDeeper,partsMissing,anomalies,halvesSame,halvesOther});
+  }
+  function childrenOf(x,out){out.push(compA[x],compB[x]);const rest=compRest.get(x);if(rest)for(const y of rest)out.push(y);}
+  // Состав узла после чистки: номера оставшихся частей и буквы (−1 − номер символа) — забытые части раскрыты.
+  function partsOf(x){
+    const out=[],seenN=new Set(),seenA=new Set(),stack=[];
+    const letter=c=>{if(!seenA.has(c)){seenA.add(c);out.push(-1-c);}};
+    if(size[x]<2)return out;
+    if(compA[x]<0){lettersOf(x,letter);return out;}
+    childrenOf(x,stack);
+    while(stack.length){
+      const y=stack.pop();
+      if(used[y]>=k){if(!seenN.has(y)){seenN.add(y);out.push(y);}continue;}
+      if(size[y]===1||compA[y]<0){lettersOf(y,letter);continue;}
+      childrenOf(y,stack);
+    }
+    return out;
+  }
+  function nodeInfo(id){
+    const letters=[];
+    lettersOf(id,c=>letters.push(c));
+    return {id,used:used[id],kept:used[id]>=k,level:level[id],sides:sides[id],letters,lower:lowerOf[id],parts:partsOf(id)};
+  }
+  // ---------------------------------------------------------------- поиск без таблицы
+  let mark=null,markNow=0;
+  const heapId=[],heapCos=[];
+  function heapPush(id,c){
+    heapId.push(id);heapCos.push(c);
+    let i=heapId.length-1;
+    while(i>0){const p=(i-1)>>1;if(heapCos[p]>=heapCos[i])break;[heapId[p],heapId[i]]=[heapId[i],heapId[p]];[heapCos[p],heapCos[i]]=[heapCos[i],heapCos[p]];i=p;}
+  }
+  function heapPop(){
+    const id=heapId[0],end=heapId.length-1;
+    heapId[0]=heapId[end];heapCos[0]=heapCos[end];heapId.pop();heapCos.pop();
+    let i=0;
+    for(;;){const l=2*i+1,r=l+1;let m=i;if(l<heapId.length&&heapCos[l]>heapCos[m])m=l;if(r<heapId.length&&heapCos[r]>heapCos[m])m=r;if(m===i)break;[heapId[m],heapId[i]]=[heapId[i],heapId[m]];[heapCos[m],heapCos[i]]=[heapCos[i],heapCos[m]];i=m;}
+    return id;
+  }
+  // Оставшиеся верхние x по возрастанию номера — f(u); f вернул false — обход прекращается. Без забытых среди верхних —
+  // прямо по строке (она уже по возрастанию); иначе — мост и сортировка.
+  const collected=[];
+  function uppersOf(x,f){
+    let direct=true;
+    for(let e=upOff[x];e<upOff[x+1];e++)if(used[upAdj[e]&ID_MASK]<k){direct=false;break;}
+    if(direct){for(let e=upOff[x];e<upOff[x+1];e++)if(f(upAdj[e]&ID_MASK)===false)return;return;}
+    collected.length=0;
+    bridgedUppers(x,ALL_SIDES,u=>{collected.push(u);});
+    collected.sort((p,q)=>p-q);
+    for(const u of collected)if(f(u)===false)return;
+  }
+  function query(msg){
+    if(!mark||mark.length<N)mark=new Int32Array(N);
+    const q=new Uint32Array(W),results=[],shown=new Map();
+    let checksTotal=0;
+    for(const list of msg.sides){
+      let cur=-1,alt=-1;  // cur — последний точный узел цепочки; alt — найденный после него по близости (не ниже TAU)
+      const out=[];
+      for(const letters of list){
+        q.fill(0);
+        let known=true;
+        for(const c of letters){if(c<A)q[c>>5]|=1<<(c&31);else known=false;}  // символ, которого не было при обучении
+        const qsize=letters.length;
+        const same=id=>{if(!known||size[id]!==qsize)return false;for(let w=0;w<W;w++)if(masks[id*W+w]!==q[w])return false;return true;};
+        const cosine=id=>{let inter=0;for(let w=0;w<W;w++)inter+=pop(q[w]&masks[id*W+w]);return inter/Math.sqrt(qsize*size[id]);};
+        markNow++;
+        const candidates=[];
+        const take=x=>{if(x>=0&&used[x]>=k&&mark[x]!==markNow){mark[x]=markNow;candidates.push(x);}};
+        // Точного узла в цепочке ещё нет — входы по букве позиции (даже если есть найденный по близости).
+        if(cur<0&&msg.c0<A)for(let e=entryOff[msg.c0];e<entryOff[msg.c0+1];e++)take(entryAdj[e]);
+        for(const y of [cur,alt])if(y>=0){take(y);uppersOf(y,take);}
+        let checks=candidates.length,found=-1;
+        for(const x of candidates)if(same(x)){found=x;break;}
+        if(found>=0){cur=found;alt=-1;out.push({id:found,cos:1,exact:true,checks});checksTotal+=checks;continue;}
+        // Нет точного: «лучший первым» по близости от кандидатов — их верхние и нижний, не больше FALLBACK вычислений.
+        markNow++;
+        heapId.length=0;heapCos.length=0;
+        let evals=0,best=-1,bestCos=-1;
+        const visit=x=>{if(x<0||used[x]<k||mark[x]===markNow)return true;mark[x]=markNow;const c=cosine(x);evals++;if(c>bestCos){bestCos=c;best=x;}heapPush(x,c);return evals<FALLBACK;};
+        for(const x of candidates)visit(x);
+        while(heapId.length&&evals<FALLBACK&&bestCos<1-1e-12){
+          const x=heapPop();
+          uppersOf(x,visit);
+          visit(lowerOf[x]);
+        }
+        checks+=evals;checksTotal+=checks;
+        if(best>=0&&bestCos>=1-1e-12){cur=best;alt=-1;out.push({id:best,cos:1,exact:true,checks});continue;}
+        if(bestCos>=TAU)alt=best;
+        out.push({id:best,cos:Math.max(0,bestCos),exact:false,checks});
+      }
+      results.push(out);
+    }
+    // Для рисунка: найденные узлы и их части (один шаг вниз по составу).
+    for(const out of results)for(const r of out)if(r.id>=0&&(r.exact||r.cos>=TAU)&&!shown.has(r.id))shown.set(r.id,nodeInfo(r.id));
+    for(const x of [...shown.values()])for(const p of x.parts)if(p>=0&&!shown.has(p))shown.set(p,nodeInfo(p));
+    postMessage({type:'answer',version,req:msg.req,results,nodes:[...shown.values()],checks:checksTotal});
+  }
+  // ---------------------------------------------------------------- сообщения
+  // build {version, k, text, symbols, ranges, twoPasses?, halvesStat?} → progress…, built (с числами состава);
+  // prune {version, k} (только после одного
+  // прохода и при k ≤ 2) → built; query {version, req, c0, sides} → answer; dump → dump (внутренние массивы — для тестов).
+  onmessage=({data:msg})=>{
+    if(msg.type==='build'){
+      version=msg.version;k=msg.k;text=msg.text;n=text.length;A=msg.symbols.length;W=Math.max(1,Math.ceil(A/32));
+      keyA=Uint32Array.from(msg.symbols,c=>hash32('a/'+c));keyB=Uint32Array.from(msg.symbols,c=>hash32('b/'+c));
+      L=msg.ranges.length/3;rangeL=Int32Array.from(msg.ranges,r=>r[0]);rangeR=Int32Array.from(msg.ranges,r=>r[1]);
+      learned=k<=2&&!msg.twoPasses;halvesStat=!!msg.halvesStat;
+      if(learned)learn();else twoPasses();
+      prune();
+    }else if(msg.type==='prune'){
+      if(!learned||msg.k>2)throw new Error('чистка по графу — только после одного прохода и при k ≤ 2');
+      version=msg.version;k=msg.k;prune();
+    }else if(msg.type==='query'){
+      query(msg);
+    }else if(msg.type==='dump'){
+      const entries=[];
+      for(let c=0;c<A;c++)entries.push(Array.from(entryAdj.subarray(entryOff[c],entryOff[c+1])));
+      // Переходы между оставшимися — пары (верхний, нижний): после одного прохода — через мост, после двух — как есть.
+      const kept=[];
+      if(learned){for(let z=0;z<N;z++)if(used[z]>=k)bridgedUppers(z,ALL_SIDES,u=>{kept.push(u,z);});}
+      else for(let d=0;d<N;d++)for(let e=upOff[d];e<upOff[d+1];e++)kept.push(upAdj[e]&ID_MASK,d);
+      postMessage({type:'dump',N,W,k,learned,masks,size,used,level,sides,start1,upOff,upAdj,lowerOf,entries,kept,
+        compA,compB,compRest:[...compRest],letterNode});
+    }
+  };
+}
+const workerUrl=URL.createObjectURL(new Blob(['('+workerMain.toString()+')()'],{type:'text/javascript'}));
+let worker=null,mem={version:0,state:'none',stage:'',done:0,stats:null,hasGraph:false},buildTimer=0,queryReq=0,answer=null;
+const pruneK=()=>{const v=Math.floor(Number(pruneInput.value));return Number.isFinite(v)&&v>=1?v:2;};
+function startWorker(){
+  worker=new Worker(workerUrl);
+  worker.onmessage=({data:msg})=>{
+    if(msg.version!==mem.version)return;  // ответ на прежний текст или порог
+    if(msg.type==='progress'){mem.stage=msg.stage;mem.done=msg.done;memoryInfo();}
+    else if(msg.type==='built'){mem.state='ready';mem.stats=msg;mem.hasGraph=msg.learned;memoryInfo();requestGraph();}
+    else if(msg.type==='answer'&&msg.req===queryReq){answer=msg;drawGraph();}
+  };
+}
+// Построить память заново (текст или слои изменились): прежний расчёт обрывается.
+function buildMemory(){
+  clearTimeout(buildTimer);
+  mem.version++;mem.state='building';mem.stage='обучение';mem.done=0;mem.hasGraph=false;answer=null;
+  memoryInfo();drawGraph();
+  const version=mem.version;
+  buildTimer=setTimeout(()=>{
+    if(worker)worker.terminate();
+    startWorker();
+    worker.postMessage({type:'build',version,k:pruneK(),text:text.slice(),symbols:symbols.slice(),ranges});
+  },n>50000?600:0);
+}
+// Сменился порог k: при k ≤ 2 — только чистка по графу в потоке (текст заново не читается); при k от 3 — построение
+// заново двумя проходами (мост через забытые узлы там неточен).
+function pruneMemory(){
+  if(!worker||!mem.hasGraph||pruneK()>2){buildMemory();return;}
+  mem.version++;mem.state='building';mem.stage='чистка';mem.done=0;answer=null;
+  memoryInfo();drawGraph();
+  worker.postMessage({type:'prune',version:mem.version,k:pruneK()});
+}
+function requestGraph(){
+  if(mem.state!=='ready'||!n)return;
+  // Поиск без таблицы: окна позиции по сторонам снизу вверх — поток поднимается по ним в графе.
+  const windows=windowsAt(selected);
+  const sides=[0,1,2].map(side=>windows.filter(w=>w.live&&w.side===side).map(w=>w.letters));
+  worker.postMessage({type:'query',version:mem.version,req:++queryReq,c0:text[selected],sides});
+}
+function memoryInfo(){
+  const head='символов <b>'+number(n)+'</b> · ';
+  if(mem.state==='building'){el('memory-info').innerHTML=head+'память строится: '+mem.stage+' '+Math.round(100*mem.done)+' %';return;}
+  const m=mem.stats;
+  if(!m){el('memory-info').innerHTML=head;return;}
+  el('memory-info').innerHTML=head+'память: узлов <b>'+number(m.nodes)+'</b> (забыто '+number(m.forgotten)+' из '+number(m.total)+') · состав: ссылок <b>'
+    +number(m.partNodes+m.partLetters)+'</b> = на узлы '+number(m.partNodes)+' + на буквы '+number(m.partLetters)
+    +' (в базе связей '+number(m.letters+m.links)+' = новые буквы '+number(m.letters)+' + к нижним '+number(m.links)+')'
+    +' · переходов «нижний → верхний» <b>'+number(m.transitions)+'</b>';
+}
+
+// ===================================================================== раскладка и строка текста
+// Выбранная позиция всегда в средней клетке, текст сдвигается под ней; рисуются только видимые клетки.
+const track=40;
+let gutter=52,width=0,half=1,selected=0,active=-1,pendingFrame=0,lastWindowKey='';
+const cellX=column=>gutter+(column+.5)*track;
+function layout(){
+  gutter=Math.max(52,34+18*String(widths.at(-1)).length);
+  half=Math.max(1,Math.floor((viewport.clientWidth-gutter-track)/(2*track)));
+  const span=2*half+1;
+  width=Math.max(viewport.clientWidth,gutter+track*span);
+  aligned.style.width=width+'px';
+  aligned.style.setProperty('--track',track+'px');
+  aligned.style.setProperty('--gutter',gutter+'px');
+  aligned.style.setProperty('--letter-count',String(span));
+  aligned.style.setProperty('--axis-x',cellX(half)+'px');
+  lastWindowKey='';
+}
+function select(i){selected=i;active=-1;update();}
+function rebuild(followCaret=false){
+  setText(input.value);
+  if(autoLayers.checked){
+    const sizes=automaticWidths(n),label=sizes.join(' ');
+    if(layerInput.value!==label||widths.join(' ')!==label){layerInput.value=label;configure(sizes);}
+  }
+  if(followCaret)selected=boundaryAt(input.selectionStart)-1;
+  selected=Math.max(0,Math.min(selected,n-1));active=-1;
+  layout();
+  buildMemory();
+  update();
+}
+function drawText(){
+  positions.replaceChildren();
+  const label=document.createElement('div');label.className='position-rail';
+  label.textContent='Текст';label.setAttribute('aria-hidden','true');positions.append(label);
+  if(!n){
+    const empty=control('Введите текст…','input-empty');
+    empty.onclick=()=>input.focus({preventScroll:true});positions.append(empty);
+    return;
+  }
+  for(let k=selected-half;k<=selected+half;k++){
+    const cell=document.createElement('div');cell.className='position-cell';cell.dataset.k=k;
+    if(k>=0&&k<n){
+      const c=symbols[text[k]],b=control(glyph(c),'pos');
+      b.dataset.i=k;
+      b.setAttribute('aria-label','Позиция '+(k+1)+' · '+glyph(c));
+      b.setAttribute('aria-pressed',String(k===selected));
+      b.title='Щелчок ставит букву в середину.';
+      b.onclick=e=>{
+        const box=b.getBoundingClientRect();
+        const boundary=e.detail&&e.clientX<box.left+box.width/2?k:k+1;
+        select(k);
+        input.focus({preventScroll:true});
+        input.setSelectionRange(offsets[boundary],offsets[boundary]);
+        showCaret();
+      };
+      cell.append(b);
+      if(k===selected)cell.classList.add('selected');
+    }
+    positions.append(cell);
+  }
+}
+function showCaret(){
+  const start=input.selectionStart,end=input.selectionEnd;
+  positions.querySelectorAll('.pos').forEach(b=>{
+    const i=Number(b.dataset.i);
+    b.classList.toggle('caret-before',start===end&&i===0&&start===0);
+    b.classList.toggle('caret-after',start===end&&offsets[i+1]===start);
+    b.classList.toggle('text-selected',start<offsets[i+1]&&end>offsets[i]);
+  });
+}
+
+// ===================================================================== детекторы над текстом
+function drawMatrix(windows){
+  const key=selected+'/'+half+'/'+textVersion+'/'+widths.join(' ');
+  if(key===lastWindowKey)return;
+  lastWindowKey=key;
+  matrix.replaceChildren();
+  if(!n)return;
+  const p=selected,lo=p-half,hi=p+half+1;  // видимые позиции [lo, hi)
+  for(let level=widths.length-1;level>=0;level--){
+    const band=document.createElement('div');
+    band.className='family-band';band.dataset.width=widths[level];
+    matrix.append(band);
+    for(let side=0;side<3;side++){
+      const j=side*widths.length+level,w=windows[j],name=groups[j],row=document.createElement('div');
+      row.className='family-row';row.dataset.family=name;row.dataset.side='LCR'[side];
+      const label=document.createElement('div');
+      label.className='family-label';label.textContent=name;
+      label.style.marginLeft=side*(String(widths[level]).length+1.5)+'ch';
+      row.append(label);band.append(row);
+      const from=Math.max(w.start,lo),to=Math.min(w.end,hi);
+      const gridColumn=(from-lo+2)+' / '+(to-lo+2);
+      if(!w.live){
+        const line=document.createElement('span');
+        line.className='det-off';line.style.gridColumn=gridColumn;line.style.gridRow='1';
+        const reason=name+' повторяет '+w.duplicateOf+' · то же окно, новых букв нет';
+        row.classList.add('skipped');row.title=reason;row.setAttribute('aria-label',reason);
+        row.append(line);
+        continue;
+      }
+      const b=control('','det');
+      if(w.start<lo)b.classList.add('cut-left');
+      if(w.end>hi)b.classList.add('cut-right');
+      b.dataset.layer=j;
+      b.style.gridColumn=gridColumn;b.style.gridRow='1';
+      b.style.gridTemplateColumns='repeat('+(to-from)+',minmax(0,1fr))';
+      b.title=name+' · '+letterList(w)+' · ширина '+(ranges[j][1]-ranges[j][0]+1);
+      b.setAttribute('aria-label','Позиция '+(p+1)+' · '+b.title);
+      for(let k=from;k<to;k++){
+        const token=document.createElement('span');
+        token.style.gridColumn=String(k-from+1);token.style.gridRow='1';
+        token.textContent=glyph(symbols[text[k]]);
+        if(k===p)token.className='origin';
+        else if(!nearest(text[k],k,p,w.start,w.end))token.className='repeat';
+        b.append(token);
+      }
+      b.onclick=()=>{active=active===j?-1:j;update();};
+      row.append(b);
+    }
+  }
+}
+function update(){
+  const windows=n?windowsAt(selected):[];
+  drawText();
+  drawMatrix(windows);
+  for(const b of matrix.querySelectorAll('.det'))b.setAttribute('aria-pressed',String(Number(b.dataset.layer)===active));
+  el('detail').textContent=n?'Позиция '+(selected+1)+' · '+glyph(symbols[text[selected]]):'Введите текст.';
+  showCaret();
+  drawBits(windows);
+  // Граф перерисуется, когда поток ответит; пока памяти нет — заглушка.
+  if(mem.state==='ready')requestGraph();else drawGraph();
+}
+
+// ===================================================================== полосы «Биты» и «Гаусс»
+const PER_DETECTOR=4,LINE=2,LABEL_ROW=13,LABEL_WIDTH=7;
+const stripSize=()=>Math.max(BITS,viewport.clientWidth-gutter-8);  // не меньше пикселя на бит
+// Строки подписей: подпись, которой не хватает места рядом с соседней, уходит в следующую строку.
+function labelRows(items,width){
+  const ends=[];
+  for(const item of [...items].sort((a,b)=>a.x-b.x)){
+    let row=0;
+    while(row<ends.length&&ends[row]>item.x-width/2-1)row++;
+    ends[row]=item.x+width/2;
+    item.row=row;
+  }
+  return ends.length;
+}
+function drawBits(windows){
+  const strip=el('bits'),body=PER_DETECTOR*groups.length,size=stripSize(),scale=size/BITS;
+  strip.replaceChildren();
+  const bars=[...litCounts(windows)].map(([c,count])=>{const s=symbols[c],bit=symbolBit(s);return {c:s,count,bit,x:Math.floor(bit*scale)};}).sort((a,b)=>a.x-b.x);
+  bars.forEach((bar,k)=>{
+    bar.width=Math.max(1,Math.min(LINE,k+1<bars.length?bars[k+1].x-bar.x-1:LINE));
+    bar.centre=bar.x+bar.width/2;
+  });
+  const rows=labelRows(bars.map(bar=>Object.assign(bar,{x0:bar.x,x:bar.centre})),LABEL_WIDTH);
+  bars.forEach(bar=>{bar.x=bar.x0;});
+  const top=LABEL_ROW*Math.max(1,rows),height=top+body;
+  strip.setAttribute('width',size);strip.setAttribute('height',height);
+  svg('rect',{class:'off',y:top,width:size,height:body},strip);
+  for(const bar of bars){
+    const title=glyph(bar.c)+' · бит '+bar.bit+' · детекторов '+bar.count;
+    const cell=svg('rect',{class:'on',x:bar.x,y:top,width:bar.width,height:PER_DETECTOR*bar.count},strip);
+    svg('title',{},cell).textContent=title;
+    const letter=svg('text',{class:'letter',x:bar.centre,y:top-3-bar.row*LABEL_ROW,'text-anchor':'middle'},strip);
+    letter.textContent=glyph(bar.c);
+    svg('title',{},letter).textContent=title;
+  }
+  drawGauss(bars,size,body);
+}
+// Те же линии колоколом вниз: самая высокая посередине под курсором, следующие по убыванию высоты поочерёдно слева и
+// справа (при равной высоте — сначала меньший номер бита).
+const GAUSS_STEP=LABEL_WIDTH+3;
+function drawGauss(bars,size,body){
+  const strip=el('gauss'),top=LABEL_ROW,height=top+body;
+  strip.replaceChildren();
+  strip.setAttribute('width',size);strip.setAttribute('height',height);
+  svg('rect',{class:'off',y:top,width:size,height:body},strip);
+  const centre=(half+.5)*track;
+  [...bars].sort((a,b)=>b.count-a.count||a.bit-b.bit).forEach((bar,k)=>{
+    const x=Math.round(centre+(k%2?-1:1)*Math.ceil(k/2)*GAUSS_STEP);
+    const title=glyph(bar.c)+' · бит '+bar.bit+' · детекторов '+bar.count;
+    const cell=svg('rect',{class:'on',x:x-LINE/2,y:top,width:LINE,height:PER_DETECTOR*bar.count},strip);
+    svg('title',{},cell).textContent=title;
+    const letter=svg('text',{class:'letter',x,y:top-3,'text-anchor':'middle'},strip);
+    letter.textContent=glyph(bar.c);
+    svg('title',{},letter).textContent=title;
+  });
+}
+
+// ===================================================================== вложенный граф с чисткой
+// Узел-детектор = набор букв; узлы, зажжённые меньше чем на k позициях текста, забыты (§8.3.7); оставшийся узел
+// ссылается на самый крупный оставшийся нижний узел и на биты только новых букв. Код позиции не хранится: это узлы,
+// зажжённые на позиции (пунктир «код → узел», вес — сколько детекторов позиции слилось в узел). Сплошная рамка —
+// зажжённые узлы, пунктирная — узлы, до которых доходят их ссылки на нижние.
+const GRAPH={codeY:24,detTop:66,rowStep:30,row:11},TAU_VIEW=0.8;  // TAU_VIEW — близость, с которой узел показан найденным
+const detectorName=members=>{const all=members.join(' ');return all.length<=9?all:members[0]+'…';};
+function drawGraph(){
+  const graph=el('graph');
+  graph.replaceChildren();
+  const size=stripSize(),scale=size/BITS,full=gutter+size;
+  const bitX=b=>gutter+Math.floor(b*scale)+LINE/2;
+  const levels=widths.length,bitY=GRAPH.detTop+(levels-1)*GRAPH.rowStep+90;
+  const rowY=level=>GRAPH.detTop+(levels-1-level)*GRAPH.rowStep;  // широкие — сверху
+  svg('text',{x:6,y:GRAPH.codeY+4,class:'tier'},graph).textContent='Код';
+  svg('text',{x:6,y:rowY(levels-1)+4,class:'tier'},graph).textContent='Детекторы';
+  svg('text',{x:6,y:bitY+4,class:'tier'},graph).textContent='Биты';
+  for(const [level,w] of widths.entries())svg('text',{x:gutter-8,y:rowY(level)+3,'text-anchor':'end',class:'layer'},graph).textContent=w;
+  const letters=[...bitSymbols].map(([bit,c])=>({bit,c,x:bitX(bit)}));
+  const letterRows=labelRows(letters,LABEL_WIDTH);
+  graph.setAttribute('width',full);
+  graph.setAttribute('height',bitY+16+letterRows*GRAPH.row);
+  const edges=svg('g',{},graph),labels=svg('g',{},graph),nodes=svg('g',{},graph);
+  const codeX=cellX(half);
+  if(!answer)el('search-info').textContent='';
+  if(n&&(mem.state!=='ready'||!answer)){
+    svg('text',{x:codeX,y:GRAPH.codeY+4,'text-anchor':'middle',class:'tier'},labels).textContent=mem.state==='ready'?'…':'память строится';
+  }
+  let lit=new Map();
+  if(n&&answer){
+    const info=new Map(answer.nodes.map(x=>[x.id,x]));
+    // Зажжённые узлы — найденные поиском без таблицы: точно или по близости не ниже TAU_VIEW; вес — сколько окон
+    // позиции нашли узел.
+    const fired=new Map();
+    let exactCount=0,fuzzyCount=0,unknownCount=0;
+    [0,1,2].forEach(side=>{
+      windowsAt(selected).filter(w=>w.live&&w.side===side).forEach((w,k)=>{
+        const r=answer.results[side][k];
+        if(!r||r.id<0||!info.has(r.id)||(!r.exact&&r.cos<TAU_VIEW)){unknownCount++;return;}
+        if(r.exact)exactCount++;else fuzzyCount++;
+        let f=fired.get(r.id);
+        if(!f)fired.set(r.id,f={count:0,members:[],sides:new Set(),exact:false,cos:0});
+        f.count++;f.members.push(w.name);f.sides.add('LCR'[side]);
+        if(r.exact)f.exact=true;else f.cos=Math.max(f.cos,r.cos);
+      });
+    });
+    el('search-info').textContent='поиск без таблицы: окон '+(exactCount+fuzzyCount+unknownCount)+' · точно '+exactCount
+      +' · по близости '+fuzzyCount+' · незнакомых '+unknownCount+' · проверок '+number(answer.checks);
+    const sidesOf=mask=>new Set(['L','C','R'].filter((c,k)=>mask&(1<<k)));
+    const centre=codeX,spread=Math.min(320,(full-gutter)/3.2),sideX={L:centre-spread,C:centre,R:centre+spread};
+    const shownNodes=new Map();
+    for(const x of answer.nodes){
+      const f=fired.get(x.id);
+      shownNodes.set(x.id,{...x,fired:!!f,fuzzy:!!f&&!f.exact,cos:f?f.cos:0,sides:f?f.sides:sidesOf(x.sides),members:f?f.members:null});
+    }
+    // Состав узла: части — узлы (номер) и буквы (−1 − символ); у узла-буквы — его буква.
+    const lettersText=list=>list.map(c=>glyph(symbols[c])).join(' ');
+    const partsText=node=>node.letters.length===1?'буква':node.parts.map(p=>p<0?glyph(symbols[-1-p])
+      :'{'+(shownNodes.has(p)?lettersText(shownNodes.get(p).letters):'#'+p)+'}').join(' + ');
+    const ownLetters=node=>node.letters.length===1?node.letters:node.parts.filter(p=>p<0).map(p=>-1-p);
+    // Места: ряд — самый узкий слой, где набор встречался; колонка — стороны; совпавшие места раздвигаются.
+    const spots=new Map();
+    for(const node of shownNodes.values()){
+      node.y=rowY(node.level);
+      node.base=[...node.sides].reduce((sum,c)=>sum+sideX[c],0)/node.sides.size;
+      const spot=node.y+':'+Math.round(node.base),list=spots.get(spot)||[];
+      list.push(node);spots.set(spot,list);
+    }
+    for(const list of spots.values())list.forEach((node,k)=>{node.x=node.base+(k-(list.length-1)/2)*44;});
+    const curve=(x1,y1,x2,y2)=>{const mid=(y1+y2)/2;return 'M'+x1+' '+y1+' C'+x1+' '+mid+' '+x2+' '+mid+' '+x2+' '+y2;};
+    const sideMark=node=>node.sides.size===1?[...node.sides][0]:'';
+    for(const [id,f] of fired){
+      const node=shownNodes.get(id);
+      const path=svg('path',{d:curve(codeX,GRAPH.codeY+9,node.x,node.y-9),class:'code-edge'+(f.exact?'':' fuzzy'),'stroke-width':0.6+0.4*f.count},edges);
+      svg('title',{},path).textContent='код → '+f.members.join(' ')+' · вес '+f.count+(f.exact?'':' · найден по близости '+f.cos.toFixed(2));
+      if(f.count>1)svg('text',{class:'times',x:node.x,y:node.y-13,'text-anchor':'middle'},labels).textContent='×'+f.count;
+    }
+    // Связи узла — его части: узлы более узких слоёв (сработавшие на позиции или раньше) и буквы.
+    for(const node of shownNodes.values()){
+      for(const p of node.parts){
+        if(p<0||!shownNodes.has(p))continue;
+        const to=shownNodes.get(p);
+        const link=svg('path',{d:curve(node.x,node.y+8,to.x,to.y-8),class:'chain','data-side':sideMark(node),'stroke-width':1.2},edges);
+        svg('title',{},link).textContent='часть узла: '+lettersText(to.letters);
+      }
+      for(const c of ownLetters(node)){
+        const bit=symbolBit(symbols[c]);
+        const link=svg('path',{d:curve(node.x,node.y+8,bitX(bit),bitY-4),class:'det-edge','data-side':sideMark(node)},edges);
+        svg('title',{},link).textContent='буква '+glyph(symbols[c])+' → бит '+bit;
+      }
+    }
+    // Вес бита — сколько оставшихся детекторов позиции его зажгли.
+    for(const [id,f] of fired)for(const c of shownNodes.get(id).letters)lit.set(c,(lit.get(c)||0)+f.count);
+    const weights=[...lit].map(([c,weight])=>({weight,x:bitX(symbolBit(symbols[c]))}));
+    labelRows(weights,LABEL_WIDTH+2);
+    for(const w of weights)svg('text',{class:'weight',x:w.x,y:bitY-9-w.row*GRAPH.row,'text-anchor':'middle'},labels).textContent=w.weight;
+    for(const node of shownNodes.values()){
+      const name=(node.members?detectorName(node.members):[...node.sides].join('')+' ·'+node.letters.length)+(node.fuzzy?' ≈'+node.cos.toFixed(2):'');
+      const boxWidth=Math.max(22,name.length*6+8);
+      const g=svg('g',{'data-side':sideMark(node),class:node.fired?(node.fuzzy?'fuzzy':''):'ghost'},nodes);
+      svg('title',{},g).textContent=(node.members?node.members.join(' '):'не зажжён на позиции')+' · зажжён на '+number(node.used)
+        +' позициях · букв '+node.letters.length+': '+node.letters.map(c=>glyph(symbols[c])).join(' ')
+        +' · состав: '+partsText(node);
+      svg('rect',{x:node.x-boxWidth/2,y:node.y-8,width:boxWidth,height:16,rx:8,class:'det-box'},g);
+      svg('text',{x:node.x,y:node.y+4,'text-anchor':'middle',class:'det-label'},g).textContent=name;
+    }
+  }
+  if(n){
+    const g=svg('g',{},nodes);
+    svg('title',{},g).textContent='код позиции '+(selected+1)+' «'+glyph(symbols[text[selected]])+'» — не хранится: это узлы, зажжённые на позиции';
+    svg('rect',{x:codeX-18,y:GRAPH.codeY-8,width:36,height:16,rx:3,class:'code-box'},g);
+    svg('text',{x:codeX,y:GRAPH.codeY+4,'text-anchor':'middle',class:'node-label'},g).textContent='код';
+  }
+  // Узлы-биты: все BITS; биты символов — крупнее, биты зажжённых узлов — тёмные.
+  const litBits=new Set([...lit.keys()].map(c=>symbolBit(symbols[c])));
+  for(let bit=0;bit<BITS;bit++){
+    const used=bitSymbols.has(bit);
+    const dot=svg('circle',{cx:bitX(bit),cy:bitY,r:used?3:1.2,class:'bit'+(used?' used':'')+(litBits.has(bit)?' lit':'')},nodes);
+    svg('title',{},dot).textContent='бит '+bit+(used?' · '+glyph(bitSymbols.get(bit)):'');
+  }
+  for(const l of letters)svg('text',{class:'letter',x:l.x,y:bitY+16+l.row*GRAPH.row,'text-anchor':'middle'},nodes).textContent=glyph(l.c);
+}
+
+// ===================================================================== управление
+positions.addEventListener('click',event=>{
+  const cell=event.target.closest('.position-cell');
+  if(!cell||event.target.closest('.pos')||!n)return;
+  const k=Number(cell.dataset.k);
+  const boundary=k<0?0:k>=n?n:event.clientX>cell.getBoundingClientRect().left+track/2?k+1:k;
+  select(Math.max(0,Math.min(n-1,k)));
+  input.focus({preventScroll:true});
+  input.setSelectionRange(offsets[boundary],offsets[boundary]);
+  showCaret();
+});
+input.addEventListener('input',()=>{
+  if(!pendingFrame)pendingFrame=requestAnimationFrame(()=>{pendingFrame=0;rebuild(true);});
+});
+input.addEventListener('click',showCaret);
+input.addEventListener('select',showCaret);
+input.addEventListener('focus',showCaret);
+input.addEventListener('keydown',event=>{
+  if(!['ArrowLeft','ArrowRight'].includes(event.key)||event.ctrlKey||event.metaKey||event.altKey||event.isComposing)return;
+  if(offsets[n]!==input.value.length)return;
+  event.preventDefault();
+  const start=input.selectionStart,end=input.selectionEnd,backward=input.selectionDirection==='backward';
+  const moveLeft=event.key==='ArrowLeft';
+  const edge=boundaryAt(backward?start:end);
+  const next=offsets[Math.max(0,Math.min(n,edge+(moveLeft?-1:1)))];
+  const target=(!event.shiftKey&&start!==end)?(moveLeft?start:end):next;
+  if(event.shiftKey){
+    const anchor=backward?end:start;
+    input.setSelectionRange(Math.min(anchor,target),Math.max(anchor,target),target<anchor?'backward':'forward');
+  }else input.setSelectionRange(target,target);
+  if(n){selected=Math.max(0,Math.min(n-1,boundaryAt(target)-1));active=-1;update();}
+});
+let manualLayers='1 3 5 9 17';
+autoLayers.addEventListener('change',()=>{
+  layerInput.readOnly=autoLayers.checked;
+  if(autoLayers.checked){layerInput.setAttribute('aria-invalid','false');el('layer-error').textContent='';}
+  else{layerInput.value=manualLayers;configure(parseWidths(manualLayers));}
+  rebuild();
+});
+layerInput.addEventListener('input',()=>{
+  if(autoLayers.checked)return;
+  const sizes=parseWidths(layerInput.value);
+  layerInput.setAttribute('aria-invalid',String(!sizes));
+  el('layer-error').textContent=sizes?'':'Введите положительные нечётные ширины через пробел.';
+  if(!sizes)return;
+  manualLayers=layerInput.value;
+  if(sizes.length===widths.length&&sizes.every((w,i)=>w===widths[i]))return;
+  configure(sizes);
+  rebuild();
+});
+// Порог k: только целое число от 1 (пустое или неверное поле память не трогает); пересчёт — после паузы в наборе.
+let pruneTimer=0;
+pruneInput.addEventListener('input',()=>{
+  const ok=/^\s*\d+\s*$/.test(pruneInput.value)&&Number(pruneInput.value)>=1;
+  pruneInput.setAttribute('aria-invalid',String(!ok));
+  clearTimeout(pruneTimer);
+  if(ok&&n)pruneTimer=setTimeout(pruneMemory,300);
+});
+// Текст из файла или по ссылке: буквы — строчные, пробелы и переводы строк подряд — один пробел (как в замерах на
+// «Войне и мире»).
+const normalise=value=>String(value).toLowerCase().replace(/\s+/g,' ');
+fileInput.addEventListener('change',()=>{
+  const file=fileInput.files[0];
+  if(!file)return;
+  el('memory-info').textContent='читаю '+file.name+'…';
+  const reader=new FileReader();
+  reader.onload=()=>{
+    input.value=normalise(reader.result);
+    selected=0;fileInput.value='';
+    rebuild();
+  };
+  reader.readAsText(file,'utf-8');
+});
+configure(parseWidths(layerInput.value));
+rebuild();
+// Текст по умолчанию — «Война и мир» (автор 2026-12-05: «по умолчанию теперь для всего используй этот текст:
+// warandpeace.txt»), по той же ссылке, что у браузерной версии (client/browser/page.js, DEFAULT_LINK). Пока книга
+// грузится — панграммы; не загрузилась (нет интернета) — остаются панграммы, книгу можно выбрать кнопкой «текст из файла».
+const BOOK_LINK='https://gist.githubusercontent.com/romaklimenko/c95f3a864828f7f034b7a33d1676e420/raw/55f9027799b5b3c67e2f7cb3d6a7154f707ff08a/warandpeace.txt';
+el('memory-info').textContent='загружаю «Войну и мир»…';
+fetch(BOOK_LINK).then(r=>{if(!r.ok)throw new Error(r.status);return r.text();}).then(book=>{
+  if(input.value!==input.defaultValue){memoryInfo();return;}  // пока книга грузилась, текст уже правили — не затирать
+  input.value=normalise(book);selected=0;rebuild();
+}).catch(()=>{
+  memoryInfo();
+  el('memory-info').insertAdjacentText('afterbegin','«Война и мир» не загрузилась — выберите файл кнопкой «текст из файла» · ');
+});
+let lastWidth=viewport.clientWidth,lastHeight=window.innerHeight;
+function resize(){
+  if(lastWidth===viewport.clientWidth&&lastHeight===window.innerHeight)return;
+  lastWidth=viewport.clientWidth;lastHeight=window.innerHeight;
+  layout();
+  update();
+}
+new ResizeObserver(resize).observe(viewport);
+window.addEventListener('resize',resize);
+</script>
+</html>
