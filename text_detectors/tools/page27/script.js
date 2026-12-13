@@ -286,29 +286,74 @@ function drawGauss(bars,size,body){
 // ===================================================================== граф: узлы, зажжённые на позиции
 // Ответ памяти — с сервера (куски и наборы широких окон в одном виде; узлы наборов — с номерами от 2^29). Зажжённые узлы —
 // найденные точно или по близости не ниже TAU_VIEW; вес — сколько окон позиции нашли узел.
+// Граф обновляется на месте, без перестройки: у каждого элемента — ключ (узел — номер, связь — её концы, бит — номер, вес —
+// символ); при новом ответе у оставшихся элементов меняются только изменившиеся свойства, новые добавляются, пропавшие
+// убираются. Пока ответа на новую позицию нет, прежний граф остаётся (бледнее) — без мигания.
 const GRAPH={codeY:24,detTop:66,rowStep:30,row:11},TAU_VIEW=0.8;
 const detectorName=members=>{const all=members.join(' ');return all.length<=9?all:members[0]+'…';};
-function drawGraph(){
+const G={init:false};
+const mk=(tag,cls)=>{const e=document.createElementNS(svgNS,tag);if(cls)e.setAttribute('class',cls);return e;};
+const mkText=cls=>{const e=mk('text',cls);e._tn=document.createTextNode('');e.append(e._tn);return e;};
+const setLabel=(e,text)=>{if(e._tn.data!==text)e._tn.data=text;};
+function setAttrs(e,attrs){for(const k in attrs){const v=String(attrs[k]);if(e.getAttribute(k)!==v)e.setAttribute(k,v);}}
+function setTitle(e,text){
+  let t=e._title;
+  if(!t){t=document.createElementNS(svgNS,'title');e.prepend(t);e._title=t;}
+  if(t.textContent!==text)t.textContent=text;
+}
+// Элементы по ключам: есть — обновить, нет — создать, лишние — убрать.
+function keyed(parent,store,items,keyOf,make,update){
+  const seen=new Set();
+  for(const item of items){
+    const k=keyOf(item);
+    let e=store.get(k);
+    if(!e){e=make(item);parent.append(e);store.set(k,e);}
+    update(e,item);seen.add(k);
+  }
+  for(const [k,e] of store)if(!seen.has(k)){e.remove();store.delete(k);}
+}
+function graphInit(){
   const graph=el('graph');
   graph.replaceChildren();
+  for(const name of ['static','edges','labels','nodes','bits','status'])G[name]=svg('g',{},graph);
+  G.stores={};
+  for(const name of ['code','chain','det','times','weight','node','bit','letter'])G.stores[name]=new Map();
+  G.statusText=mkText('tier');G.status.append(G.statusText);
+  G.codeBox=null;G.staticKey='';G.shown=false;G.init=true;
+}
+function clearDynamic(){
+  for(const name of ['code','chain','det','times','weight','node']){
+    const store=G.stores[name];
+    for(const e of store.values())e.remove();
+    store.clear();
+  }
+}
+function drawGraph(){
+  if(!G.init)graphInit();
+  const graph=el('graph');
   const answer=view&&view.version===version&&view.pos===selected?view.answer:null;
   const size=stripSize(),scale=size/BITS,full=gutter+size;
   const bitX=b=>gutter+Math.floor(b*scale)+LINE/2;
   const levels=widths.length,bitY=GRAPH.detTop+(levels-1)*GRAPH.rowStep+90;
   const rowY=level=>GRAPH.detTop+(levels-1-level)*GRAPH.rowStep;  // широкие — сверху
-  svg('text',{x:6,y:GRAPH.codeY+4,class:'tier'},graph).textContent='Код';
-  svg('text',{x:6,y:rowY(levels-1)+4,class:'tier'},graph).textContent='Детекторы';
-  svg('text',{x:6,y:bitY+4,class:'tier'},graph).textContent='Биты';
-  for(const [level,w] of widths.entries())svg('text',{x:gutter-8,y:rowY(level)+3,'text-anchor':'end',class:'layer'},graph).textContent=w;
+  const codeX=cellX(half);
+  // Что ждём (ответ ещё не пришёл): подпись рядом с «код».
+  setAttrs(G.statusText,{x:codeX+26,y:GRAPH.codeY+4});
+  setLabel(G.statusText,n&&!answer?(mem.state==='ready'||mem.state==='none'?'…':'память строится'):'');
+  if(n&&!answer&&G.shown){graph.classList.add('stale');return;}  // прежний граф остаётся до ответа
+  graph.classList.remove('stale');
+  // Рамка: подписи ярусов и слоёв — перерисовываются, только если сменились размеры или слои.
   const letters=[...bitSymbols].map(([bit,c])=>({bit,c,x:bitX(bit)}));
   const letterRows=labelRows(letters,LABEL_WIDTH);
-  graph.setAttribute('width',full);
-  graph.setAttribute('height',bitY+16+letterRows*GRAPH.row);
-  const edges=svg('g',{},graph),labels=svg('g',{},graph),nodes=svg('g',{},graph);
-  const codeX=cellX(half);
-  if(!answer)el('search-info').textContent='';
-  if(n&&!answer){
-    svg('text',{x:codeX,y:GRAPH.codeY+4,'text-anchor':'middle',class:'tier'},labels).textContent=mem.state==='ready'?'…':'память строится';
+  setAttrs(graph,{width:full,height:bitY+16+letterRows*GRAPH.row});
+  const staticKey=size+'|'+gutter+'|'+widths.join(' ');
+  if(staticKey!==G.staticKey){
+    G.staticKey=staticKey;
+    G.static.replaceChildren();
+    svg('text',{x:6,y:GRAPH.codeY+4,class:'tier'},G.static).textContent='Код';
+    svg('text',{x:6,y:rowY(levels-1)+4,class:'tier'},G.static).textContent='Детекторы';
+    svg('text',{x:6,y:bitY+4,class:'tier'},G.static).textContent='Биты';
+    for(const [level,w] of widths.entries())svg('text',{x:gutter-8,y:rowY(level)+3,'text-anchor':'end',class:'layer'},G.static).textContent=w;
   }
   let lit=new Map();
   if(n&&answer){
@@ -350,52 +395,76 @@ function drawGraph(){
     for(const list of spots.values())list.forEach((node,k)=>{node.x=node.base+(k-(list.length-1)/2)*44;});
     const curve=(x1,y1,x2,y2)=>{const mid=(y1+y2)/2;return 'M'+x1+' '+y1+' C'+x1+' '+mid+' '+x2+' '+mid+' '+x2+' '+y2;};
     const sideMark=node=>node.sides.size===1?[...node.sides][0]:'';
-    for(const [id,f] of fired){
+    // Код → зажжённые узлы.
+    keyed(G.edges,G.stores.code,[...fired],([id])=>id,()=>mk('path'),(e,[id,f])=>{
       const node=shownNodes.get(id);
-      const path=svg('path',{d:curve(codeX,GRAPH.codeY+9,node.x,node.y-9),class:'code-edge'+(f.exact?'':' fuzzy'),'stroke-width':0.6+0.4*f.count},edges);
-      svg('title',{},path).textContent='код → '+f.members.join(' ')+' · вес '+f.count+(f.exact?'':' · найден по близости '+f.cos.toFixed(2));
-      if(f.count>1)svg('text',{class:'times',x:node.x,y:node.y-13,'text-anchor':'middle'},labels).textContent='×'+f.count;
-    }
+      setAttrs(e,{d:curve(codeX,GRAPH.codeY+9,node.x,node.y-9),class:'code-edge'+(f.exact?'':' fuzzy'),'stroke-width':0.6+0.4*f.count});
+      setTitle(e,'код → '+f.members.join(' ')+' · вес '+f.count+(f.exact?'':' · найден по близости '+f.cos.toFixed(2)));
+    });
+    keyed(G.labels,G.stores.times,[...fired].filter(([,f])=>f.count>1),([id])=>id,()=>mkText('times'),(e,[id,f])=>{
+      const node=shownNodes.get(id);
+      setAttrs(e,{x:node.x,y:node.y-13,'text-anchor':'middle'});setLabel(e,'×'+f.count);
+    });
+    // Части узлов и буквы узлов → биты.
+    const chains=[],dets=[];
     for(const node of shownNodes.values()){
-      for(const p of node.parts){
-        if(p<0||!shownNodes.has(p))continue;
-        const to=shownNodes.get(p);
-        const link=svg('path',{d:curve(node.x,node.y+8,to.x,to.y-8),class:'chain','data-side':sideMark(node),'stroke-width':1.2},edges);
-        svg('title',{},link).textContent='часть узла: '+lettersText(to.letters);
-      }
-      for(const c of ownLetters(node)){
-        const bit=bits[c];
-        const link=svg('path',{d:curve(node.x,node.y+8,bitX(bit),bitY-4),class:'det-edge','data-side':sideMark(node)},edges);
-        svg('title',{},link).textContent=(node.set?'новая буква ':'буква ')+glyph(symbols[c])+' → бит '+bit;
-      }
+      for(const p of node.parts)if(p>=0&&shownNodes.has(p))chains.push([node,shownNodes.get(p)]);
+      for(const c of ownLetters(node))dets.push([node,c]);
     }
+    keyed(G.edges,G.stores.chain,chains,([a,b])=>a.id+'>'+b.id,()=>mk('path'),(e,[node,to])=>{
+      setAttrs(e,{d:curve(node.x,node.y+8,to.x,to.y-8),class:'chain','data-side':sideMark(node),'stroke-width':1.2});
+      setTitle(e,'часть узла: '+lettersText(to.letters));
+    });
+    keyed(G.edges,G.stores.det,dets,([node,c])=>node.id+':'+c,()=>mk('path'),(e,[node,c])=>{
+      const bit=bits[c];
+      setAttrs(e,{d:curve(node.x,node.y+8,bitX(bit),bitY-4),class:'det-edge','data-side':sideMark(node)});
+      setTitle(e,(node.set?'новая буква ':'буква ')+glyph(symbols[c])+' → бит '+bit);
+    });
+    // Вес бита — сколько оставшихся детекторов позиции его зажгли.
     for(const [id,f] of fired)for(const c of shownNodes.get(id).letters)lit.set(c,(lit.get(c)||0)+f.count);
-    const weights=[...lit].map(([c,weight])=>({weight,x:bitX(bits[c])}));
+    const weights=[...lit].map(([c,weight])=>({c,weight,x:bitX(bits[c])}));
     labelRows(weights,LABEL_WIDTH+2);
-    for(const w of weights)svg('text',{class:'weight',x:w.x,y:bitY-9-w.row*GRAPH.row,'text-anchor':'middle'},labels).textContent=w.weight;
-    for(const node of shownNodes.values()){
+    keyed(G.labels,G.stores.weight,weights,w=>w.c,()=>mkText('weight'),(e,w)=>{
+      setAttrs(e,{x:w.x,y:bitY-9-w.row*GRAPH.row,'text-anchor':'middle'});setLabel(e,String(w.weight));
+    });
+    // Узлы.
+    keyed(G.nodes,G.stores.node,[...shownNodes.values()],x=>x.id,()=>{
+      const g=mk('g');g._rect=mk('rect','det-box');g._label=mkText('det-label');g.append(g._rect,g._label);return g;
+    },(g,node)=>{
       const name=(node.members?detectorName(node.members):[...node.sides].join('')+' ·'+node.length)+(node.fuzzy?' ≈'+node.cos.toFixed(2):'');
       const boxWidth=Math.max(22,name.length*6+8);
-      const g=svg('g',{'data-side':sideMark(node),class:node.fired?(node.fuzzy?'fuzzy':''):'ghost'},nodes);
-      svg('title',{},g).textContent=(node.members?node.members.join(' '):'не зажжён на позиции')+' · зажжён на '+number(node.used)
-        +' местах текста · кусок '+chunkText(node)+' · части: '+partsText(node);
-      svg('rect',{x:node.x-boxWidth/2,y:node.y-8,width:boxWidth,height:16,rx:8,class:'det-box'},g);
-      svg('text',{x:node.x,y:node.y+4,'text-anchor':'middle',class:'det-label'},g).textContent=name;
-    }
+      setAttrs(g,{'data-side':sideMark(node),class:node.fired?(node.fuzzy?'fuzzy':''):'ghost'});
+      setTitle(g,(node.members?node.members.join(' '):'не зажжён на позиции')+' · зажжён на '+number(node.used)
+        +' местах текста · кусок '+chunkText(node)+' · части: '+partsText(node));
+      setAttrs(g._rect,{x:node.x-boxWidth/2,y:node.y-8,width:boxWidth,height:16,rx:8});
+      setAttrs(g._label,{x:node.x,y:node.y+4,'text-anchor':'middle'});setLabel(g._label,name);
+    });
+    G.shown=true;
+  }else{
+    clearDynamic();
+    G.shown=false;
+    if(!n)el('search-info').textContent='';
   }
+  // «Код» позиции.
   if(n){
-    const g=svg('g',{},nodes);
-    svg('title',{},g).textContent='код позиции '+(selected+1)+' «'+glyph(chars[selected])+'» — не хранится: это узлы, зажжённые на позиции';
-    svg('rect',{x:codeX-18,y:GRAPH.codeY-8,width:36,height:16,rx:3,class:'code-box'},g);
-    svg('text',{x:codeX,y:GRAPH.codeY+4,'text-anchor':'middle',class:'node-label'},g).textContent='код';
-  }
+    if(!G.codeBox){
+      G.codeBox=mk('g');G.codeBox._rect=mk('rect','code-box');G.codeBox._label=mkText('node-label');
+      G.codeBox.append(G.codeBox._rect,G.codeBox._label);G.nodes.append(G.codeBox);
+    }
+    setTitle(G.codeBox,'код позиции '+(selected+1)+' «'+glyph(chars[selected])+'» — не хранится: это узлы, зажжённые на позиции');
+    setAttrs(G.codeBox._rect,{x:codeX-18,y:GRAPH.codeY-8,width:36,height:16,rx:3});
+    setAttrs(G.codeBox._label,{x:codeX,y:GRAPH.codeY+4,'text-anchor':'middle'});setLabel(G.codeBox._label,'код');
+  }else if(G.codeBox){G.codeBox.remove();G.codeBox=null;}
+  // Узлы-биты: все BITS; биты символов — крупнее, биты зажжённых узлов — тёмные; под ними — символы.
   const litBits=new Set([...lit.keys()].map(c=>bits[c]));
-  for(let bit=0;bit<BITS;bit++){
+  keyed(G.bits,G.stores.bit,Array.from({length:BITS},(_,b)=>b),b=>b,()=>mk('circle'),(e,bit)=>{
     const used=bitSymbols.has(bit);
-    const dot=svg('circle',{cx:bitX(bit),cy:bitY,r:used?3:1.2,class:'bit'+(used?' used':'')+(litBits.has(bit)?' lit':'')},nodes);
-    svg('title',{},dot).textContent='бит '+bit+(used?' · '+glyph(bitSymbols.get(bit)):'');
-  }
-  for(const l of letters)svg('text',{class:'letter',x:l.x,y:bitY+16+l.row*GRAPH.row,'text-anchor':'middle'},nodes).textContent=glyph(l.c);
+    setAttrs(e,{cx:bitX(bit),cy:bitY,r:used?3:1.2,class:'bit'+(used?' used':'')+(litBits.has(bit)?' lit':'')});
+    setTitle(e,'бит '+bit+(used?' · '+glyph(bitSymbols.get(bit)):''));
+  });
+  keyed(G.bits,G.stores.letter,letters,l=>l.bit,()=>mkText('letter'),(e,l)=>{
+    setAttrs(e,{x:l.x,y:bitY+16+l.row*GRAPH.row,'text-anchor':'middle'});setLabel(e,glyph(l.c));
+  });
 }
 
 // ===================================================================== управление
@@ -462,15 +531,10 @@ fileInput.addEventListener('change',()=>{
   reader.onload=()=>{selected=0;fileInput.value='';sendText(reader.result,true);};
   reader.readAsText(file,'utf-8');
 });
+// Текст по умолчанию — рассказ «Часовщик с Липовой улицы» (texts/rasskaz.txt): он уже в поле, приведённый, как текст из
+// файла. Другой текст — кнопкой «текст из файла» (например, data/text/browser/warandpeace.txt).
 setChars(input.value);
 layout();update();sendText(input.value);
-// Текст по умолчанию — «Война и мир» (с сервера); пока она грузится — панграммы.
-fetch('/api/book').then(r=>{if(!r.ok)throw new Error(r.status);return r.text();}).then(book=>{
-  if(input.value!==input.defaultValue)return;  // пока книга грузилась, текст уже правили — не затирать
-  input.value=book;selected=0;setChars(book);view=null;layout();update();sendText(book);
-}).catch(()=>{
-  el('memory-info').insertAdjacentText('afterbegin','«Война и мир» не загрузилась — выберите файл кнопкой «текст из файла» · ');
-});
 let lastWidth=viewport.clientWidth,lastHeight=window.innerHeight;
 function resize(){
   if(lastWidth===viewport.clientWidth&&lastHeight===window.innerHeight)return;

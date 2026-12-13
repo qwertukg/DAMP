@@ -2,9 +2,11 @@
 
 package damp.text.detectors
 
+import java.io.File
 import java.util.concurrent.Callable
 import java.util.concurrent.Executors
 import java.util.concurrent.atomic.AtomicLong
+import kotlin.math.floor
 import kotlin.math.max
 import kotlin.math.min
 
@@ -36,6 +38,47 @@ class WindowAnswer(val id: Int, val cos: Double, val exact: Boolean, val checks:
 class ChunksAnswer(val results: List<List<WindowAnswer>>, val nodes: List<Map<String, Any?>>, val checks: Int)
 
 private val TIMING = System.getenv("DETECTORS_TIMING") == "1"
+private val QTIMING = System.getenv("DETECTORS_QTIMING") == "1"
+/** DETECTORS_HEAP=1 — разбор кучи при потоковом обучении: после полной сборки мусора — живая куча и размеры структур. */
+private val HEAP = System.getenv("DETECTORS_HEAP") == "1"
+/** Класс окна ещё не посчитан (ленивый поиск). */
+const val UNKNOWN = Int.MIN_VALUE
+/** Потоковое обучение: таблица кусков потока вливается в общую, как только в ней столько кусков (DETECTORS_TABLE_FLUSH — для сверки). */
+private val TABLE_FLUSH = System.getenv("DETECTORS_TABLE_FLUSH")?.toIntOrNull() ?: (1 shl 18)
+
+/** Разбор ленивого поиска по слоям (DETECTORS_QTIMING=1): суммы по запросам; время — без вложенных расчётов. */
+object LazyStats {
+    val computed = LongArray(64); val exact = LongArray(64); val near = LongArray(64); val steps = LongArray(64); val ns = LongArray(64)
+    val known = LongArray(64)
+    val ansNear = LongArray(64); val ansSteps = LongArray(64); val ansNs = LongArray(64)
+    var queries = 0
+    val enabled: Boolean get() = QTIMING
+}
+
+/**
+ * Правило близких: кусок с допуском d букв делится на min(d + 1, SEG_MAX) частей; кандидаты в близкие — узлы с точно той же
+ * частью на том же месте. При d + 1 ≤ SEG_MAX близкий с отличием не больше d найдётся всегда (хотя бы одна часть цела); у
+ * длинных кусков частей не больше SEG_MAX, и они длиннее — гарантия слабеет плавно (до SEG_MAX − 1 отличий).
+ */
+const val SEG_MAX = 64
+/** Буквы кусков слоя хранятся, пока их не больше этого (обычный путь); больше — тот же поиск по устройству узлов. */
+const val LETTERS_MAX = 1L shl 26
+/** DETECTORS_TREE=1 — поиск близких по устройству узлов на всех слоях (для сверки: итог тот же, что по буквам). */
+private val TREE_ALL = System.getenv("DETECTORS_TREE") == "1"
+private const val HBASE = -7046029254386353131L
+
+/**
+ * Два источника кандидатов в близкие, плавно сменяющие друг друга с длиной куска (вес w = min(1, (SEG_MAX / (d + 1))²)):
+ * части букв — base · w первых узлов части; совпавшая первая или последняя часть куска (узел слоя ниже) — HALF_NEAR · (1 − w)
+ * с каждой стороны. Пока частей букв d + 1 (у «Войны и мира» — всегда), w = 1: только части букв, близкий найдётся всегда. У
+ * длинных кусков — половины: два разных узла слоя ниже по правилу не близки, поэтому у близких кусков одна часть совпадает
+ * (с точностью до перекрытия частей), а проверка кандидата по частям букв стоит до d букв.
+ */
+private fun segWeight(d: Int): Double { val r = SEG_MAX.toDouble() / (d + 1); return min(1.0, r * r) }
+private fun capOf(base: Int, d: Int): Int = floor(base * segWeight(d)).toInt()
+private fun halfCapOf(d: Int): Int = floor(HALF_NEAR * (1.0 - segWeight(d))).toInt()
+/** Кандидатов с той же первой (последней) частью — не больше стольких с каждой стороны. */
+const val HALF_NEAR = 64
 
 class ChunksMemory {
     private var TAU = 0.75
@@ -84,11 +127,25 @@ class ChunksMemory {
     /** Буквы узлов L прошлого слоя: content[(узел − contentStart) · длина + q] — для правила близких. */
     private var content = IntArray(0)
     private var contentStart = 0
+    /** Свёртка букв узлов L (для поиска близких без хранения букв): nodeHash[узел]; HPOW — степени основания. */
+    private var nodeHash = LongArray(0)
+    private var HPOW = LongArray(0)
     /** Потоков обучения; direct — прямой путь (один поток, близкие — по строковым ключам): эталон быстрого. */
     private var threads = 1
     private var direct = false
 
     val tau: Double get() = TAU
+
+    private fun heapReport(label: String, parts: List<Pair<String, Long>>) {
+        if (!HEAP) return
+        System.gc()
+        val rt = Runtime.getRuntime()
+        val live = rt.totalMemory() - rt.freeMemory()
+        val all = parts + listOf("массивы узлов" to (used.size * 4L + T.size + P.size * 4L), "свёртки узлов" to nodeHash.size * 8L,
+            "индексы узлов" to (nfOff.size + nfAdj.size + nlOff.size + nlAdj.size + firstAdj.size) * 4L)
+        System.err.println(String.format("куча · %s: живая %d МБ · ", label, live / 1048576) +
+            all.joinToString(", ") { String.format("%s %.0f", it.first, it.second / 1048576.0) })
+    }
 
     private fun allocate(c: Int) {
         used = used.copyOf(c); T = T.copyOf(c); P = P.copyOf(c * S); cap = c
@@ -122,12 +179,20 @@ class ChunksMemory {
         private var simCount = 0
         private var R: List<IntArray> = emptyList()
         private var TX = IntArray(0)
+        /** Ленивый поиск: классы окон считаются, когда их спросили ([LazyRows]); null — все посчитаны заранее. */
+        var lazy: LazyRows? = null
+
+        /** Класс окна слоя r − 1, кончающегося в pos (r = 0 — буква); при ленивом поиске — досчитывается. */
+        private fun rowAt(r: Int, pos: Int): Int {
+            val v = R[r][pos]
+            return if (v != UNKNOWN) v else lazy!!.at(r - 1, pos)
+        }
 
         private fun innerSim(x: Int, s: Int, need: Double): Double {
             if (++simCount > BUDGET) return 0.0
             if (x < A) return if (TX[s] == x) 1.0 else 0.0
             val tx = T[x].toInt()
-            if (R[tx + 1][s + sizeL[tx] - 1] == x) return 1.0
+            if (rowAt(tx + 1, s + sizeL[tx] - 1) == x) return 1.0
             val sz = CS[tx]
             val total = 2 * sz
             val nh0 = (need * total - sz) / sz
@@ -145,7 +210,7 @@ class ChunksMemory {
             if (x < A) return if (TX[s] == x) 1.0 else 0.0
             val tx = T[x].toInt()
             val ln = sizeL[tx]
-            if (R[tx + 1][s + ln - 1] == x) return 1.0
+            if (rowAt(tx + 1, s + ln - 1) == x) return 1.0
             val sz = CS[tx]
             val m = M[tx]
             val total = m * sz
@@ -161,7 +226,7 @@ class ChunksMemory {
 
         private fun topSimG(x: Int, isC: Int, t: Int, s: Int, e: Int, need: Double): Double {
             if (++simCount > BUDGET) return 0.0
-            if (isC == 0 && R[t + 1][e - 1] == x) return 1.0
+            if (isC == 0 && rowAt(t + 1, e - 1) == x) return 1.0
             val sz = CS[t]
             val m = if (isC != 0) MC[t] else M[t]
             val total = m * sz
@@ -178,7 +243,7 @@ class ChunksMemory {
 
         private fun topSim(x: Int, isC: Int, t: Int, s: Int, e: Int, need: Double): Double {
             if (++simCount > BUDGET) return 0.0
-            if (isC == 0 && R[t + 1][e - 1] == x) return 1.0
+            if (isC == 0 && rowAt(t + 1, e - 1) == x) return 1.0
             val sz = CS[t]
             val total = 2 * sz
             val ln = e - s
@@ -200,9 +265,9 @@ class ChunksMemory {
 
         fun nearest(t: Int, s: Int, e: Int, ln: Int, rows: List<IntArray>, txt: IntArray) {
             val sz = CS[t]
-            val a = rows[t][s + sz - 1]
-            val b = rows[t][e - 1]
             R = rows; TX = txt; simCount = 0
+            val a = rowAt(t, s + sz - 1)
+            val b = rowAt(t, e - 1)
             val want = if (ln == sizeL[t]) 0 else if (ln == LENC[t]) 1 else -1
             var best = -1
             var bestSim = 0.0
@@ -292,7 +357,7 @@ class ChunksMemory {
         val rows = ArrayList<IntArray>()
         rows.add(letterRow)
         perTier = ArrayList(); maxTier = -1; reach = 1; candidatesTotal = 0
-        content = IntArray(0); contentStart = 0
+        content = IntArray(0); contentStart = 0; nodeHash = LongArray(0)
         // Кандидаты слоя (общие для слоёв): части, счёт · 2 + 1 у C-кусков; таблица открытой адресации с отпечатком.
         var ccap = 1 shl 16
         var c0 = IntArray(ccap)
@@ -483,7 +548,7 @@ class ChunksMemory {
             stats.merged = mergedHere
             perTier.add(stats)
             if (keptL == 0) break  // нет окон L — частей для следующего слоя нет
-            if (merge > 0) nextContent(t, tierStart)
+            if (merge > 0) prepareClose(t, tierStart)
             val tm3 = System.nanoTime()
             nearIndexes(tierStart)
             val cur = IntArray(n) { -1 }
@@ -527,20 +592,278 @@ class ChunksMemory {
      * Какие повторяющиеся куски слоя t не становятся узлами. order — куски (встречены не реже k раз) от частых к редким, при
      * равенстве — по первому появлению; flag(x) — C ли кусок, part(x, j) — его части. Кусок, у которого не меньше merge %
      * букв на своих местах совпадает с уже ставшим узлом куском того же слоя и вида (в том числе все буквы), — ссылка: его
-     * окна получат класс как прочие окна (ближайший узел). Близкий ищется по частям букв: при отличии не больше чем в d
-     * букв хотя бы одна из d + 1 частей совпадает точно (ключ — сама часть, без хеша); на часть проверяется не больше
-     * 256 узлов (64 у порогов от 0.9 и «одной буквы»), затем — отличие по всем буквам. Итог — флаги и число ссылок.
+     * окна получат класс как прочие окна (ближайший узел). Близкий ищется по частям букв: кусок делится на min(d + 1,
+     * SEG_MAX) частей, кандидаты — узлы с точно той же частью на том же месте (при d + 1 ≤ SEG_MAX близкий найдётся всегда:
+     * при отличии не больше чем в d букв хотя бы одна из d + 1 частей цела); на часть проверяется не больше 256 узлов (64 у
+     * порогов от 0.9 и «одной буквы»), у длинных кусков (частей SEG_MAX) — меньше в той же пропорции ([capOf]), затем —
+     * отличие по всем буквам. Правило одно на всех слоях; буквы кусков хранятся,
+     * пока помещаются (LETTERS_MAX), иначе тот же поиск идёт по свёрткам и устройству узлов ([closeSkipTree]) — итог тот же
+     * (сверка — DETECTORS_TREE=1). Итог — флаги и число ссылок.
      */
     private fun closeSkip(t: Int, order: IntArray, total: Int, flag: (Int) -> Int, part: (Int, Int) -> Int,
                           pool: java.util.concurrent.ExecutorService?): Pair<BooleanArray, Long> =
-        if (direct) closeSkipDirect(t, order, total, flag, part) else closeSkipFast(t, order, total, flag, part, pool)
+        if (useTree(t, order, flag)) closeSkipTree(t, order, total, flag, part, pool)
+        else if (direct) closeSkipDirect(t, order, total, flag, part) else closeSkipFast(t, order, total, flag, part, pool)
+
+    /** Кандидаты в близкие с одной и той же частью куска на том же месте (f — вид, seg — номер части, rep — кусок-образец). */
+    private class TreeBucket(val f: Int, val seg: Int, val rep: Int) {
+        val ids = IntList(4)
+        var mark = -1
+        var before = 0
+        var next: TreeBucket? = null
+    }
+
+    /** Слой t ищет близких по устройству узлов, если буквы его кусков не помещаются (или DETECTORS_TREE=1). */
+    private fun useTree(t: Int, order: IntArray, flag: (Int) -> Int): Boolean {
+        if (TREE_ALL) return true
+        if (t > 0 && contentStart < 0) return true
+        if (longLayer(t)) return true
+        var sum = 0L
+        for (x in order) {
+            sum += if (flag(x) == 1) LENC[t] else sizeL[t]
+            if (sum > LETTERS_MAX) return true
+        }
+        return false
+    }
+
+    /** Слой t ищет близких и по половинкам (куски с d + 1 > SEG_MAX): такой слой ищет по устройству узлов, без букв. */
+    private fun longLayer(t: Int): Boolean {
+        val pct = when (merge) { 2 -> 90; 3 -> 75; else -> merge }
+        for (ln in intArrayOf(sizeL[t], LENC[t])) if (ln > 0 && merge != 1 && halfCapOf(ln * (100 - pct) / 100) > 0) return true
+        return false
+    }
+
+    /** После узлов слоя t: свёртки их букв; сами буквы — если помещаются (иначе слой t + 1 ищет близких по устройству узлов). */
+    private fun prepareClose(t: Int, tierStart: Int) {
+        nextHash(t, tierStart)
+        // Буквы узлов слоя t собираются из букв слоя t − 1: раз не хранились там — не хранятся и выше. Слою t + 1, который
+        // ищет по половинкам (longLayer), буквы не нужны — не готовятся (выше слои ещё длиннее — тоже по половинкам).
+        if (!TREE_ALL && t + 1 < L && !longLayer(t + 1) && (t == 0 || contentStart >= 0) && (N - tierStart).toLong() * sizeL[t] <= LETTERS_MAX)
+            nextContent(t, tierStart)
+        else { content = IntArray(0); contentStart = -1 }
+    }
+
+    private fun ensurePow(n: Int) {
+        if (HPOW.size > n) return
+        val p = LongArray(n + 1)
+        p[0] = 1L
+        for (i in 1..n) p[i] = p[i - 1] * HBASE
+        HPOW = p
+    }
+
+    private fun nodeParts(s: Int): Int = if (fast) 2 else M[s]
+
+    /** Свёртки букв узлов L слоя t (из свёрток частей). */
+    private fun nextHash(t: Int, tierStart: Int) {
+        ensurePow(max(sizeL[t], LENC[t]) + 1)
+        if (nodeHash.size < N) nodeHash = nodeHash.copyOf(max(N, nodeHash.size + nodeHash.size / 2))
+        val ln = sizeL[t]
+        val sz = CS[t]
+        val m = nodeParts(t)
+        for (id in tierStart until N) {
+            if (T[id].toInt() >= 64) continue
+            nodeHash[id] = hashPieces(t, ln, sz, m, 0, ln) { j -> P[S * id + j] }
+        }
+    }
+
+    /** Свёртка букв [lo, hi) узла L слоя s (s < 0 — буква). */
+    private fun hashRange(node: Int, s: Int, lo: Int, hi: Int): Long {
+        if (s < 0) return node + 1L
+        val ln = sizeL[s]
+        if (lo == 0 && hi == ln) return nodeHash[node]
+        return hashPieces(s, ln, CS[s], nodeParts(s), lo, hi) { j -> P[S * node + j] }
+    }
+
+    /**
+     * Свёртка букв [lo, hi) куска или узла слоя s длиной ln из m частей по sz букв (части — узлы слоя s − 1): часть j лежит с
+     * места min(j · sz, ln − sz), следующая часть закрывает перекрытие — как буквы узла при обучении (nextContent).
+     */
+    private inline fun hashPieces(s: Int, ln: Int, sz: Int, m: Int, lo: Int, hi: Int, part: (Int) -> Int): Long {
+        var h = 0L
+        for (j in 0 until m) {
+            val b = min(j * sz, ln - sz)
+            val e = if (j + 1 < m) min((j + 1) * sz, ln - sz) else ln
+            val a = max(lo, b)
+            val c = min(hi, e)
+            if (a >= c) continue
+            h = h * HPOW[c - a] + hashRange(part(j), s - 1, a - b, c - b)
+        }
+        return h
+    }
+
+    /** Сколько букв [lo, hi) узлов L a и b слоя s различаются на своих местах; больше budget — дальше не считается. */
+    private fun diffRange(a: Int, b: Int, s: Int, lo: Int, hi: Int, budget: Int): Int {
+        if (a == b) return 0
+        if (s < 0) return 1
+        return diffPieces(s, sizeL[s], CS[s], nodeParts(s), lo, hi, budget, { j -> P[S * a + j] }, { j -> P[S * b + j] })
+    }
+
+    private inline fun diffPieces(s: Int, ln: Int, sz: Int, m: Int, lo: Int, hi: Int, budget: Int, pa: (Int) -> Int, pb: (Int) -> Int): Int {
+        var diff = 0
+        for (j in 0 until m) {
+            val b = min(j * sz, ln - sz)
+            val e = if (j + 1 < m) min((j + 1) * sz, ln - sz) else ln
+            val a = max(lo, b)
+            val c = min(hi, e)
+            if (a >= c) continue
+            diff += diffRange(pa(j), pb(j), s - 1, a - b, c - b, budget - diff)
+            if (diff > budget) return diff
+        }
+        return diff
+    }
+
+    /**
+     * Правило близких без хранения букв — то же, что [closeSkipDirect] / [closeSkipFast]: части куска (min(d + 1, SEG_MAX))
+     * — свёртками из свёрток узлов, корзина — точно та же часть на том же месте (сверка по устройству узлов), первые cap узлов
+     * корзины; отличие ≤ d букв — точно, по устройству узлов (совпавший узел — без спуска к буквам). Прямой путь — по
+     * одному куску; быстрый — пачками: с узлами до пачки — в нескольких потоках, со своей пачкой — по порядку.
+     */
+    private fun closeSkipTree(t: Int, order: IntArray, total: Int, flag: (Int) -> Int, part: (Int, Int) -> Int,
+                              pool: java.util.concurrent.ExecutorService?): Pair<BooleanArray, Long> {
+        val sz = CS[t]
+        val pct = when (merge) { 2 -> 90; 3 -> 75; else -> merge }
+        val base = if (merge == 1 || pct >= 90) 64 else 256
+        val cnt = order.size
+        ensurePow(max(sizeL[t], LENC[t]) + 1)
+        val fl = IntArray(cnt) { flag(order[it]) }
+        val lnOf = IntArray(cnt) { if (fl[it] == 1) LENC[t] else sizeL[t] }
+        val mOf = IntArray(cnt) { if (fast) 2 else if (fl[it] == 1) MC[t] else M[t] }
+        val dOf = IntArray(cnt) { val ln = lnOf[it]; if (merge == 1) (if (ln >= 3) 1 else 0) else ln * (100 - pct) / 100 }
+        val capB = IntArray(cnt) { capOf(base, dOf[it]) }
+        val capA = IntArray(cnt) { if (merge == 1) 0 else halfCapOf(dOf[it]) }
+        val kOf = IntArray(cnt) { if (capB[it] > 0) min(dOf[it] + 1, SEG_MAX) else 0 }
+        val segOff = IntArray(cnt + 1)
+        for (i in 0 until cnt) segOff[i + 1] = segOff[i] + (if (dOf[i] > 0) kOf[i] else 0)
+        val hashes = LongArray(segOff[cnt])
+        fun prepare(i0: Int, i1: Int) {
+            for (i in i0 until i1) {
+                if (dOf[i] <= 0) continue
+                val x = order[i]
+                val ln = lnOf[i]
+                val kk = kOf[i]
+                for (seg in 0 until kk) {
+                    val h = hashPieces(t, ln, sz, mOf[i], seg * ln / kk, (seg + 1) * ln / kk) { j -> part(x, j) }
+                    hashes[segOff[i] + seg] = (h * -4658895280553007687L) xor ((seg.toLong() shl 1) or fl[i].toLong())
+                }
+            }
+        }
+        fun inParallel(from: Int, to: Int, work: (Int, Int) -> Unit) {
+            if (pool == null || direct || to - from < 64) { work(from, to); return }
+            val step = max(1, (to - from + threads * 4 - 1) / (threads * 4))
+            val tasks = ArrayList<java.util.concurrent.Future<*>>()
+            var a0 = from
+            while (a0 < to) { val a = a0; val b = min(to, a0 + step); tasks.add(pool.submit { work(a, b) }); a0 = b }
+            for (f in tasks) f.get()
+        }
+        inParallel(0, cnt, ::prepare)
+        val table = HashMap<Long, TreeBucket>()
+        fun sameSeg(r: Int, i: Int, seg: Int): Boolean {
+            val ln = lnOf[i]
+            val kk = kOf[i]
+            val xr = order[r]
+            val xi = order[i]
+            return diffPieces(t, ln, sz, mOf[i], seg * ln / kk, (seg + 1) * ln / kk, 0, { j -> part(xr, j) }, { j -> part(xi, j) }) == 0
+        }
+        fun find(i: Int, seg: Int): TreeBucket? {
+            var b = table[hashes[segOff[i] + seg]]
+            while (b != null) {
+                if (b.f == fl[i] && b.seg == seg && sameSeg(b.rep, i, seg)) return b
+                b = b.next
+            }
+            return null
+        }
+        val checked = IntArray(cnt) { -1 }  // узел уже сравнивался с этим куском (через другую часть)
+        fun close(i: Int, r: Int): Boolean {
+            val d = dOf[i]
+            val xi = order[i]
+            val xr = order[r]
+            val diff = diffPieces(t, lnOf[i], sz, mOf[i], 0, lnOf[i], d, { j -> part(xi, j) }, { j -> part(xr, j) })
+            return if (merge == 1) diff == 1 else diff <= d
+        }
+        fun scan(i: Int, b: TreeBucket?, from: Int, cap: Int): Boolean {
+            if (b == null) return false
+            val to = min(b.ids.size, cap)
+            for (q in from until to) {
+                val r = b.ids[q]
+                if (checked[r] != i) { checked[r] = i; if (close(i, r)) return true }
+            }
+            return false
+        }
+        val halves = HashMap<Long, TreeBucket>()
+        fun halfKey(side: Int, i: Int): Long {
+            val p = part(order[i], if (side == 0) 0 else mOf[i] - 1)
+            return (((side shl 1) or fl[i]).toLong() shl 32) or (p.toLong() and 0xFFFFFFFFL)
+        }
+        // Есть ли близкий среди узлов корзин куска: до пачки (batch < 0) — с начала корзины; в пачке — добавленные в ней.
+        fun search(i: Int, batch: Int): Boolean {
+            if (dOf[i] <= 0) return false
+            if (capA[i] > 0) for (side in 0..1) {
+                val b = halves[halfKey(side, i)] ?: continue
+                if (batch < 0) { if (scan(i, b, 0, capA[i])) return true } else if (b.mark == batch && scan(i, b, b.before, capA[i])) return true
+            }
+            for (seg in 0 until kOf[i]) {
+                val b = find(i, seg) ?: continue
+                if (batch < 0) { if (scan(i, b, 0, capB[i])) return true } else if (b.mark == batch && scan(i, b, b.before, capB[i])) return true
+            }
+            return false
+        }
+        fun add(i: Int, batch: Int) {
+            if (capA[i] > 0) for (side in 0..1) {
+                val b = halves.getOrPut(halfKey(side, i)) { TreeBucket(fl[i], side, i) }
+                if (b.mark != batch) { b.mark = batch; b.before = b.ids.size }
+                if (b.ids.size < capA[i]) b.ids.add(i)
+            }
+            for (seg in 0 until kOf[i]) {
+                var b = find(i, seg)
+                if (b == null) {
+                    b = TreeBucket(fl[i], seg, i)
+                    val key = hashes[segOff[i] + seg]
+                    b.next = table[key]
+                    table[key] = b
+                }
+                if (b.mark != batch) { b.mark = batch; b.before = b.ids.size }
+                if (b.ids.size < capB[i]) b.ids.add(i)
+            }
+        }
+        val skipped = BooleanArray(total)
+        var count = 0L
+        if (direct || pool == null) {
+            for (i in 0 until cnt) {
+                if (dOf[i] <= 0) continue
+                if (search(i, -1)) { skipped[order[i]] = true; count++; continue }
+                add(i, 0)
+            }
+            return Pair(skipped, count)
+        }
+        val batchSize = 8192
+        val foundBefore = BooleanArray(batchSize)
+        var start = 0
+        var batch = 0
+        while (start < cnt) {
+            val s0 = start
+            val end = min(cnt, start + batchSize)
+            // Сверка с узлами, созданными до пачки: корзины в это время только читаются.
+            fun before(a: Int, b: Int) { for (i in a until b) foundBefore[i - s0] = search(i, -1) }
+            inParallel(start, end, ::before)
+            for (i in start until end) {
+                if (dOf[i] <= 0) continue
+                if (foundBefore[i - start] || search(i, batch)) { skipped[order[i]] = true; count++; continue }
+                add(i, batch)
+            }
+            start = end
+            batch++
+        }
+        heapReport("слой $t, поиск близких по узлам (перед концом)", listOf("свёртки частей" to hashes.size * 8L,
+            "корзины (оценка 96 Б)" to (table.size + halves.size) * 96L))
+        return Pair(skipped, count)
+    }
 
     /** Прямой путь правила близких (эталон быстрого [closeSkipFast]): ключ части — строка. */
     private fun closeSkipDirect(t: Int, order: IntArray, total: Int, flag: (Int) -> Int, part: (Int, Int) -> Int): Pair<BooleanArray, Long> {
         val lenL = sizeL[t]
         val sz = CS[t]
         val pct = when (merge) { 2 -> 90; 3 -> 75; else -> merge }
-        val cap = if (merge == 1 || pct >= 90) 64 else 256
+        val base = if (merge == 1 || pct >= 90) 64 else 256
         val skipped = BooleanArray(total)
         val index = HashMap<String, IntList>()
         val storeOff = IntArray(total) { -1 }
@@ -563,13 +886,14 @@ class ChunksMemory {
                 if (t == 0) buf[base] = p else content.copyInto(buf, base, (p - contentStart) * sz, (p - contentStart) * sz + sz)
             }
             val d = if (merge == 1) (if (ln >= 3) 1 else 0) else ln * (100 - pct) / 100
+            val kk = min(d + 1, SEG_MAX)
             if (d > 0) {
                 var found = false
                 var seg = 0
-                while (seg <= d && !found) {
-                    val list = index[key(f, ln, seg, seg * ln / (d + 1), (seg + 1) * ln / (d + 1))]
+                while (seg < kk && !found) {
+                    val list = index[key(f, ln, seg, seg * ln / kk, (seg + 1) * ln / kk)]
                     if (list != null) {
-                        for (i in 0 until min(list.size, cap)) {
+                        for (i in 0 until min(list.size, capOf(base, d))) {
                             val o = storeOff[list[i]]
                             var diff = 0
                             for (q in 0 until ln) if (store[o + q] != buf[q]) { diff++; if (diff > d) break }
@@ -582,7 +906,7 @@ class ChunksMemory {
             }
             storeOff[x] = store.size
             for (q in 0 until ln) store.add(buf[q])
-            if (d > 0) for (sg in 0..d) index.getOrPut(key(f, ln, sg, sg * ln / (d + 1), (sg + 1) * ln / (d + 1))) { IntList(4) }.add(x)
+            if (d > 0) for (sg in 0 until kk) index.getOrPut(key(f, ln, sg, sg * ln / kk, (sg + 1) * ln / kk)) { IntList(4) }.add(x)
         }
         return Pair(skipped, count)
     }
@@ -598,51 +922,55 @@ class ChunksMemory {
         val lenL = sizeL[t]
         val sz = CS[t]
         val pct = when (merge) { 2 -> 90; 3 -> 75; else -> merge }
-        val cap = if (merge == 1 || pct >= 90) 64 else 256
+        val base = if (merge == 1 || pct >= 90) 64 else 256
         val cnt = order.size
         val fl = IntArray(cnt) { flag(order[it]) }
         val lnOf = IntArray(cnt) { if (fl[it] == 1) LENC[t] else lenL }
         val dOf = IntArray(cnt) { val ln = lnOf[it]; if (merge == 1) (if (ln >= 3) 1 else 0) else ln * (100 - pct) / 100 }
         val off = LongArray(cnt + 1)
         val segOff = IntArray(cnt + 1)
-        for (i in 0 until cnt) { off[i + 1] = off[i] + lnOf[i]; segOff[i + 1] = segOff[i] + (if (dOf[i] > 0) dOf[i] + 1 else 0) }
+        val kOf = IntArray(cnt) { min(dOf[it] + 1, SEG_MAX) }
+        for (i in 0 until cnt) { off[i + 1] = off[i] + lnOf[i]; segOff[i + 1] = segOff[i] + (if (dOf[i] > 0) kOf[i] else 0) }
         if (off[cnt] > Int.MAX_VALUE) throw IllegalStateException("слой $t: букв кусков ${off[cnt]} — больше Int")
-        val letters = IntArray(off[cnt].toInt())
         val hashes = LongArray(segOff[cnt])
-        // Буквы куска по 4 в 64-битном слове (номер символа < 2^16): несовпавшие буквы — за одну операцию на 4 буквы.
+        // Буквы куска по 4 в 64-битном слове (номер символа < 2^16): несовпавшие буквы — за одну операцию на 4 буквы. Тогда
+        // буквы хранятся только так (по 2 байта); по 4 байта (letters) — только если символов больше 2^16.
         val packed = A <= 65536
+        val letters = if (packed) IntArray(0) else IntArray(off[cnt].toInt())
         val words = IntArray(cnt) { if (packed) (lnOf[it] + 3) / 4 else 0 }
         val wOff = LongArray(cnt + 1)
         for (i in 0 until cnt) wOff[i + 1] = wOff[i] + words[i]
         if (wOff[cnt] > Int.MAX_VALUE) throw IllegalStateException("слой $t: слов букв ${wOff[cnt]} — больше Int")
         val pk = LongArray(wOff[cnt].toInt())
-        fun segHash(i: Int, seg: Int): Long {
+        // Буква q куска i.
+        fun letterAt(i: Int, q: Int): Int =
+            if (packed) ((pk[wOff[i].toInt() + (q shr 2)] ushr ((q and 3) * 16)) and 0xFFFFL).toInt() else letters[off[i].toInt() + q]
+        fun segHash(buf: IntArray, i: Int, seg: Int): Long {
             val ln = lnOf[i]
-            val d = dOf[i]
-            val a = seg * ln / (d + 1)
-            val b = (seg + 1) * ln / (d + 1)
+            val kk = kOf[i]
+            val a = seg * ln / kk
+            val b = (seg + 1) * ln / kk
             var h = (fl[i].toLong() * -7046029254386353131L) xor (seg.toLong() shl 40) xor ln.toLong()
-            val o = off[i].toInt()
-            for (q in a until b) h = (h xor letters[o + q].toLong()) * 0x100000001B3L
+            for (q in a until b) h = (h xor buf[q].toLong()) * 0x100000001B3L
             h = h xor (h ushr 29); h *= -4658895280553007687L; h = h xor (h ushr 32)
             return h
         }
         fun prepare(i0: Int, i1: Int) {
+            val buf = IntArray(max(lenL, max(LENC[t], 1)))  // буквы куска — во временном буфере потока
             for (i in i0 until i1) {
                 val x = order[i]
                 val ln = lnOf[i]
-                val o = off[i].toInt()
                 val m = if (fast) 2 else if (fl[i] == 1) MC[t] else M[t]
                 for (j in 0 until m) {
                     val p = part(x, j)
                     val base = min(j * sz, ln - sz)
-                    if (t == 0) letters[o + base] = p else content.copyInto(letters, o + base, (p - contentStart) * sz, (p - contentStart) * sz + sz)
+                    if (t == 0) buf[base] = p else content.copyInto(buf, base, (p - contentStart) * sz, (p - contentStart) * sz + sz)
                 }
-                if (dOf[i] > 0) for (seg in 0..dOf[i]) hashes[segOff[i] + seg] = segHash(i, seg)
+                if (dOf[i] > 0) for (seg in 0 until kOf[i]) hashes[segOff[i] + seg] = segHash(buf, i, seg)
                 if (packed) {
                     val w0 = wOff[i].toInt()
-                    for (q in 0 until ln) pk[w0 + (q shr 2)] = pk[w0 + (q shr 2)] or (letters[o + q].toLong() shl ((q and 3) * 16))
-                }
+                    for (q in 0 until ln) pk[w0 + (q shr 2)] = pk[w0 + (q shr 2)] or (buf[q].toLong() shl ((q and 3) * 16))
+                } else buf.copyInto(letters, off[i].toInt(), 0, ln)
             }
         }
         if (pool == null || cnt < 1 shl 14) prepare(0, cnt)
@@ -669,12 +997,10 @@ class ChunksMemory {
         fun sameSeg(r: Int, i: Int, seg: Int): Boolean {
             if (fl[r] != fl[i]) return false
             val ln = lnOf[i]
-            val d = dOf[i]
-            val a = seg * ln / (d + 1)
-            val b = (seg + 1) * ln / (d + 1)
-            val orr = off[r].toInt()
-            val oi = off[i].toInt()
-            for (q in a until b) if (letters[orr + q] != letters[oi + q]) return false
+            val kk = kOf[i]
+            val a = seg * ln / kk
+            val b = (seg + 1) * ln / kk
+            for (q in a until b) if (letterAt(r, q) != letterAt(i, q)) return false
             return true
         }
         fun findBucket(h: Long, i: Int, seg: Int): Int {
@@ -744,7 +1070,7 @@ class ChunksMemory {
                 for (i in i0 until i1) {
                     val d = dOf[i]
                     if (d <= 0) continue
-                    for (seg in 0..d) {
+                    for (seg in 0 until kOf[i]) {
                         val b = findBucket(hashes[segOff[i] + seg], i, seg)
                         if (b >= 0 && scan(i, bHead[b], b)) { foundBefore[i - start] = true; break }
                     }
@@ -764,14 +1090,14 @@ class ChunksMemory {
                 var found = foundBefore[i - start]
                 if (!found) {
                     var seg = 0
-                    while (seg <= d && !found) {
+                    while (seg < kOf[i] && !found) {
                         val b = findBucket(hashes[segOff[i] + seg], i, seg)
                         if (b >= 0 && bChunk[b] == chunkId && scan(i, bFirst[b], b)) found = true
                         seg++
                     }
                 }
                 if (found) { skipped[order[i]] = true; count++; continue }
-                for (sg in 0..d) {
+                for (sg in 0 until kOf[i]) {
                     val h = hashes[segOff[i] + sg]
                     var b = findBucket(h, i, sg)
                     if (b < 0) {
@@ -781,7 +1107,7 @@ class ChunksMemory {
                         buckets++
                         b = slot
                     }
-                    if (bCount[b] < cap) {
+                    if (bCount[b] < capOf(base, d)) {
                         val e = eMember.size
                         eMember.add(i); eNext.add(-1)
                         if (bTail[b] >= 0) eNext.data[bTail[b]] = e else bHead[b] = e
@@ -792,6 +1118,8 @@ class ChunksMemory {
             }
             start = end
         }
+        heapReport("слой $t, поиск близких по буквам (перед концом)", listOf("буквы кусков" to letters.size * 4L, "буквы упакованные" to pk.size * 8L,
+            "свёртки частей" to hashes.size * 8L, "корзины" to bCap * 36L + (eMember.data.size + eNext.data.size) * 4L, "буквы узлов слоя ниже" to content.size * 4L))
         return Pair(skipped, count)
     }
 
@@ -827,9 +1155,9 @@ class ChunksMemory {
      */
     fun buildStream(source: SymbolSource, letterCounts: LongArray, ranges: Array<IntArray>, k: Int, tau: Double? = null, near: Int? = null,
                     threads: Int = max(1, Runtime.getRuntime().availableProcessors() - 2), block: Int = 1 shl 16,
-                    progress: ((String) -> Unit)? = null, merge: Int = 80) {
+                    progress: ((String) -> Unit)? = null, merge: Int = 80, storeDir: File? = null, sieveBits: Int = 0) {
         this.k = k; text = IntArray(0); n = 0; A = letterCounts.size; this.merge = merge; this.threads = threads; this.direct = false
-        content = IntArray(0); contentStart = 0
+        content = IntArray(0); contentStart = 0; nodeHash = LongArray(0)
         L = ranges.size / 3
         wL = IntArray(L) { -ranges[it][0] }
         sizeL = IntArray(L) { wL[it] + 1 }
@@ -848,18 +1176,22 @@ class ChunksMemory {
         N = A
         perTier = ArrayList(); maxTier = -1; reach = 1; candidatesTotal = 0
         val pool = Executors.newFixedThreadPool(threads)
+        // storeDir — классы окон слоёв хранятся в файлах между проходами (не пересчитываются каждым проходом)
+        val store = storeDir?.let { it.mkdirs(); ClassStore(it) }
         try {
             var t = 0
             var previous: TierStats? = null
             while (true) {
                 val count = t < L
                 val t0 = System.nanoTime()
-                val result = streamPass(pool, threads, source, total, t, count, block)
+                val result = if (store != null) streamPassStored(pool, threads, source, total, t, count, block, store, sieveBits)
+                    else streamPass(pool, threads, source, total, t, count, block)
                 previous?.let {
                     it.exactL += result.exact; it.nearL += result.near; it.noneL += result.none + min(total, (sizeL[t - 1] - 1).toLong())
                 }
                 if (!count) { progress?.invoke(String.format("проход %d: классы слоя %d · %.1f с", t + 1, t - 1, (System.nanoTime() - t0) / 1e9)); break }
                 val table = result.table!!
+                heapReport("слой $t, таблица кусков готова", listOf("таблица кусков (${table.size} шт.)" to table.bytes()))
                 val mL = if (fast) 2 else M[t]
                 val mC = if (fast) 2 else MC[t]
                 val order = IntList()
@@ -892,6 +1224,7 @@ class ChunksMemory {
                     for (j in 0 until m) P[S * id + j] = table.parts[table.stride * x + j]
                     if (f == 0) keptL++ else keptC++
                 }
+                heapReport("слой $t, узлы созданы", listOf("таблица кусков" to table.bytes()))
                 candidatesTotal += table.size
                 if (keptL + keptC > 0) { maxTier = t; reach = max(reach, max(if (keptL > 0) sizeL[t] else 0, if (keptC > 0) wL[t] else 0)) }
                 val stats = TierStats(t, wL[t], table.size.toLong(), keptL, keptC)
@@ -900,13 +1233,15 @@ class ChunksMemory {
                 progress?.invoke(String.format("проход %d: слой %d — кандидатов %,d, узлов L %,d, C %,d · %.1f с", t + 1, t, table.size, keptL, keptC,
                     (System.nanoTime() - t0) / 1e9))
                 if (keptL == 0) break  // нет окон L — частей для следующего слоя нет
-                if (merge > 0) nextContent(t, tierStart)
+                if (merge > 0) prepareClose(t, tierStart)
                 nearIndexes(A); exactIndex()
+                heapReport("слой $t, индексы готовы", listOf("буквы узлов слоя" to content.size * 4L))
                 previous = stats
                 t++
             }
         } finally {
             pool.shutdown()
+            store?.close()
         }
         used = used.copyOf(N); T = T.copyOf(N); P = P.copyOf(S * N); cap = N
         nearIndexes(A)
@@ -976,6 +1311,8 @@ class ChunksMemory {
             }
         }
 
+        fun bytes(): Long = parts.size * 4L + flag.size + cnt.size * 4L + first.size * 8L + slots.size * 4L
+
         /** Все куски другой таблицы — в эту. */
         fun addAll(o: CandTable) {
             for (x in 0 until o.size) add(o.parts, o.stride * x, stride, o.flag[x].toInt(), o.first[x], o.cnt[x])
@@ -999,11 +1336,12 @@ class ChunksMemory {
         val h = if (lenC >= 2) (lenC - 1) shr 1 else 0
         val left = vEnd + (if (count) max(lenL - sz, if (lenC >= 2) h - sz + 1 else 0) else 0)
         val blocks = (total + block - 1) / block
+        val merged = if (count) CandTable(S) else null
         val next = AtomicLong(0)
         val tasks = (0 until threads).map {
             pool.submit(Callable {
                 val scan = Scan()
-                val table = if (count) CandTable(S) else null
+                var table = if (count) CandTable(S) else null
                 val buf = IntArray(4096)
                 var exact = 0L
                 var nearN = 0L
@@ -1078,17 +1416,237 @@ class ChunksMemory {
                             }
                         }
                     }
+                    // Таблица потока — в общую, как только набралось TABLE_FLUSH кусков (счёт — суммой, первое место — меньшим:
+                    // порядок вливания не важен); таблицы потоков не копятся до конца прохода.
+                    val full = table
+                    if (full != null && full.size >= TABLE_FLUSH) { table = CandTable(S); synchronized(merged!!) { merged.addAll(full) } }
                 }
-                PassResult(table, exact, nearN, none)
+                if (table != null) synchronized(merged!!) { merged.addAll(table) }
+                PassResult(null, exact, nearN, none)
             })
         }
         val results = tasks.map { it.get() }
-        var merged: CandTable? = null
-        if (count) {
-            merged = CandTable(S)
-            for (r in results) merged.addAll(r.table!!)
-        }
         return PassResult(merged, results.sumOf { it.exact }, results.sumOf { it.near }, results.sumOf { it.none })
+    }
+
+    /**
+     * Сито кусков слоя: 2^bits счётчиков по 8 бит (по четыре в целом), насыщение на k; у куска — три счётчика по его
+     * свёртке. add — каждый из трёх +1 (если меньше k), атомарно; passes — все три не меньше k. Кусок, встреченный не меньше
+     * k раз, проходит всегда (счётчик не меньше числа своих прибавлений); лишние — только куски, чьи счётчики добрали другие.
+     */
+    private class Sieve(bits: Int, private val k: Int) {
+        private val cells = java.util.concurrent.atomic.AtomicIntegerArray(1 shl (bits - 2))
+        private val mask = (1L shl bits) - 1
+
+        private fun bump(c: Long) {
+            val i = (c ushr 2).toInt()
+            val sh = ((c and 3L) * 8).toInt()
+            while (true) {
+                val v = cells.get(i)
+                if (((v ushr sh) and 0xFF) >= k) return
+                if (cells.compareAndSet(i, v, v + (1 shl sh))) return
+            }
+        }
+
+        private fun count(c: Long): Int = (cells.get((c ushr 2).toInt()) ushr ((c and 3L) * 8).toInt()) and 0xFF
+
+        fun add(h: Long) { bump(h and mask); bump((h ushr 21) and mask); bump(((h ushr 42) xor (h * -7046029254386353131L)) and mask) }
+        fun bytes(): Long = cells.length() * 4L
+        fun passes(h: Long): Boolean =
+            count(h and mask) >= k && count((h ushr 21) and mask) >= k && count(((h ushr 42) xor (h * -7046029254386353131L)) and mask) >= k
+    }
+
+    private fun chunkHash(buf: IntArray, m: Int, f: Int): Long {
+        var x = f.toLong() * -7046029254386353131L + m
+        for (j in 0 until m) { x = (x xor (buf[j].toLong() and 0xFFFFFFFFL)) * -4658895280553007687L; x = x xor (x ushr 29) }
+        x *= 0x9E3779B97F4A7C15uL.toLong(); return x xor (x ushr 32)
+    }
+
+    /**
+     * Классы окон слоёв на диске (потоковое обучение с хранением классов): файл на слой, 4 байта на место текста. Чтение и
+     * запись — по месту, из нескольких потоков (FileChannel). Файлы удаляются при закрытии.
+     */
+    private class ClassStore(private val dir: File) : AutoCloseable {
+        private val channels = ArrayList<java.nio.channels.FileChannel>()
+        private val files = ArrayList<File>()
+
+        @Synchronized
+        private fun channel(u: Int): java.nio.channels.FileChannel {
+            while (channels.size <= u) {
+                val f = File(dir, "classes-${channels.size}.bin")
+                files.add(f)
+                channels.add(java.io.RandomAccessFile(f, "rw").channel)
+            }
+            return channels[u]
+        }
+
+        fun write(u: Int, from: Long, src: IntArray, off: Int, len: Int) {
+            val buf = java.nio.ByteBuffer.allocate(len * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            buf.asIntBuffer().put(src, off, len)
+            val ch = channel(u)
+            var pos = from * 4
+            while (buf.hasRemaining()) pos += ch.write(buf, pos)
+        }
+
+        fun read(u: Int, from: Long, dst: IntArray, off: Int, len: Int) {
+            val buf = java.nio.ByteBuffer.allocate(len * 4).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            val ch = channel(u)
+            var pos = from * 4
+            while (buf.hasRemaining()) { val r = ch.read(buf, pos); if (r < 0) break; pos += r }
+            buf.flip()
+            buf.asIntBuffer().get(dst, off, len)
+        }
+
+        override fun close() {
+            for (c in channels) c.close()
+            for (f in files) f.delete()
+        }
+    }
+
+    /**
+     * Проход слоя t с хранением классов: (1) классы окон слоя t − 1 — ровно по местам блока, классы слоёв ниже читаются из
+     * файлов (а не пересчитываются с запасом слева); записываются в файл слоя t − 1; (2) после всех блоков — куски слоя t по
+     * классам слоя t − 1 из файла (с запасом на ширину окна). Класс окна зависит только от текста окна и классов окон ниже,
+     * поэтому итог тот же, что у [streamPass].
+     */
+    private fun streamPassStored(pool: java.util.concurrent.ExecutorService, threads: Int, source: SymbolSource, total: Long, t: Int, count: Boolean,
+                                 block: Int, store: ClassStore, sieveBits: Int = 0): PassResult {
+        val blocks = (total + block - 1) / block
+        var exact = 0L
+        var nearN = 0L
+        var none = 0L
+        if (t >= 1) {
+            val u = t - 1
+            val lenU = sizeL[u]
+            val next = AtomicLong(0)
+            val tasks = (0 until threads).map {
+                pool.submit(Callable {
+                    val scan = Scan()
+                    val buf = IntArray(4096)
+                    val c = LongArray(3)
+                    while (true) {
+                        val b = next.getAndIncrement()
+                        if (b >= blocks) break
+                        val b0 = b * block
+                        val b1 = min(total, b0 + block)
+                        val x0 = max(0L, b0 - (lenU - 1))
+                        val len = (b1 - x0).toInt()
+                        val txt = IntArray(len)
+                        source.read(x0, txt, 0, len)
+                        val rows = ArrayList<IntArray>(u + 2)
+                        rows.add(IntArray(len) { val ch = txt[it]; if (used[ch] >= k) ch else -1 })
+                        for (r in 0 until u) { val row = IntArray(len); store.read(r, x0, row, 0, len); rows.add(row) }
+                        val row = IntArray(len) { -1 }
+                        rows.add(row)
+                        val q0 = max((b0 - x0).toInt(), (lenU - 1 - x0).toInt().coerceAtLeast(0))
+                        for (q in q0 until len) {
+                            val cc = partsOf(rows, u, q - lenU + 1, q + 1, buf)
+                            val id = if (cc >= 0) find(buf, cc, lenU) else -1
+                            if (id >= 0) { row[q] = id; c[0]++; continue }
+                            scan.nearest(u, q - lenU + 1, q + 1, lenU, rows, txt)
+                            row[q] = scan.nearId
+                            if (scan.nearId >= 0) c[1]++ else c[2]++
+                        }
+                        val o = (b0 - x0).toInt()
+                        store.write(u, b0, row, o, (b1 - b0).toInt())
+                    }
+                    c
+                })
+            }
+            for (f in tasks) { val c = f.get(); exact += c[0]; nearN += c[1]; none += c[2] }
+        }
+        if (!count) return PassResult(null, exact, nearN, none)
+        val lenL = sizeL[t]
+        val sz = CS[t]
+        val lenC = wL[t]
+        val h = if (lenC >= 2) (lenC - 1) shr 1 else 0
+        val mL = if (fast) 2 else M[t]
+        val mC = if (fast) 2 else MC[t]
+        // Куски блока b (окна L, затем C): visit(части, число частей, C ли, место).
+        fun chunksOf(b: Long, buf: IntArray, visit: (IntArray, Int, Int, Long) -> Unit) {
+            val b0 = b * block
+            val b1 = min(total, b0 + block)
+            val x0 = max(0L, b0 - lenL)
+            val x1 = min(total, b1 + h)
+            val len = (x1 - x0).toInt()
+            val row = IntArray(len)
+            if (t == 0) {
+                val txt = IntArray(len)
+                source.read(x0, txt, 0, len)
+                for (i in 0 until len) { val ch = txt[i]; row[i] = if (used[ch] >= k) ch else -1 }
+            } else store.read(t - 1, x0, row, 0, len)
+            val rows = ArrayList<IntArray>(t + 1)
+            for (r in 0 until t) rows.add(IntArray(0))
+            rows.add(row)
+            for (g in max(b0, (lenL - 1).toLong()) until b1) {
+                val q = (g - x0).toInt()
+                if (fast) {
+                    val p0 = row[q - lenL + sz]
+                    val p1 = row[q]
+                    if (p0 < 0 || p1 < 0) continue
+                    buf[0] = p0; buf[1] = p1
+                    visit(buf, 2, 0, g)
+                } else {
+                    val c = partsOf(rows, t, q - lenL + 1, q + 1, buf)
+                    if (c < 0) continue
+                    check(c == mL)
+                    visit(buf, mL, 0, g)
+                }
+            }
+            if (lenC >= 2) {
+                for (g in max(b0, h.toLong()) until min(b1, total - h)) {
+                    val q = (g - x0).toInt()
+                    if (fast) {
+                        val p0 = row[q - h + sz - 1]
+                        val p1 = row[q + h]
+                        if (p0 < 0 || p1 < 0) continue
+                        buf[0] = p0; buf[1] = p1
+                        visit(buf, 2, 1, g)
+                    } else {
+                        val c = partsOf(rows, t, q - h, q + h + 1, buf)
+                        if (c < 0) continue
+                        check(c == mC)
+                        visit(buf, mC, 1, g)
+                    }
+                }
+            }
+        }
+        // Сито: сначала все куски слоя — в счётчики постоянного размера; в таблицу — только куски, у которых все счётчики
+        // не меньше k (счётчик только завышает, поэтому ни один кусок, встреченный k раз, не теряется).
+        val sieve = if (sieveBits > 0) Sieve(sieveBits, k) else null
+        if (sieve != null) {
+            val next0 = AtomicLong(0)
+            val sieveTasks = (0 until threads).map {
+                pool.submit {
+                    val buf = IntArray(4096)
+                    while (true) {
+                        val b = next0.getAndIncrement()
+                        if (b >= blocks) break
+                        chunksOf(b, buf) { bf, m, f, _ -> sieve.add(chunkHash(bf, m, f)) }
+                    }
+                }
+            }
+            for (f in sieveTasks) f.get()
+            heapReport("слой $t, сито заполнено", listOf("сито" to sieve.bytes()))
+        }
+        val next = AtomicLong(0)
+        val merged = CandTable(S)
+        val tasks = (0 until threads).map {
+            pool.submit(Callable {
+                var table = CandTable(S)
+                val buf = IntArray(4096)
+                while (true) {
+                    val b = next.getAndIncrement()
+                    if (b >= blocks) break
+                    chunksOf(b, buf) { bf, m, f, g -> if (sieve == null || sieve.passes(chunkHash(bf, m, f))) table.add(bf, 0, m, f, g, 1) }
+                    // таблица потока — в общую, как только набралось TABLE_FLUSH кусков (порядок вливания не важен)
+                    if (table.size >= TABLE_FLUSH) { val full = table; table = CandTable(S); synchronized(merged) { merged.addAll(full) } }
+                }
+                synchronized(merged) { merged.addAll(table) }
+            })
+        }
+        for (f in tasks) f.get()
+        return PassResult(merged, exact, nearN, none)
     }
 
     /** Целые по первой и по последней части — самые частые первыми; узлы from … N − 1. */
@@ -1166,7 +1724,91 @@ class ChunksMemory {
      * Поиск без таблицы: ctx — номера символов куска текста (−1 — символ не из обучения), offset — его место в тексте,
      * sides — по сторонам места окон [начало, конец) снизу вверх. Классы окон L куска — как при обучении.
      */
-    fun query(ctx: IntArray, offset: Int, sides: List<List<IntArray>>): ChunksAnswer {
+    /**
+     * Ленивые классы окон запроса: класс окна слоя t, кончающегося в q, считается при первом обращении (части — так же
+     * лениво, затем узел частей, иначе ближайший) и запоминается. Значения — те же, что при расчёте всех окон по слоям: класс
+     * окна зависит только от текста окна и классов окон ниже; пока окно считается, его класс читается как −1 (как при
+     * расчёте по слоям, где оно ещё не посчитано). У каждого слоя — свой счёт близости (вложенные расчёты не трогают
+     * счётчики внешнего). checks — проверки только посчитанных окон.
+     */
+    inner class LazyRows(private val ctx: IntArray, val rows: List<IntArray>, private val sims: List<FloatArray>,
+                         private val known: ((Int, Int) -> Int)? = null) {
+        private val scans = Array(maxTier + 1) { Scan().also { sc -> sc.lazy = this } }
+        private val bufs = Array(maxTier + 1) { IntArray(4096) }
+        var checks = 0
+        /** Время вложенных расчётов (для разбора по слоям). */
+        var childNs = 0L
+
+        /** Класс окна слоя t, кончающегося в q (готовый — из known, если оно его знает). */
+        fun at(t: Int, q: Int): Int {
+            val v = rows[t + 1][q]
+            if (v != UNKNOWN) return v
+            if (known != null) {
+                val c = known.invoke(t, q)
+                if (c != UNKNOWN) { rows[t + 1][q] = c; if (QTIMING) LazyStats.known[t]++; return c }
+            }
+            return compute(t, q)
+        }
+
+        /** Класс окна ответа и его близость: близость готового класса не известна — окно считается. */
+        fun answer(t: Int, q: Int): Int {
+            val v = rows[t + 1][q]
+            return if (v != UNKNOWN && !sims[t][q].isNaN()) v else compute(t, q)
+        }
+
+        /** Классы частей окна [s, e) слоя t → buf; −1 — у какой-то части класса нет (дальше части не считаются). */
+        fun partsOf(t: Int, s: Int, e: Int, buf: IntArray): Int {
+            val sz = if (t == 0) 1 else sizeL[t - 1]
+            var m = 0
+            var p = s + sz - 1
+            while (true) {
+                val id = if (t == 0) rows[0][p] else at(t - 1, p)
+                if (id < 0) return -1
+                buf[m++] = id
+                if (p >= e - 1) break
+                p = min(p + sz, e - 1)
+            }
+            return m
+        }
+
+        private fun compute(t: Int, q: Int): Int {
+            if (!QTIMING) return computeInner(t, q)
+            val start = System.nanoTime()
+            val saved = childNs
+            childNs = 0L
+            val r = computeInner(t, q)
+            val el = System.nanoTime() - start
+            LazyStats.ns[t] += el - childNs
+            childNs = saved + el
+            return r
+        }
+
+        private fun computeInner(t: Int, q: Int): Int {
+            val row = rows[t + 1]
+            val ln = sizeL[t]
+            row[q] = -1
+            if (q < ln - 1) { sims[t][q] = 0f; return -1 }
+            val s = q - ln + 1
+            val buf = bufs[t]
+            val c = partsOf(t, s, q + 1, buf)
+            val id = if (c >= 0) find(buf, c, ln) else -1
+            if (QTIMING) LazyStats.computed[t]++
+            if (id >= 0) { row[q] = id; sims[t][q] = 1f; checks++; if (QTIMING) LazyStats.exact[t]++; return id }
+            val sc = scans[t]
+            sc.nearest(t, s, q + 1, ln, rows, ctx)
+            row[q] = sc.nearId; sims[t][q] = sc.nearSim.toFloat(); checks += sc.nearChecks
+            if (QTIMING) { LazyStats.near[t]++; LazyStats.steps[t] += sc.nearChecks }
+            return sc.nearId
+        }
+    }
+
+    /**
+     * Поиск: классы окон контекста по слоям, затем ответы окон позиции. lazy — классы только тех окон, от которых зависит
+     * ответ ([LazyRows]): ответ тот же (узлы, близость, проверки каждого окна), меньше только общее число проверок (checks).
+     * known(t, q) — готовый класс окна слоя t, кончающегося в q (или UNKNOWN): например, класс того же окна текста при
+     * обучении — он тот же, что при поиске (класс окна зависит только от текста окна); окна ответа считаются всегда.
+     */
+    fun query(ctx: IntArray, offset: Int, sides: List<List<IntArray>>, lazy: Boolean = false, known: ((Int, Int) -> Int)? = null): ChunksAnswer {
         val m = ctx.size
         val letters = IntArray(m)
         for (q in 0 until m) { val c = ctx[q]; letters[q] = if (c >= 0 && c < A && used[c] >= k) c else -1 }
@@ -1176,18 +1818,29 @@ class ChunksMemory {
         val buf = IntArray(4096)
         val scan = Scan()
         var checksTotal = 0
-        for (t in 0..maxTier) {
+        var lz: LazyRows? = null
+        if (lazy) {
+            for (t in 0..maxTier) { rows.add(IntArray(m) { UNKNOWN }); sims.add(FloatArray(m) { Float.NaN }) }
+            lz = LazyRows(ctx, rows, sims, known)
+            scan.lazy = lz
+        }
+        if (!lazy) for (t in 0..maxTier) {
             val ln = sizeL[t]
             val row = IntArray(m) { -1 }
             val sim = FloatArray(m)
             rows.add(row); sims.add(sim)
+            val q0 = System.nanoTime()
+            var nExact = 0; var nNear = 0; var nChecks = 0L
             for (q in ln - 1 until m) {
                 val c = partsOf(rows, t, q - ln + 1, q + 1, buf)
                 val id = if (c >= 0) find(buf, c, ln) else -1
-                if (id >= 0) { row[q] = id; sim[q] = 1f; checksTotal++; continue }
+                if (id >= 0) { row[q] = id; sim[q] = 1f; checksTotal++; nExact++; continue }
                 scan.nearest(t, q - ln + 1, q + 1, ln, rows, ctx)
                 row[q] = scan.nearId; sim[q] = scan.nearSim.toFloat(); checksTotal += scan.nearChecks
+                nNear++; nChecks += scan.nearChecks
             }
+            if (QTIMING) System.err.println(String.format("запрос, слой %d: %.1f мс, мест %d, точно %d, ближайший %d, шагов %d",
+                t, (System.nanoTime() - q0) / 1e6, max(0, m - ln + 1), nExact, nNear, nChecks))
         }
         val results = sides.map { list ->
             list.map { w ->
@@ -1204,14 +1857,18 @@ class ChunksMemory {
                 val t = tierOfLen(ln)
                 if (t > maxTier) return@map WindowAnswer(-1, 0.0, false, 0)
                 if (ln == sizeL[t]) {
-                    val id = rows[t + 1][e - 1]
+                    val id = lz?.answer(t, e - 1) ?: rows[t + 1][e - 1]
                     val v = sims[t][e - 1]
                     return@map WindowAnswer(id, v.toDouble(), id >= 0 && v == 1f, 1)
                 }
-                val c = partsOf(rows, t, s, e, buf)
+                val c = lz?.partsOf(t, s, e, buf) ?: partsOf(rows, t, s, e, buf)
                 val id = if (c >= 0) find(buf, c, ln) else -1
                 if (id >= 0) return@map WindowAnswer(id, 1.0, true, 1)
+                val a0 = if (QTIMING && lz != null) { lz.childNs = 0L; System.nanoTime() } else 0L
                 scan.nearest(t, s, e, ln, rows, ctx)
+                if (QTIMING && lz != null) {
+                    LazyStats.ansNs[t] += System.nanoTime() - a0 - lz.childNs; LazyStats.ansNear[t]++; LazyStats.ansSteps[t] += scan.nearChecks
+                }
                 checksTotal += scan.nearChecks
                 WindowAnswer(scan.nearId, scan.nearSim, false, scan.nearChecks)
             }
@@ -1237,7 +1894,7 @@ class ChunksMemory {
         )
         for (list in results) for (r in list) if (r.id >= 0 && (r.exact || r.cos >= TAU) && !shown.containsKey(r.id)) shown[r.id] = info(r.id)
         for (x in ArrayList(shown.values)) for (p in x["parts"] as IntArray) if (!shown.containsKey(p)) shown[p] = info(p)
-        return ChunksAnswer(results, ArrayList(shown.values), checksTotal)
+        return ChunksAnswer(results, ArrayList(shown.values), checksTotal + (lz?.checks ?: 0))
     }
 
     /** Кусок узла по буквам (первые limit): часть j начинается в min(j · длина части, длина − длина части). */

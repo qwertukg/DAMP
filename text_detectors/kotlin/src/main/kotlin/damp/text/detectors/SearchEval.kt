@@ -12,7 +12,8 @@ import kotlin.math.sqrt
 // узел (узлы наборов — с весом наборов). top1 — верное место похоже больше всех (при равенстве — доля), near2 — самое
 // похожее не дальше 2 от верного. Случайные числа, порядок мест и опечаток — те же, что у search_eval.js.
 
-class SearchEval(raw: String, private val tau: Double? = null, private val near: Int? = null, compact: Boolean = false, merge: Int = 80) {
+class SearchEval(raw: String, private val tau: Double? = null, private val near: Int? = null, compact: Boolean = false, merge: Int = 80,
+                 private val plain: Boolean = false) {
     private val TAU = 0.8
     private val text: IntArray
     private val symbols: List<String>
@@ -36,7 +37,8 @@ class SearchEval(raw: String, private val tau: Double? = null, private val near:
         widths = automaticWidths(n)
         ranges = rangesOf(widths)
         val t0 = System.nanoTime()
-        built = memory.build(text.copyOf(), symbols, ranges, 2, tau, near, merge = merge)
+        // Классы окон обучения хранятся: при поиске окна, не задетые правкой, берут класс оттуда (он тот же).
+        built = memory.build(text.copyOf(), symbols, ranges, 2, tau, near, keepClasses = !plain && !compact, merge = merge)
         buildSeconds = (System.nanoTime() - t0) / 1e9
         compactMemory = if (compact) memory.compact() else null
     }
@@ -51,8 +53,8 @@ class SearchEval(raw: String, private val tau: Double? = null, private val near:
 
     /** Текст с правкой: символы [p, q) заменены на patch. */
     inner class Patched(val p: Int, val q: Int, val patch: IntArray) {
-        private val len = patch.size
-        private val shift = q - p - len
+        val len = patch.size
+        val shift = q - p - len
         val size = n - (q - p) + len
         fun at(k: Int): Int = if (k < p) text[k] else if (k < p + len) patch[k - p] else text[k + shift]
         fun letters(s: Int, e: Int): IntArray {
@@ -115,7 +117,18 @@ class SearchEval(raw: String, private val tau: Double? = null, private val near:
             keep
         }
         val q0 = System.nanoTime()
-        val answer = compactMemory?.query(ctx, lo, spans, t.at(i), setSides) ?: memory.query(ctx, lo, spans, t.at(i), setSides)
+        // Классы окон — лениво (только те, от которых зависит ответ); окна, не задетые правкой, — готовые классы обучения
+        // (класс окна зависит только от его текста): узлы и близость те же, мера та же до знака. plain — все окна заново.
+        val kept = memory.chunks.keptRows
+        val known: ((Int, Int) -> Int)? = if (kept == null) null else { tier: Int, x: Int ->
+            if (tier + 1 >= kept.size) UNKNOWN else {
+                val b = lo + x
+                val a = b - widths[tier]
+                if (b < t.p) kept[tier + 1][b] else if (a >= t.p + t.len) kept[tier + 1][b + t.shift] else UNKNOWN
+            }
+        }
+        val answer = compactMemory?.query(ctx, lo, spans, t.at(i), setSides)
+            ?: memory.query(ctx, lo, spans, t.at(i), setSides, lazy = !plain, known = known)
         queryNanos += System.nanoTime() - q0; queries++
         for (list in answer.chunks.results) for (r in list) if (r.id >= 0 && (r.exact || r.cos >= TAU)) {
             val key = r.id.toLong()

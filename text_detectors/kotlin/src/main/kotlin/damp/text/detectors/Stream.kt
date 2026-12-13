@@ -30,6 +30,28 @@ class ArraySource(private val text: IntArray) : SymbolSource {
     override fun read(from: Long, dst: IntArray, off: Int, len: Int) { text.copyInto(dst, off, from.toInt(), from.toInt() + len) }
 }
 
+/** Первые n номеров другого источника (кусок большого файла номеров). */
+class PrefixSource(private val source: SymbolSource, override val n: Long) : SymbolSource {
+    override fun read(from: Long, dst: IntArray, off: Int, len: Int) {
+        require(from + len <= n) { "чтение за концом куска" }
+        source.read(from, dst, off, len)
+    }
+}
+
+/** Сколько раз встречен каждый символ в первых n номерах (alphabet — число символов). */
+fun countSymbols(source: SymbolSource, alphabet: Int): LongArray {
+    val counts = LongArray(alphabet)
+    val buf = IntArray(1 shl 16)
+    var pos = 0L
+    while (pos < source.n) {
+        val len = minOf(buf.size.toLong(), source.n - pos).toInt()
+        source.read(pos, buf, 0, len)
+        for (i in 0 until len) counts[buf[i]]++
+        pos += len
+    }
+    return counts
+}
+
 /** Последовательное чтение с места pos (буфер на block номеров). */
 class Cursor(private val source: SymbolSource, private var pos: Long, private val block: Int = 1 shl 15) {
     private val buf = IntArray(block)

@@ -1,6 +1,7 @@
 package damp.text.detectors
 
 import java.io.File
+import kotlin.math.max
 import kotlin.system.exitProcess
 
 // Команды (java -jar build/libs/text-detectors.jar <команда> …):
@@ -14,6 +15,8 @@ import kotlin.system.exitProcess
 //           согласие поиска с обучением: класс окна L при поиске = класс при обучении
 //   speed-check --file <текст> [--normalise] [--from a --to b] [--widths …] [--k 2] [--merge 80] [--positions 100] --out <итог.json>
 //           быстрое обучение (несколько потоков, близкие — по таблице, наборы одновременно) = прямое: числа, массивы, классы, ответы
+//   lazy-check --file <текст> [--normalise] [--from a --to b] [--widths …] [--k 2] [--merge 80] [--positions 100] --out <итог.json>
+//           ленивые классы окон поиска (только нужные ответу) = расчёт всех окон контекста: ответы мест те же; время на место
 //   serve   [--port 8780] [--page <страница.html>] [--book <книга.txt>]
 //           сервер страницы detectors-encoding-27.html (страница — только рисунок; расчёты — здесь, см. Server.kt)
 //           нечёткий поиск места (как text_detectors/tools/search_eval.js, вид combo)
@@ -21,9 +24,9 @@ import kotlin.system.exitProcess
 //           время обучения (куски и наборы), узлы, память
 //   encode  --in <текст или -> [--normalise] --out <имя>
 //           текст → файл номеров <имя>.ids + <имя>.json (потоком; для потокового обучения)
-//   train   --ids <имя> [--widths auto|…] [--k 2] [--tau x] [--near n] [--threads 10] [--block 65536]
+//   train   --ids <имя> [--widths auto|…] [--k 2] [--tau x] [--near n] [--threads 10] [--block 65536] [--store <папка> [--sieve 26]]
 //           потоковое обучение по файлу номеров: куски — проходами по слоям в несколько потоков, наборы — одним проходом
-//   stream-check --file <текст> [--normalise] [--from a --to b] [--widths …] [--k 2] [--tau x] [--near n] [--threads 10]
+//   stream-check --file <текст> [--normalise] [--from a --to b] [--widths …] [--k 2] [--tau x] [--near n] [--threads 10] [--store] [--sieve 26]
 //           [--block 65536] [--positions 100] --out <итог.json>
 //           сверка: потоковое обучение (через файл номеров) = обычное — числа, массивы обеих памятей, ответы; с --normalise
 //           без куска — ещё и файл номеров из исходного текста = normalise() всего текста
@@ -104,7 +107,7 @@ private fun report(args: Args) {
 
 private fun evaluate(args: Args) {
     val raw = File(args.need("book")).readText(Charsets.UTF_8)
-    val e = SearchEval(raw, args.double("tau"), args.int("near"), args.flag("compact"), args.int("merge") ?: 80)
+    val e = SearchEval(raw, args.double("tau"), args.int("near"), args.flag("compact"), args.int("merge") ?: 80, args.flag("plain"))
     args.int("seed")?.let { e.seed = it }
     val result = e.run(args.int("places") ?: 300, args.int("D") ?: 32, args.int("R") ?: 5000)
     val withMerge = LinkedHashMap(result).apply {
@@ -117,7 +120,33 @@ private fun evaluate(args: Args) {
         100 * (result["top1"] as Double), 100 * (result["near2"] as Double), e.buildSeconds, result["msPerQuery"] as Double, result["seconds"] as Double))
 }
 
+/** Обычное обучение по куску файла номеров (--ids, --to): время, узлы, память (без строк символов — для больших кусков). */
+private fun profileIds(args: Args) {
+    IdsFile(File(args.need("ids"))).use { whole ->
+        val n = minOf(args.str("to")?.toLong() ?: whole.n, whole.n)
+        require(n <= Int.MAX_VALUE) { "кусок больше Int" }
+        val text = IntArray(n.toInt())
+        var pos = 0
+        while (pos < n) { val len = minOf(1 shl 20, (n - pos).toInt()); whole.read(pos.toLong(), text, pos, len); pos += len }
+        val widths = automaticWidths(text.size)
+        val memory = DetectorsMemory()
+        val t0 = System.nanoTime()
+        val built = memory.build(text, whole.symbols, rangesOf(widths), args.int("k") ?: 2, merge = args.int("merge") ?: 80)
+        val sec = (System.nanoTime() - t0) / 1e9
+        val sets = (built["sets"] as Map<*, *>?)?.get("nodes") as Int? ?: 0
+        val compact = memory.chunks.compact(false)
+        val out = linkedMapOf("chars" to n, "seconds" to sec, "nodes" to built["nodes"], "sets" to sets, "maxTier" to built["maxTier"],
+            "merged" to memory.chunks.perTier.map { it.merged }, "candidates" to built["candidates"],
+            "perTier" to memory.chunks.perTier.map { linkedMapOf("width" to it.width, "candidates" to it.candidates, "keptL" to it.keptL, "keptC" to it.keptC) },
+            "MB" to Math.round((memory.chunks.bytes() + memory.sets.bytes()) / 104857.6) / 10.0,
+            "compactMB" to Math.round((compact.bytes + memory.sets.bytes()) / 104857.6) / 10.0)
+        System.err.println(Json.string(out))
+        args.str("out")?.let { Json.write(out, File(it)) }
+    }
+}
+
 private fun profile(args: Args) {
+    if (args.str("ids") != null) { profileIds(args); return }
     val t = Text(readText(args.need("book"), true, args.int("from"), args.int("to")))
     val widths = automaticWidths(t.n)
     val ranges = rangesOf(widths)
@@ -153,20 +182,23 @@ private fun encode(args: Args) {
 }
 
 private fun train(args: Args) {
-    IdsFile(File(args.need("ids"))).use { ids ->
+    IdsFile(File(args.need("ids"))).use { whole ->
+        // --to — только первые столько символов файла
+        val ids: SymbolSource = args.str("to")?.toLong()?.let { PrefixSource(whole, minOf(it, whole.n)) } ?: whole
+        val counts = if (ids === whole) whole.counts else countSymbols(ids, whole.symbols.size)
         val spec = args.str("widths") ?: "auto"
         val widths = if (spec == "auto") automaticWidths(minOf(ids.n, Int.MAX_VALUE.toLong()).toInt()) else parseWidths(spec)!!
         val memory = DetectorsMemory()
         val t0 = System.nanoTime()
-        val built = memory.buildStream(ids, ids.symbols, ids.counts, rangesOf(widths), args.int("k") ?: 2, args.double("tau"), args.int("near"),
+        val built = memory.buildStream(ids, whole.symbols, counts, rangesOf(widths), args.int("k") ?: 2, args.double("tau"), args.int("near"),
             args.int("threads") ?: maxOf(1, Runtime.getRuntime().availableProcessors() - 2), args.int("block") ?: (1 shl 16), { System.err.println(it) },
-            args.int("merge") ?: 80)
+            args.int("merge") ?: 80, args.str("store")?.let { File(it) }, args.int("sieve") ?: 0)
         val rt = Runtime.getRuntime()
         System.gc()
         System.err.println(String.format("обучение %.1f с · кусков %,d, наборов %,d · массивы %.0f МБ, куча %.0f МБ", (System.nanoTime() - t0) / 1e9,
             built["nodes"] as Int, ((built["sets"] as Map<*, *>?)?.get("nodes") as Int?) ?: 0,
             (memory.chunks.bytes() + memory.sets.bytes()) / 1048576.0, (rt.totalMemory() - rt.freeMemory()) / 1048576.0))
-        args.str("out")?.let { Json.write(built, File(it)) }
+        args.str("out")?.let { Json.write(LinkedHashMap(built).apply { put("seconds", (System.nanoTime() - t0) / 1e9) }, File(it)) }
     }
 }
 
@@ -213,12 +245,18 @@ private fun streamCheck(args: Args) {
         IdsFile(base).use { ids ->
             check(ids.symbols == t.symbols)
             stream.buildStream(ids, ids.symbols, ids.counts, ranges, k, tau, near,
-                args.int("threads") ?: maxOf(1, Runtime.getRuntime().availableProcessors() - 2), args.int("block") ?: (1 shl 16), { messages.add(it) }, merge)
+                args.int("threads") ?: maxOf(1, Runtime.getRuntime().availableProcessors() - 2), args.int("block") ?: (1 shl 16), { messages.add(it) }, merge,
+                if (args.flag("store") || args.int("sieve") != null) File(work, "classes") else null, args.int("sieve") ?: 0)
         }
         val t2 = System.nanoTime()
         out["seconds"] = linkedMapOf("build" to (t1 - t0) / 1e9, "stream" to (t2 - t1) / 1e9)
         out["passes"] = messages
-        val builtSame = Json.string(direct.built) == Json.string(stream.built)
+        // Сито не знает, сколько было разных кусков (в таблицу попадают только прошедшие его): это число не сверяется.
+        fun plain(b: Map<String, Any?>): String = if (args.int("sieve") == null) Json.string(b) else Json.string(LinkedHashMap(b).apply {
+            remove("candidates"); remove("forgotten")
+            put("perTier", (b["perTier"] as List<*>).map { LinkedHashMap(it as Map<*, *>).apply { remove("candidates") } })
+        })
+        val builtSame = plain(direct.built) == plain(stream.built)
         if (!builtSame) problems.add("числа обучения")
         val dumpA = direct.dump(false)
         val dumpB = stream.dump(false)
@@ -429,6 +467,61 @@ private fun speedCheck(args: Args) {
     System.err.println((if (problems.isEmpty()) "совпало" else "РАЗНИЦА: $problems") + String.format(" · прямое %.1f с, быстрое %.1f с", (t1 - t0) / 1e9, (t2 - t1) / 1e9))
 }
 
+/**
+ * Ленивые классы окон поиска (query(lazy = true)) = расчёт всех окон контекста по слоям: ответ каждого места — узлы,
+ * близость, точное ли, проверки каждого окна, узлы рисунка, ответ наборов — тот же; меньше только общее число проверок.
+ */
+private fun lazyCheck(args: Args) {
+    val t = Text(readText(args.need("file"), args.flag("normalise"), args.int("from"), args.int("to")))
+    val spec = args.str("widths") ?: "auto"
+    val widths = if (spec == "auto") automaticWidths(t.n) else parseWidths(spec)!!
+    val ranges = rangesOf(widths)
+    val memory = DetectorsMemory()
+    val trained = args.flag("trained")  // ленивый поиск с готовыми классами окон обучения
+    memory.build(t.text.copyOf(), t.symbols, ranges, args.int("k") ?: 2, args.double("tau"), args.int("near"), trained, args.int("merge") ?: 80)
+    val count = args.int("positions") ?: 100
+    val onlyLazy = args.flag("only-lazy")  // без расчёта всех окон (для разбора времени)
+    var answers = 0
+    var differ = 0
+    var eagerNs = 0L
+    var lazyNs = 0L
+    var eagerChecks = 0L
+    var lazyChecks = 0L
+    fun same(a: DetectorsAnswer): String = Json.string(LinkedHashMap(a.json()).apply { remove("checks") })
+    for (r in 0 until count) {
+        if (t.n == 0) break
+        val i = Math.floor((r + 0.5) * t.n / count).toInt()
+        val windows = windowsAt(t, widths, ranges, i)
+        val t0 = System.nanoTime()
+        val a = if (onlyLazy) null else queryAt(memory, t, widths, ranges, i, windows)
+        val t1 = System.nanoTime()
+        val b = queryAt(memory, t, widths, ranges, i, windows, lazy = true, trained = trained)
+        val t2 = System.nanoTime()
+        eagerNs += t1 - t0; lazyNs += t2 - t1
+        eagerChecks += a?.chunks?.checks ?: 0; lazyChecks += b.chunks.checks
+        answers++
+        if (a != null && same(a) != same(b)) differ++
+    }
+    if (LazyStats.enabled) {
+        // Разбор по слоям: окна, посчитанные лениво (классы окон ниже), и окна самого места (ближайший у окон не длины слоя).
+        System.err.println("разбор ленивого поиска на $answers мест (на место):")
+        for (tt in 0 until widths.size) {
+            val c = LazyStats.computed[tt]; val an = LazyStats.ansNear[tt]
+            if (c == 0L && an == 0L) continue
+            System.err.println(String.format("слой %2d (ширина %6d): готовых %,9.0f, окон %,10.0f (точно %,9.0f, ближайший %,9.0f), шагов %,12.0f, %8.1f мс · окна места: ближайший %4.1f, шагов %,10.0f, %7.1f мс",
+                tt, widths[tt], LazyStats.known[tt].toDouble() / answers, c.toDouble() / answers, LazyStats.exact[tt].toDouble() / answers, LazyStats.near[tt].toDouble() / answers,
+                LazyStats.steps[tt].toDouble() / answers, LazyStats.ns[tt] / 1e6 / answers,
+                an.toDouble() / answers, LazyStats.ansSteps[tt].toDouble() / answers, LazyStats.ansNs[tt] / 1e6 / answers))
+        }
+    }
+    val out = linkedMapOf("ok" to (differ == 0), "answers" to answers, "differ" to differ,
+        "msPerQuery" to linkedMapOf("all" to eagerNs / 1e6 / max(1, answers), "lazy" to lazyNs / 1e6 / max(1, answers)),
+        "checks" to linkedMapOf("all" to eagerChecks, "lazy" to lazyChecks))
+    Json.write(out, File(args.need("out")))
+    System.err.println((if (differ == 0) "совпало" else "РАЗНИЦА: $differ из $answers") +
+        String.format(" · на место: все окна %.1f мс, лениво %.2f мс", eagerNs / 1e6 / max(1, answers), lazyNs / 1e6 / max(1, answers)))
+}
+
 fun main(raw: Array<String>) {
     val args = Args(raw)
     when (args.command) {
@@ -442,6 +535,7 @@ fun main(raw: Array<String>) {
         "growth" -> growth(args)
         "classes-check" -> classesCheck(args)
         "speed-check" -> speedCheck(args)
+        "lazy-check" -> lazyCheck(args)
         "serve" -> {
             // По умолчанию — страница и книга рядом с jar: text_detectors/kotlin/build/libs/… → text_detectors/…, data/…
             val home = File(Args::class.java.protectionDomain.codeSource.location.toURI()).parentFile.parentFile.parentFile.parentFile

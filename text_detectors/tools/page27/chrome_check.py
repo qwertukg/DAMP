@@ -1,5 +1,5 @@
-"""Страница 27 в Chrome через сервер на Kotlin: открытие с «Войной и миром» до готовой памяти, ответ на одну позицию
-(буква в слове «французск…»), ошибки страницы, снимки страницы и графа.
+"""Страница 27 в Chrome через сервер на Kotlin: открытие с рассказом по умолчанию до готовой памяти, ответ на одну позицию
+(буква в слове «колёса»), ошибки страницы, снимки страницы и графа.
 
     python tools/page27/chrome_check.py <адрес сервера> <снимок-страницы.png> [<снимок-графа.png>]
 
@@ -20,10 +20,10 @@ with sync_playwright() as p:
     page.on("pageerror", lambda e: errors.append(str(e)))
     t0 = time.time()
     page.goto(base + "/")
-    page.wait_for_function("n > 1000000 && mem.state==='ready' && view && view.answer", timeout=180000)
-    print("открытие, книга и память", round(time.time() - t0, 1), "с")
+    page.wait_for_function("n > 5000 && mem.state==='ready' && view && view.answer", timeout=180000)
+    print("открытие, рассказ и память", round(time.time() - t0, 1), "с")
     print(page.inner_text("#memory-info"))
-    i = page.evaluate("chars.slice(100000, 100400).join('').indexOf('французск') + 100004")
+    i = page.evaluate("chars.join('').indexOf('колёса', 4000) + 2")  # буква в слове «колёса» рассказа по умолчанию
     t1 = time.time()
     page.evaluate(f"select({i})")
     page.wait_for_function(f"view && view.pos === {i} && view.answer", timeout=20000)
