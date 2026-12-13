@@ -194,6 +194,15 @@ class KotlinPortTest(unittest.TestCase):
         self.stream_check("b30-flush", *piece, "--block", "1000", env=flush)
         self.stream_check("b30-store-flush", *piece, "--block", "1000", "--store", env=flush)
         self.stream_check("b30-sieve-flush", *piece, "--k", "3", "--block", "777", "--sieve", "12", env=flush)
+        # Бюджет ёмкости (--budget): самые частые куски слоя; с ситом — порог допуска по оценкам и повтор при нехватке
+        # (запас 0.2 — повторы почти на каждом слое). Тот же итог, что у обычного обучения с тем же бюджетом.
+        self.stream_check("b30-budget", *piece, "--block", "1000", "--budget", "500")
+        self.stream_check("b30-budget-sieve", *piece, "--block", "1000", "--budget", "500", "--sieve", "10")
+        self.stream_check("b30-budget-retry", *piece, "--block", "1000", "--budget", "500", "--sieve", "10",
+                          env={"DETECTORS_BUDGET_MARGIN": "0.2"})
+        self.stream_check("b30-k3-budget-sieve", *piece, "--k", "3", "--block", "777", "--budget", "300", "--sieve", "12")
+        self.stream_check("long-budget-sieve", "--file", str(self.long), "--normalise", "--positions", "60", "--block", "4096",
+                          "--budget", "3000", "--sieve", "14")
         self.stream_check("b30-08-64", *piece, "--tau", "0.8", "--near", "64", "--block", "4096")
         self.stream_check("b30-k3", *piece, "--k", "3", "--block", "1000")
         for widths in ["1 5 17", "3 9"]:
@@ -303,6 +312,7 @@ class KotlinPortTest(unittest.TestCase):
                       ("b30", piece), ("b30-k3", piece + ["--k", "3"]), ("b30-w", piece + ["--widths", "1 5 17"]),
                       ("b30-w2", piece + ["--widths", "3 9"]), ("b30-08", piece + ["--tau", "0.8", "--near", "64"]),
                       ("b30-m0", piece + ["--merge", "0"]), ("b30-m1", piece + ["--merge", "1"]), ("b30-m75", piece + ["--merge", "75"]),
+                      ("b30-budget", piece + ["--budget", "500"]),
                       ("b200", ["--file", str(BOOK), "--normalise", "--from", "500000", "--to", "700000"])]
             if os.environ.get("DAMP_DETECTORS_FULL") == "1":
                 cases.append(("book", ["--file", str(BOOK), "--normalise", "--positions", "200"]))

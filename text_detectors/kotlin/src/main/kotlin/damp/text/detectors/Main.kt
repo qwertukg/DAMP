@@ -8,7 +8,7 @@ import kotlin.system.exitProcess
 //   report  --file <текст> [--normalise] [--from a --to b] [--widths auto|"1 5 17"] [--k 2] [--tau x] [--near n]
 //           [--positions 40] [--keep-classes] [--dump] --out <отчёт.json>
 //           память и ответы на позиции — для сверки с JavaScript (text_detectors/kotlin/compare/js_report.js, те же ключи)
-//   eval    --book <книга> [--places 300] [--D 32] [--R 5000] [--tau x] [--near n] [--compact] [--merge 1|2] --out <замер.json>
+//   eval    --book <книга> [--places 300] [--D 32] [--R 5000] [--tau x] [--near n] [--compact] [--plain] [--k 2] [--budget N] [--merge 1|2] --out <замер.json>
 //           --merge — опыт «ссылки вместо близких узлов» (1 — отличие в одну букву, 2 — совпадает ≥ 90 % букв, 3 — ≥ 75 %, 80 / 85 — ≥ 80 / 85 %)
 //   growth  --book <книга> [--merge 1|2] — узлы на символ на 1/8, 1/4, 1/2 и всей книге; согласие поиска с обучением
 //   classes-check --file <текст> [--normalise] [--from a --to b] [--widths …] [--k 2] [--merge 80] [--positions 300] --out <итог.json>
@@ -24,9 +24,9 @@ import kotlin.system.exitProcess
 //           время обучения (куски и наборы), узлы, память
 //   encode  --in <текст или -> [--normalise] --out <имя>
 //           текст → файл номеров <имя>.ids + <имя>.json (потоком; для потокового обучения)
-//   train   --ids <имя> [--widths auto|…] [--k 2] [--tau x] [--near n] [--threads 10] [--block 65536] [--store <папка> [--sieve 26]]
+//   train   --ids <имя> [--widths auto|…] [--k 2] [--tau x] [--near n] [--threads 10] [--block 65536] [--store <папка> [--sieve 26]] [--budget N]
 //           потоковое обучение по файлу номеров: куски — проходами по слоям в несколько потоков, наборы — одним проходом
-//   stream-check --file <текст> [--normalise] [--from a --to b] [--widths …] [--k 2] [--tau x] [--near n] [--threads 10] [--store] [--sieve 26]
+//   stream-check --file <текст> [--normalise] [--from a --to b] [--widths …] [--k 2] [--tau x] [--near n] [--threads 10] [--store] [--sieve 26] [--budget N]
 //           [--block 65536] [--positions 100] --out <итог.json>
 //           сверка: потоковое обучение (через файл номеров) = обычное — числа, массивы обеих памятей, ответы; с --normalise
 //           без куска — ещё и файл номеров из исходного текста = normalise() всего текста
@@ -85,7 +85,7 @@ private fun report(args: Args) {
     val ranges = rangesOf(widths)
     val memory = DetectorsMemory()
     val built = memory.build(t.text.copyOf(), t.symbols, ranges, args.int("k") ?: 2, args.double("tau"), args.int("near"), args.flag("keep-classes"),
-        args.int("merge") ?: 80)
+        args.int("merge") ?: 80, budget = args.int("budget") ?: 0)
     val count = args.int("positions") ?: 40
     val positions = ArrayList<Map<String, Any?>>()
     if (t.n > 0) for (r in 0 until count) {
@@ -107,7 +107,8 @@ private fun report(args: Args) {
 
 private fun evaluate(args: Args) {
     val raw = File(args.need("book")).readText(Charsets.UTF_8)
-    val e = SearchEval(raw, args.double("tau"), args.int("near"), args.flag("compact"), args.int("merge") ?: 80, args.flag("plain"))
+    val e = SearchEval(raw, args.double("tau"), args.int("near"), args.flag("compact"), args.int("merge") ?: 80, args.flag("plain"), args.int("k") ?: 2,
+        args.int("budget") ?: 0)
     args.int("seed")?.let { e.seed = it }
     val result = e.run(args.int("places") ?: 300, args.int("D") ?: 32, args.int("R") ?: 5000)
     val withMerge = LinkedHashMap(result).apply {
@@ -131,7 +132,7 @@ private fun profileIds(args: Args) {
         val widths = automaticWidths(text.size)
         val memory = DetectorsMemory()
         val t0 = System.nanoTime()
-        val built = memory.build(text, whole.symbols, rangesOf(widths), args.int("k") ?: 2, merge = args.int("merge") ?: 80)
+        val built = memory.build(text, whole.symbols, rangesOf(widths), args.int("k") ?: 2, merge = args.int("merge") ?: 80, budget = args.int("budget") ?: 0)
         val sec = (System.nanoTime() - t0) / 1e9
         val sets = (built["sets"] as Map<*, *>?)?.get("nodes") as Int? ?: 0
         val compact = memory.chunks.compact(false)
@@ -192,7 +193,7 @@ private fun train(args: Args) {
         val t0 = System.nanoTime()
         val built = memory.buildStream(ids, whole.symbols, counts, rangesOf(widths), args.int("k") ?: 2, args.double("tau"), args.int("near"),
             args.int("threads") ?: maxOf(1, Runtime.getRuntime().availableProcessors() - 2), args.int("block") ?: (1 shl 16), { System.err.println(it) },
-            args.int("merge") ?: 80, args.str("store")?.let { File(it) }, args.int("sieve") ?: 0)
+            args.int("merge") ?: 80, args.str("store")?.let { File(it) }, args.int("sieve") ?: 0, args.int("budget") ?: 0)
         val rt = Runtime.getRuntime()
         System.gc()
         System.err.println(String.format("обучение %.1f с · кусков %,d, наборов %,d · массивы %.0f МБ, куча %.0f МБ", (System.nanoTime() - t0) / 1e9,
@@ -238,7 +239,7 @@ private fun streamCheck(args: Args) {
         File(work, "piece.txt").inputStream().use { encodeText(it, false, base) }
         val direct = DetectorsMemory()
         val t0 = System.nanoTime()
-        direct.build(t.text.copyOf(), t.symbols, ranges, k, tau, near, merge = merge)
+        direct.build(t.text.copyOf(), t.symbols, ranges, k, tau, near, merge = merge, budget = args.int("budget") ?: 0)
         val t1 = System.nanoTime()
         val stream = DetectorsMemory()
         val messages = ArrayList<String>()
@@ -246,7 +247,7 @@ private fun streamCheck(args: Args) {
             check(ids.symbols == t.symbols)
             stream.buildStream(ids, ids.symbols, ids.counts, ranges, k, tau, near,
                 args.int("threads") ?: maxOf(1, Runtime.getRuntime().availableProcessors() - 2), args.int("block") ?: (1 shl 16), { messages.add(it) }, merge,
-                if (args.flag("store") || args.int("sieve") != null) File(work, "classes") else null, args.int("sieve") ?: 0)
+                if (args.flag("store") || args.int("sieve") != null) File(work, "classes") else null, args.int("sieve") ?: 0, args.int("budget") ?: 0)
         }
         val t2 = System.nanoTime()
         out["seconds"] = linkedMapOf("build" to (t1 - t0) / 1e9, "stream" to (t2 - t1) / 1e9)
@@ -440,10 +441,11 @@ private fun speedCheck(args: Args) {
     val merge = args.int("merge") ?: 80
     val direct = DetectorsMemory()
     val t0 = System.nanoTime()
-    direct.build(t.text.copyOf(), t.symbols, ranges, k, args.double("tau"), args.int("near"), true, merge, threads = 1, direct = true)
+    direct.build(t.text.copyOf(), t.symbols, ranges, k, args.double("tau"), args.int("near"), true, merge, threads = 1, direct = true,
+        budget = args.int("budget") ?: 0)
     val t1 = System.nanoTime()
     val fast = DetectorsMemory()
-    fast.build(t.text.copyOf(), t.symbols, ranges, k, args.double("tau"), args.int("near"), true, merge)
+    fast.build(t.text.copyOf(), t.symbols, ranges, k, args.double("tau"), args.int("near"), true, merge, budget = args.int("budget") ?: 0)
     val t2 = System.nanoTime()
     val problems = ArrayList<String>()
     if (Json.string(direct.built) != Json.string(fast.built)) problems.add("числа обучения")

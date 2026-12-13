@@ -13,7 +13,7 @@ import kotlin.math.sqrt
 // похожее не дальше 2 от верного. Случайные числа, порядок мест и опечаток — те же, что у search_eval.js.
 
 class SearchEval(raw: String, private val tau: Double? = null, private val near: Int? = null, compact: Boolean = false, merge: Int = 80,
-                 private val plain: Boolean = false) {
+                 private val plain: Boolean = false, private val k: Int = 2, budget: Int = 0) {
     private val TAU = 0.8
     private val text: IntArray
     private val symbols: List<String>
@@ -38,7 +38,7 @@ class SearchEval(raw: String, private val tau: Double? = null, private val near:
         ranges = rangesOf(widths)
         val t0 = System.nanoTime()
         // Классы окон обучения хранятся: при поиске окна, не задетые правкой, берут класс оттуда (он тот же).
-        built = memory.build(text.copyOf(), symbols, ranges, 2, tau, near, keepClasses = !plain && !compact, merge = merge)
+        built = memory.build(text.copyOf(), symbols, ranges, k, tau, near, keepClasses = !plain && !compact, merge = merge, budget = budget)
         buildSeconds = (System.nanoTime() - t0) / 1e9
         compactMemory = if (compact) memory.compact() else null
     }
@@ -217,7 +217,7 @@ class SearchEval(raw: String, private val tau: Double? = null, private val near:
             "top1" to mean("top1"), "near2" to mean("near2"), "simTrue" to mean("simTrue"), "simNeighbour" to mean("simNeighbour"),
             "simRandom" to mean("simRandom"), "per" to per,
             "parts" to listOf(linkedMapOf(
-                "file" to "kotlin", "kind" to "combo", "k" to 2, "minW" to 1, "maxW" to null, "weight" to 1, "layers" to widths.size,
+                "file" to "kotlin", "kind" to "combo", "k" to k, "minW" to 1, "maxW" to null, "weight" to 1, "layers" to widths.size,
                 "nodes" to (built["nodes"] as Int) + (((built["sets"] as Map<*, *>?)?.get("nodes") as Int?) ?: 0),
                 "mb" to null, "seconds" to buildSeconds,
             )),

@@ -45,6 +45,8 @@ private val HEAP = System.getenv("DETECTORS_HEAP") == "1"
 const val UNKNOWN = Int.MIN_VALUE
 /** Потоковое обучение: таблица кусков потока вливается в общую, как только в ней столько кусков (DETECTORS_TABLE_FLUSH — для сверки). */
 private val TABLE_FLUSH = System.getenv("DETECTORS_TABLE_FLUSH")?.toIntOrNull() ?: (1 shl 18)
+/** Запас при выборе порога допуска по оценкам сита (DETECTORS_BUDGET_MARGIN — для сверки: меньше 1 — чаще повтор прохода). */
+private val BUDGET_MARGIN = System.getenv("DETECTORS_BUDGET_MARGIN")?.toDoubleOrNull() ?: 1.25
 
 /** Разбор ленивого поиска по слоям (DETECTORS_QTIMING=1): суммы по запросам; время — без вложенных расчётов. */
 object LazyStats {
@@ -124,6 +126,27 @@ class ChunksMemory {
      * опыты: 1 — отличие в одну букву, 2 — ≥ 90 %, 3 — ≥ 75 %, 50…99 — ≥ столько процентов.
      */
     private var merge = 80
+    /**
+     * Бюджет ёмкости: на слое остаются куски, встреченные не реже kt раз, где kt (не меньше k) — наименьший порог, при
+     * котором таких кусков не больше budget; уровни счёта отсекаются целиком (без перекоса к началу текста). 0 — без
+     * бюджета. Окна выпавших кусков получают класс как прочие окна.
+     */
+    private var budget = 0
+
+    /** Порог слоя по бюджету: наименьший t ≥ k, при котором кусков со счётом не ниже t не больше budget (счёты — cnt[0, n)). */
+    private fun budgetThreshold(n: Int, cnt: (Int) -> Int): Int {
+        if (budget <= 0) return k
+        var total = 0
+        val hist = HashMap<Int, Int>()
+        for (x in 0 until n) { val c = cnt(x); if (c >= k) { total++; hist[c] = (hist[c] ?: 0) + 1 } }
+        if (total <= budget) return k
+        var left = total
+        for (c in hist.keys.sorted()) {
+            left -= hist[c]!!
+            if (left <= budget) return c + 1
+        }
+        return Int.MAX_VALUE
+    }
     /** Буквы узлов L прошлого слоя: content[(узел − contentStart) · длина + q] — для правила близких. */
     private var content = IntArray(0)
     private var contentStart = 0
@@ -308,8 +331,9 @@ class ChunksMemory {
     // ---------------------------------------------------------------- обучение по слоям
     /** Обучение: text — номера символов, symbols — их число (A), ranges — окна (по сторонам L, C, R). */
     fun build(text: IntArray, alphabet: Int, ranges: Array<IntArray>, k: Int, tau: Double? = null, near: Int? = null, keepClasses: Boolean = false,
-              merge: Int = 80, threads: Int = max(1, Runtime.getRuntime().availableProcessors() - 2), direct: Boolean = false) {
+              merge: Int = 80, threads: Int = max(1, Runtime.getRuntime().availableProcessors() - 2), direct: Boolean = false, budget: Int = 0) {
         this.merge = merge
+        this.budget = budget
         this.threads = threads
         this.direct = direct
         this.k = k; this.text = text; n = text.size; A = alphabet
@@ -509,10 +533,13 @@ class ChunksMemory {
             // Ссылки вместо близких узлов (версия 27): повторяющийся кусок, у которого не меньше merge % букв на своих местах
             // совпадает с более частым, уже ставшим узлом куском того же слоя и вида, узлом не становится.
             val tm1 = System.nanoTime()
+            // Бюджет ёмкости: порог слоя kt — наименьший, при котором кусков не реже kt раз не больше budget.
+            val kt = budgetThreshold(cc) { x -> cInfo[x] shr 1 }
+            val inBudget: BooleanArray? = if (kt > k) BooleanArray(cc) { x -> (cInfo[x] shr 1) >= kt } else null
             var mergedHere = 0L
             val skip = if (merge > 0) {
                 val order = IntList()
-                for (x in 0 until cc) if ((cInfo[x] shr 1) >= k) order.add(x)
+                for (x in 0 until cc) if ((cInfo[x] shr 1) >= k && (inBudget == null || inBudget[x])) order.add(x)
                 val sorted = order.toIntArray()
                 stableSort(sorted, 0, sorted.size) { a, b -> val ca = cInfo[a] shr 1; val cb = cInfo[b] shr 1; if (ca != cb) cb.compareTo(ca) else a.compareTo(b) }
                 val cc0 = c0
@@ -531,7 +558,7 @@ class ChunksMemory {
             for (x in 0 until cc) {
                 val cn = cInfo[x] shr 1
                 val f = cInfo[x] and 1
-                if (cn < k || (skip != null && skip[x])) continue
+                if (cn < k || (inBudget != null && !inBudget[x]) || (skip != null && skip[x])) continue
                 if (N == cap) allocate(cap * 2)
                 val id = N++
                 used[id] = cn; T[id] = (t + (f shl 6)).toByte()
@@ -1155,8 +1182,9 @@ class ChunksMemory {
      */
     fun buildStream(source: SymbolSource, letterCounts: LongArray, ranges: Array<IntArray>, k: Int, tau: Double? = null, near: Int? = null,
                     threads: Int = max(1, Runtime.getRuntime().availableProcessors() - 2), block: Int = 1 shl 16,
-                    progress: ((String) -> Unit)? = null, merge: Int = 80, storeDir: File? = null, sieveBits: Int = 0) {
+                    progress: ((String) -> Unit)? = null, merge: Int = 80, storeDir: File? = null, sieveBits: Int = 0, budget: Int = 0) {
         this.k = k; text = IntArray(0); n = 0; A = letterCounts.size; this.merge = merge; this.threads = threads; this.direct = false
+        this.budget = budget
         content = IntArray(0); contentStart = 0; nodeHash = LongArray(0)
         L = ranges.size / 3
         wL = IntArray(L) { -ranges[it][0] }
@@ -1196,13 +1224,17 @@ class ChunksMemory {
                 val mC = if (fast) 2 else MC[t]
                 val order = IntList()
                 for (x in 0 until table.size) if (table.cnt[x] >= k) order.add(x)
-                val kept = order.toIntArray()
+                var kept = order.toIntArray()
                 val byFirst = IntComparator { a, b ->
                     val fa = table.flag[a].toInt()
                     val fb = table.flag[b].toInt()
                     if (fa != fb) fa.compareTo(fb) else table.first[a].compareTo(table.first[b])
                 }
                 stableSort(kept, 0, kept.size, byFirst)
+                // Бюджет ёмкости — как в обучении в памяти: порог слоя kt по счётам. С ситом в таблице есть все куски, встреченные
+                // не реже порога допуска, и их не меньше budget, поэтому kt — не ниже порога допуска и считается так же.
+                val ktBudget = budgetThreshold(table.size) { x -> table.cnt[x] }
+                if (ktBudget > k) kept = kept.filter { table.cnt[it] >= ktBudget }.toIntArray()
                 var mergedHere = 0L
                 val skip = if (merge > 0) {
                     val byCount = kept.copyOf()
@@ -1452,6 +1484,8 @@ class ChunksMemory {
 
         fun add(h: Long) { bump(h and mask); bump((h ushr 21) and mask); bump(((h ushr 42) xor (h * -7046029254386353131L)) and mask) }
         fun bytes(): Long = cells.length() * 4L
+        /** Оценка счёта куска сверху (не меньше настоящего, до насыщения). */
+        fun estimate(h: Long): Int = min(count(h and mask), min(count((h ushr 21) and mask), count(((h ushr 42) xor (h * -7046029254386353131L)) and mask)))
         fun passes(h: Long): Boolean =
             count(h and mask) >= k && count((h ushr 21) and mask) >= k && count(((h ushr 42) xor (h * -7046029254386353131L)) and mask) >= k
     }
@@ -1613,7 +1647,7 @@ class ChunksMemory {
         }
         // Сито: сначала все куски слоя — в счётчики постоянного размера; в таблицу — только куски, у которых все счётчики
         // не меньше k (счётчик только завышает, поэтому ни один кусок, встреченный k раз, не теряется).
-        val sieve = if (sieveBits > 0) Sieve(sieveBits, k) else null
+        val sieve = if (sieveBits > 0) Sieve(sieveBits, if (budget > 0) 255 else k) else null
         if (sieve != null) {
             val next0 = AtomicLong(0)
             val sieveTasks = (0 until threads).map {
@@ -1629,24 +1663,64 @@ class ChunksMemory {
             for (f in sieveTasks) f.get()
             heapReport("слой $t, сито заполнено", listOf("сито" to sieve.bytes()))
         }
-        val next = AtomicLong(0)
-        val merged = CandTable(S)
-        val tasks = (0 until threads).map {
-            pool.submit(Callable {
-                var table = CandTable(S)
-                val buf = IntArray(4096)
-                while (true) {
-                    val b = next.getAndIncrement()
-                    if (b >= blocks) break
-                    chunksOf(b, buf) { bf, m, f, g -> if (sieve == null || sieve.passes(chunkHash(bf, m, f))) table.add(bf, 0, m, f, g, 1) }
-                    // таблица потока — в общую, как только набралось TABLE_FLUSH кусков (порядок вливания не важен)
-                    if (table.size >= TABLE_FLUSH) { val full = table; table = CandTable(S); synchronized(merged) { merged.addAll(full) } }
-                }
-                synchronized(merged) { merged.addAll(table) }
-            })
+        // Порог допуска в таблицу. Без бюджета — k (сито насыщается на k). С бюджетом — сито считает до 255, и по оценкам
+        // счёта (сверху) выбирается наибольший порог kt, при котором кусков не реже kt — не меньше 1.25 · budget; в таблицу —
+        // куски с оценкой не ниже kt (все куски, встреченные не реже kt, — тоже). Если настоящих кусков не реже kt меньше
+        // budget — порог ниже и таблица заново.
+        var kt = k
+        if (sieve != null && budget > 0) {
+            val nextH = AtomicLong(0)
+            val hists = (0 until threads).map {
+                pool.submit(Callable {
+                    val buf = IntArray(4096)
+                    val hist = LongArray(256)
+                    while (true) {
+                        val b = nextH.getAndIncrement()
+                        if (b >= blocks) break
+                        chunksOf(b, buf) { bf, m, f, _ -> hist[sieve.estimate(chunkHash(bf, m, f))]++ }
+                    }
+                    hist
+                })
+            }
+            val hist = LongArray(256)
+            for (f in hists) { val h = f.get(); for (v in 0 until 256) hist[v] += h[v] }
+            var acc = 0.0
+            for (v in 255 downTo max(k, 1)) {
+                acc += hist[v].toDouble() / v
+                if (acc >= BUDGET_MARGIN * budget) { kt = v; break }
+            }
         }
-        for (f in tasks) f.get()
-        return PassResult(merged, exact, nearN, none)
+        while (true) {
+            val admit = kt
+            val next = AtomicLong(0)
+            val merged = CandTable(S)
+            val tasks = (0 until threads).map {
+                pool.submit(Callable {
+                    var table = CandTable(S)
+                    val buf = IntArray(4096)
+                    while (true) {
+                        val b = next.getAndIncrement()
+                        if (b >= blocks) break
+                        chunksOf(b, buf) { bf, m, f, g ->
+                            if (sieve == null || sieve.estimate(chunkHash(bf, m, f)) >= admit) table.add(bf, 0, m, f, g, 1)
+                        }
+                        // таблица потока — в общую, как только набралось TABLE_FLUSH кусков (порядок вливания не важен)
+                        if (table.size >= TABLE_FLUSH) { val full = table; table = CandTable(S); synchronized(merged) { merged.addAll(full) } }
+                    }
+                    synchronized(merged) { merged.addAll(table) }
+                })
+            }
+            for (f in tasks) f.get()
+            if (budget <= 0 || admit <= k) {
+                if (TIMING && budget > 0) System.err.println("слой $t: бюджет $budget, порог допуска $admit, в таблице ${merged.size}")
+                return PassResult(merged, exact, nearN, none)
+            }
+            var enough = 0
+            for (x in 0 until merged.size) if (merged.cnt[x] >= admit) enough++
+            if (TIMING) System.err.println("слой $t: бюджет $budget, порог допуска $admit, в таблице ${merged.size}, встречены не реже порога $enough")
+            if (enough >= budget) return PassResult(merged, exact, nearN, none)
+            kt = max(k, admit / 2)
+        }
     }
 
     /** Целые по первой и по последней части — самые частые первыми; узлы from … N − 1. */

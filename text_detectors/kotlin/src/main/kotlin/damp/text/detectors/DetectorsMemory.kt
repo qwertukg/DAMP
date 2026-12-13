@@ -30,7 +30,7 @@ class DetectorsMemory {
      */
     fun build(text: IntArray, symbols: List<String>, ranges: Array<IntArray>, k: Int, tau: Double? = null, near: Int? = null,
               keepClasses: Boolean = false, merge: Int = 80, threads: Int = maxOf(1, Runtime.getRuntime().availableProcessors() - 2),
-              direct: Boolean = false): Map<String, Any?> {
+              direct: Boolean = false, budget: Int = 0): Map<String, Any?> {
         val L = ranges.size / 3
         val wide = ArrayList<IntArray>()
         for (side in 0..2) for (lv in 0 until L) if (-ranges[lv][0] >= SETS_FROM) wide.add(ranges[side * L + lv])
@@ -38,7 +38,7 @@ class DetectorsMemory {
         // Наборы — одновременно с кусками в своём потоке (direct — по очереди, прямой путь для сверки).
         val setsTask = if (haveSets && !direct) java.util.concurrent.CompletableFuture.supplyAsync({ sets.build(text, symbols, wide.toTypedArray(), k) },
             java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "наборы").apply { isDaemon = true } }) else null
-        chunks.build(text, symbols.size, ranges, k, tau, near, keepClasses, merge, threads, direct)
+        chunks.build(text, symbols.size, ranges, k, tau, near, keepClasses, merge, threads, direct, budget)
         val a = chunks.stats()
         val b = if (setsTask != null) setsTask.get() else if (haveSets) sets.build(text, symbols, wide.toTypedArray(), k) else null
         built = LinkedHashMap(a).apply { put("sets", b); put("setsFrom", SETS_FROM); put("setsWeight", SETS_WEIGHT); put("learned", false) }
@@ -52,7 +52,7 @@ class DetectorsMemory {
      */
     fun buildStream(source: SymbolSource, symbols: List<String>, letterCounts: LongArray, ranges: Array<IntArray>, k: Int, tau: Double? = null,
                     near: Int? = null, threads: Int = maxOf(1, Runtime.getRuntime().availableProcessors() - 2), block: Int = 1 shl 16,
-                    progress: ((String) -> Unit)? = null, merge: Int = 80, store: java.io.File? = null, sieveBits: Int = 0): Map<String, Any?> {
+                    progress: ((String) -> Unit)? = null, merge: Int = 80, store: java.io.File? = null, sieveBits: Int = 0, budget: Int = 0): Map<String, Any?> {
         val L = ranges.size / 3
         val wide = ArrayList<IntArray>()
         for (side in 0..2) for (lv in 0 until L) if (-ranges[lv][0] >= SETS_FROM) wide.add(ranges[side * L + lv])
@@ -64,7 +64,7 @@ class DetectorsMemory {
             progress?.invoke(String.format("наборы: узлов %,d · %.1f с · массивы %.0f МБ", r["nodes"] as Int, (System.nanoTime() - t0) / 1e9, sets.bytes() / 1048576.0))
             r
         }, java.util.concurrent.Executors.newSingleThreadExecutor { r -> Thread(r, "наборы").apply { isDaemon = true } }) else null
-        chunks.buildStream(source, letterCounts, ranges, k, tau, near, threads, block, progress, merge, store, sieveBits)
+        chunks.buildStream(source, letterCounts, ranges, k, tau, near, threads, block, progress, merge, store, sieveBits, budget)
         val a = chunks.stats()
         val b = setsTask?.get()
         built = LinkedHashMap(a).apply { put("sets", b); put("setsFrom", SETS_FROM); put("setsWeight", SETS_WEIGHT); put("learned", false) }
